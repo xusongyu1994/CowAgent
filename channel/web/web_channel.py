@@ -84,6 +84,16 @@ from channel.web.api.kingdee import (  # noqa: F401
     WecomAuthCheckHandler, WecomAuthLogoutHandler,
     WecomOAuthCallbackHandler, WecomOAuthStartHandler,
 )
+# 线上协作流程 /collab（独立页 + JSON API，一视图一模块，见 agent/collab）
+from channel.web.api.collab import (  # noqa: F401
+    CollabDirectoryHandler, CollabEventsHandler, CollabExportHandler,
+    CollabFacetsHandler,
+    CollabFileHandler, CollabFilesHandler,
+    CollabFlowHandler, CollabFlowsHandler, CollabInboxHandler, CollabInviteHandler,
+    CollabMeHandler, CollabMessagesHandler, CollabNodeHandler, CollabNodesHandler,
+    CollabNotifyStatusHandler, CollabPageHandler, CollabReadHandler,
+    CollabTaskHandler, CollabTrashHandler,
+)
 from channel.web.api.permissions import (  # noqa: F401
     PermissionsAuditLogHandler, PermissionsConfigHandler,
     PermissionsFoldersHandler, PermissionsKingdeeFormRolesHandler,
@@ -209,6 +219,26 @@ URLS = (
     '/api/permissions/audit-log', 'PermissionsAuditLogHandler',
     '/api/permissions/kingdee-form-roles', 'PermissionsKingdeeFormRolesHandler',
     '/api/permissions/kingdee/super-admins', 'PermissionsKingdeeSuperAdminsHandler',
+    # --- 线上协作流程 /collab（独立页 + JSON API；必须在 /assets/(.*) 之前）---
+    '/collab', 'CollabPageHandler',
+    '/api/collab/me', 'CollabMeHandler',
+    '/api/collab/directory', 'CollabDirectoryHandler',
+    '/api/collab/export', 'CollabExportHandler',
+    '/api/collab/flows', 'CollabFlowsHandler',
+    '/api/collab/flow', 'CollabFlowHandler',
+    '/api/collab/nodes', 'CollabNodesHandler',
+    '/api/collab/node', 'CollabNodeHandler',
+    '/api/collab/invite', 'CollabInviteHandler',
+    '/api/collab/messages', 'CollabMessagesHandler',
+    '/api/collab/files', 'CollabFilesHandler',
+    '/api/collab/file', 'CollabFileHandler',
+    '/api/collab/trash', 'CollabTrashHandler',
+    '/api/collab/facets', 'CollabFacetsHandler',
+    '/api/collab/events', 'CollabEventsHandler',
+    '/api/collab/read', 'CollabReadHandler',
+    '/api/collab/inbox', 'CollabInboxHandler',
+    '/api/collab/task', 'CollabTaskHandler',
+    '/api/collab/notify', 'CollabNotifyStatusHandler',
     '/assets/(.*)', 'AssetsHandler',
     # Views inside the single-page console. Each serves the same shell;
     # the frontend router reads the path and opens the view it names,

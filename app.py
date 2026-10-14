@@ -791,6 +791,23 @@ def _scaffold_subagent_assets():
         logger.warning(f"[App] Sub agent scaffold failed: {e}")
 
 
+def _init_collab():
+    """Startup self-check for /collab: data root, single-instance lock, litter.
+
+    Guarded end to end on purpose. The collaboration module is an add-on page
+    inside a console that also serves chat, the kanban and the analysis page —
+    a problem with *its* data directory must never keep *that* from booting.
+    """
+    try:
+        from agent.collab import bootstrap
+
+        state = bootstrap.ensure()
+        if state.get("warning"):
+            logger.warning(f"[App] collab: {state['warning']}")
+    except Exception as e:
+        logger.warning(f"[App] collaboration self-check skipped: {e}")
+
+
 def run():
     try:
         # Before any TLS connection: a packaged build has no OpenSSL CA store.
@@ -799,6 +816,7 @@ def run():
             logger.debug(f"[App] using certifi CA bundle: {bundle}")
         # load config
         load_config()
+        _init_collab()
         _register_pid_file()
         _migrate_team_roster()
         _migrate_conversations()

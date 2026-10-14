@@ -11,6 +11,7 @@ import time
 
 import web
 
+from agent.collab import wecom_cache
 from agent.registry import get_agent_registry
 from common.log import logger
 from config import conf
@@ -456,16 +457,23 @@ class PermissionsSyncUsersHandler:
             
             _atomic_write_json(config_path, config)
             
-            # 如果数据来自 API（最新最准确），同时覆写 wecom_user_details.json 缓存
+            # 如果数据来自 API（最新最准确），同时覆写两份通讯录缓存
+            duplicates = {}
             if api_users is not None:
                 self._write_clean_wecom_cache(converted_users)
+                # 同名是把双刃剑：按姓名发送只能命中一个。静默丢人最难查，所以回传给管理页。
+                duplicates = wecom_cache.duplicate_names(converted_users)
             
             logger.info(f"[PermissionsSyncUsersHandler] Synced {len(converted_users)} users")
             
+            message = f"成功同步 {len(converted_users)} 个用户"
+            if duplicates:
+                message += f"；其中 {len(duplicates)} 个姓名重复（按姓名发送只会命中一个，请改用 userid）"
             return json.dumps({
                 "status": "success",
-                "message": f"成功同步 {len(converted_users)} 个用户",
-                "data": {"count": len(converted_users)}
+                "message": message,
+                "data": {"count": len(converted_users),
+                         "duplicate_names": sorted(duplicates)}
             }, ensure_ascii=False)
         except Exception as e:
             logger.error(f"[PermissionsSyncUsersHandler] POST error: {e}")
@@ -718,31 +726,27 @@ class PermissionsSyncUsersHandler:
 
     def _write_clean_wecom_cache(self, users: dict):
         """
-        用 API 获取的干净数据覆写 wecom_user_details.json 缓存文件，
-        确保 API 降级时读取到的也是不含离职用户的数据。
+        用 API 获取的干净数据覆写**两份**通讯录缓存（同刻写，口径才一致）：
+
+        * ``wecom_user_details.json`` —— 权限体系读它（API 降级时的兜底）；
+        * ``wecom_name_mapping.json`` —— **协作选人器**读它。
+
+        从前只写第一份，于是出现"权限页刚同步完、协作选人器还是旧名单、仍能选到离职的人"。
+        写入统一走 ``wecom_cache``：同名告警与防覆盖保护都在那一层。
 
         Args:
-            users: {userid: {name, userid, department, leader_userid}} 
-                   来自 API 的干净用户数据
+            users: {userid: {name, userid, department, leader_userid}}
+                   来自 API 的干净用户数据（只在职）
         """
         cache_path = self._get_users_path()
         try:
-            # 转换为 wecom_user_details.json 的格式: { name: { userid, department, leader_userid } }
-            cache_data = {}
-            for uid, info in users.items():
-                cache_data[info['name']] = {
-                    'userid': uid,
-                    'department': info.get('department', ''),
-                    'leader_userid': info.get('leader_userid', '')
-                }
-            
-            os.makedirs(os.path.dirname(cache_path), exist_ok=True)
-            with open(cache_path, 'w', encoding='utf-8') as f:
-                json.dump(cache_data, f, ensure_ascii=False, indent=2)
-            
-            logger.info(f"[PermissionsSyncUsersHandler] 已更新 wecom_user_details.json 缓存 ({len(users)} 个在职用户)")
+            wecom_cache.save_details(users, path=cache_path)
+            wecom_cache.save_name_mapping(
+                users,
+                path=os.path.join(os.path.dirname(cache_path), "wecom_name_mapping.json"))
+            logger.info(f"[PermissionsSyncUsersHandler] 已同步通讯录缓存 ({len(users)} 个在职用户)")
         except Exception as e:
-            logger.warning(f"[PermissionsSyncUsersHandler] 更新 wecom_user_details.json 缓存失败: {e}")
+            logger.warning(f"[PermissionsSyncUsersHandler] 更新通讯录缓存失败: {e}")
 
     def _cleanup_invalid_user_refs(self, config: dict, valid_userids: set) -> dict:
         """

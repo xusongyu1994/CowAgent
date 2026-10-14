@@ -285,8 +285,59 @@ def runs_dir(identity=None, ensure: bool = False, base=None) -> Path:
     return _ensure(_user_base(identity, base) / "runs", ensure)
 
 
-# --- Compatibility -----------------------------------------------------------
+# --- Collaboration (/collab): one shared space, outside every workspace -------
 
+# Home-relative on purpose: collaboration files are long-lived assets that grow
+# into the GBs, so the fallback must not sit in the source tree -- and it must
+# not be an absolute path either. A baked-in ``D:/...`` only works on the
+# machine of whoever wrote it; the same source tree has to boot on a box whose
+# data lives on D:, one that only has C:, and one running Linux. Production
+# points ``collab_files_root`` at a dedicated disk or NAS mount.
+_COLLAB_DEFAULT_ROOT = os.path.join("~", "CowCollabFiles", "collab")
+
+
+def collab_root(ensure: bool = False) -> Path:
+    """Root of the collaboration module's own files (``collab.db`` + ``files/``).
+
+    Deliberately not identity-aware and not under ``state_root()``: one install
+    runs one collaboration space shared by every Agent, and its files are
+    long-lived human assets with their own backup and quota story. Keeping them
+    inside a workspace would tie them to that workspace's lifecycle, so the
+    default is a dedicated root outside it (§5.1 / decision 90) and the location
+    is configurable (``collab_files_root``, e.g. a NAS mount).
+
+    The fallback is ``~/CowCollabFiles/collab`` -- home-relative, expanded at
+    call time, never an absolute path compiled in (see the note on
+    ``_COLLAB_DEFAULT_ROOT``).
+
+    Config is read at call time, not cached at import: the value lives in
+    ``config.json`` and a reload (or a test override) has to be picked up.
+    """
+    raw = ""
+    try:
+        from config import conf
+
+        raw = str(conf().get("collab_files_root") or "").strip()
+    except Exception:
+        # Config not loadable yet (early import, partial install): the default
+        # root is still a valid answer, and raising here would break startup for
+        # callers that may not even be using the collaboration module.
+        raw = ""
+    root = Path(raw).expanduser() if raw else Path(_COLLAB_DEFAULT_ROOT).expanduser()
+    return _ensure(root, ensure)
+
+
+def collab_db(ensure: bool = True) -> Path:
+    """The collaboration SQLite file (schema lives in ``agent/collab/store.py``)."""
+    return collab_root(ensure=ensure) / "collab.db"
+
+
+def collab_files_dir(ensure: bool = False) -> Path:
+    """Uploaded and delivered files: ``files/{flow_id}/{node_id}/{kind}/``."""
+    return _ensure(collab_root(ensure=ensure) / "files", ensure)
+
+
+# --- Compatibility -----------------------------------------------------------
 
 def state_root_str(identity: Optional[RuntimeIdentity] = None) -> str:
     """``state_root`` for the many call sites that still pass str paths around."""

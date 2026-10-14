@@ -56,6 +56,15 @@ _WECOM_OAUTH_STATES = {}   # state -> {target, created}
 _WECOM_SESSION_EXPIRE = 86400  # 24 hours
 _WECOM_AUTH_COOKIE = "cow_wecom_auth"
 
+# 独立页面的 OAuth target → 落地路径（其余 target 走 chat.html 的视图锚点）。
+_STANDALONE_TARGETS = {"analysis": "/analysis", "collab": "/collab"}
+
+# 与"落地路径"是两件事，所以分开写：哪些 target **不看金蝶权限**。
+# 协作面向所有已认证企微用户（协作方案 §5.2 决策 15），且它的「菜单直带 code」
+# 入口本来就不校验金蝶 —— 两个入口口径必须一致，否则同一个同事走菜单进得来、
+# 走 OAuth 跳转却被"权限不足"挡住。/analysis 依旧要金蝶表单权限，不受影响。
+_KINGDEE_FREE_TARGETS = {"collab"}
+
 
 def _get_wecom_open_pages() -> dict:
     """获取企微用户可访问的页面白名单。
@@ -257,12 +266,16 @@ class WecomOAuthStartHandler:
         
         # 检查是否已有有效会话
         userid, authed, kingdee_allowed = _check_wecom_auth()
+        standalone = _STANDALONE_TARGETS.get(target)
         if authed:
-            if kingdee_allowed:
-                # 数据分析页面是独立页面 /analysis，其余 target 走 chat.html 视图
-                if target == "analysis":
-                    raise web.seeother('/analysis')
-                raise web.seeother(f'/chat#{target}')
+            # 协作不看金蝶权限（_KINGDEE_FREE_TARGETS），其余 target 照旧要；
+            # 独立页面直接落地，其余 target 走 chat.html 视图锚点。
+            if kingdee_allowed or target in _KINGDEE_FREE_TARGETS:
+                # 相对路径，由 web.seeother 按 ctx.home（= 请求的 Host）补全：
+                # 客户端从哪个源来的就回哪个源。**不要**写死 wecom_public_base 的端口 ——
+                # 真机实测客户端的 origin 可能不带端口（经路由器反代），
+                # 跳到另一个端口的那一跳它不跟随。
+                raise web.seeother(standalone or f'/chat#{target}')
             else:
                 web.header('Content-Type', 'text/html; charset=utf-8')
                 return _wecom_error_page(
@@ -334,6 +347,21 @@ class WecomOAuthCallbackHandler:
             return _wecom_error_page("认证失败", errmsg)
         
         logger.info(f"[WecomOAuth] User authenticated: {userid}")
+
+        # 协作（_KINGDEE_FREE_TARGETS）不依赖金蝶权限，直接建会话并落地：
+        # 与「企微菜单直带 code」入口同一口径（协作方案 §5.2 决策 15），
+        # 否则同一个同事走菜单进得来、走 OAuth 跳转却被金蝶权限挡住。
+        # 其余 target（含 /analysis）保持原有金蝶门槛不变。
+        standalone = _STANDALONE_TARGETS.get(target)
+        if target in _KINGDEE_FREE_TARGETS:
+            session_id = _create_wecom_session(userid)
+            is_https = conf().get("wecom_public_base", "").startswith("https://")
+            web.setcookie(_WECOM_AUTH_COOKIE, session_id,
+                          expires=_WECOM_SESSION_EXPIRE,
+                          path="/", httponly=True, samesite="Lax", secure=is_https)
+            logger.info(f"[WecomOAuth] Session created for {userid} (no Kingdee gate), "
+                        f"redirecting to {standalone or f'/chat#{target}'}")
+            return _js_redirect_page(standalone or f'/chat#{target}')
         
         # 检查金蝶权限
         from common.permission_checker import check_kingdee_permission, has_kingdee_form_access
@@ -366,10 +394,8 @@ class WecomOAuthCallbackHandler:
         
         logger.info(f"[WecomOAuth] Session created for {userid}, redirecting to target={target}")
         # 客户端 JS 重定向替代 302，切断 PNA 追溯链
-        # 数据分析页面是独立页面 /analysis，其余 target 走 chat.html 视图
-        if target == "analysis":
-            return _js_redirect_page('/analysis')
-        return _js_redirect_page(f'/chat#{target}')
+        # 独立页面（/analysis 等）走 standalone，其余 target 走 chat.html 视图锚点
+        return _js_redirect_page(standalone or f'/chat#{target}')
 
 
 class WecomAuthCheckHandler:
@@ -412,6 +438,13 @@ class AnalysisPageHandler:
     def GET(self):
         # 企微菜单直连 OAuth code 处理（复用 ChatHandler 逻辑）
         params = web.input(code="", state="", target="")
+        # 排障用：analysis 的"零点击免密"到底靠企微注入的 code，还是靠登录过的
+        # cookie？看这一行就知道（code=yes → 靠 code；code=no 且能直进 → 靠 cookie）。
+        _env = getattr(web.ctx, "env", None) or {}
+        logger.info("analysis: page GET host=%r code=%s from=%r",
+                    _env.get("HTTP_HOST", ""),
+                    "yes" if params.code else "no",
+                    _env.get("REMOTE_ADDR", ""))
         if params.code and not _check_wecom_auth()[1] and not _check_auth():
             userid, errmsg = _wecom_get_userid_by_code(params.code)
             if userid:

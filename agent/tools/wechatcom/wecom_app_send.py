@@ -8,6 +8,7 @@ import json
 import time
 from typing import Dict, Any, List, Optional, Tuple
 from agent.tools.base_tool import BaseTool, ToolResult
+from agent.collab import wecom_cache
 from common.log import logger
 
 
@@ -270,27 +271,18 @@ class WecomAppSend(BaseTool):
                     seen_userids.add(userid)
                     uid_name_map[userid] = name
 
-            # 3. 建立 姓名→userid 映射
+            # 3. 建立 姓名→userid 映射（同名取 userid 最小者，与缓存层规则一致）
+            users_by_id = {uid: {"name": name} for uid, name in uid_name_map.items()}
             mapping = {}
-            for userid, name in uid_name_map.items():
-                mapping[name] = userid
+            for userid in sorted(users_by_id):
+                mapping.setdefault(users_by_id[userid]["name"], userid)
 
             self._name_mapping = mapping
             logger.info(f"[WecomAppSend] 姓名映射建立完成，共 {len(mapping)} 条（去重后唯一用户 {len(uid_name_map)} 人）")
 
-            # 4. 防覆盖保护：拉取到的用户数异常少时，保留旧缓存，避免用不完整数据覆盖全量
-            if len(mapping) < 5 and self._name_mapping:
-                logger.warning(f"[WecomAppSend] 本次仅拉取到 {len(mapping)} 个用户（疑似不完整），跳过覆写缓存")
-                return
-
-            # 5. 写入缓存文件
-            try:
-                os.makedirs(os.path.dirname(cache_file), exist_ok=True)
-                with open(cache_file, "w", encoding="utf-8") as f:
-                    json.dump(mapping, f, ensure_ascii=False, indent=2)
-                logger.info(f"[WecomAppSend] 姓名映射已缓存到 {cache_file}")
-            except Exception as e:
-                logger.warning(f"[WecomAppSend] 写入缓存文件失败: {e}")
+            # 4-5. 写盘统一走 wecom_cache：同名告警 + 防覆盖保护都在那一层，
+            #      避免"发送工具写的没告警、权限页写的没保护"这种各写一半。
+            wecom_cache.save_name_mapping(users_by_id, path=cache_file)
 
         except Exception as e:
             logger.error(f"[WecomAppSend] 建立姓名映射失败: {e}")

@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>线上协作流程</title>
+  <!--
+    独立页外壳（照 analysis.html 的范式）：
+    - 相对路径引用自己的 CSS/JS，由 AssetsHandler 提供；
+    - {{CACHE_BUST}} 由 CollabPageHandler 替换成时间戳，避免企微内置浏览器缓存旧脚本；
+    - WECOM_CONFIGURED 由后端注入：为 true 时页面在需要登录时会尝试免密跳转。
+    页面本身不参与控制台外壳（core/template.py）与侧边栏，故独立成套。
+  -->
+  <link rel="stylesheet" href="assets/css/collab.css?v={{CACHE_BUST}}">
+  <script>
+    window.COW_WECOM_CONFIGURED = /*{{WECOM_CONFIGURED}}*/ false;
+    window.COW_WECOM_BROWSER = /*{{WECOM_BROWSER}}*/ false;
+    window.COW_WECOM_SSO = "{{WECOM_SSO}}";
+    window.COW_ASSET_STAMP = "{{CACHE_BUST}}";
+  </script>
+</head>
+<body>
+  <div id="app" class="collab-app" hidden></div>
+
+  <div id="boot" class="boot">
+    <div class="boot-card">
+      <div class="boot-title">线上协作流程</div>
+      <div class="boot-sub" id="bootSub">正在加载…</div>
+      <div class="boot-error" id="bootError" hidden></div>
+    </div>
+  </div>
+
+  <div id="login" class="login" hidden>
+    <form class="login-card" id="loginForm" autocomplete="off">
+      <div class="login-title">需要登录</div>
+      <input type="password" id="loginPassword" placeholder="访问密码" autocomplete="current-password">
+      <button type="submit" id="loginSubmit">登录</button>
+      <div class="login-error" id="loginError" hidden></div>
+    </form>
+  </div>
+
+  <script src="assets/js/pages/collab.js?v={{CACHE_BUST}}"></script>
+</body>
+</html>

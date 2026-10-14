@@ -126,13 +126,21 @@ def workspace_out_of_the_way():
         workspace = os.path.join(tmp, "cow")
         real_load = config_module.load_config
 
+        collab_root = os.path.join(tmp, "collab")
+
         def load_then_redirect():
             real_load()
             config_module.conf()["agent_workspace"] = workspace
+            config_module.conf()["collab_files_root"] = collab_root
 
         # Applied now for tests that never load, and re-applied after any that
         # do, since loading replaces the value with the real one.
         config_module.conf()["agent_workspace"] = workspace
+        # The collaboration root needs the same treatment for a sharper reason:
+        # its default is a path *outside* the workspace (~/CowCollabFiles/collab),
+        # so a test touching that module would write into the developer's real
+        # collaboration space -- database, lock file and all.
+        config_module.conf()["collab_files_root"] = collab_root
         config_module.load_config = load_then_redirect
 
         # Collection imports every test module before this runs, and a module
@@ -143,6 +151,34 @@ def workspace_out_of_the_way():
             yield workspace
         finally:
             config_module.load_config = real_load
+
+
+@pytest.fixture(autouse=True)
+def collaboration_pushes_stay_inside_the_test():
+    """Keep collaboration notifications off the network and out of the next test.
+
+    Any test that triggers a collaboration event (an invite, a mention, an
+    escalation) would otherwise start a real push through the WeCom channel:
+    slow, noisy, and it leaves a live worker thread holding that test's database
+    while pytest is already removing the temporary directory. The recording
+    sender is handed to the test as ``sent`` so notification assertions can read
+    it, and the teardown drains the queue before the connections go away.
+    """
+    try:
+        from agent.collab import notify, store
+    except Exception:                     # pragma: no cover - import-time failure
+        yield None
+        return
+
+    sent = []
+    notify.reset_for_tests()
+    notify.register_sender(lambda target, text: sent.append((target, text)))
+    try:
+        yield sent
+    finally:
+        notify.flush(timeout=3)
+        notify.reset_for_tests()
+        store.close_all()
 
 
 def _forget_resolved_paths():

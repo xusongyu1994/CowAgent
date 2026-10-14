@@ -284,6 +284,20 @@ available_setting = {
     "mcp_oauth_redirect_base": "",  # Base URL for MCP OAuth callback (e.g. http://your-ip:9899); empty uses local web console
     "wecom_public_base": "",  # 企微 OAuth 回调公网地址，如 "http://office.landshr.com:9898"
     "wecom_open_pages": {},  # 企微用户可从菜单免密访问的页面白名单，格式：{"view_id": "显示名称"}
+    # --- 线上协作流程 /collab（协作模块只读这些键，见 docs/collab-workflow-design.md §5.1）
+    "collab_enabled": True,  # 协作模块总开关
+    "collab_notify": True,  # 企微通知总开关（一期只推 4 类关键通知：被拉入 / 被派活 / @提及 / 升级待处置）
+    # 协作文件根目录：独立根，不在 agent_workspace 内（长期资产，便于换盘 / NAS / 独立备份）。
+    # **留空 = 家目录下的 ~/CowCollabFiles/collab**（跨平台，不写死盘符）；生产部署建议显式
+    # 指到独立数据盘或 NAS，如 "E:/CowCollabFiles/collab"（换根后旧文件需手动迁移，§10#57）
+    "collab_files_root": "",
+    "collab_max_file_mb": 50,  # 单文件大小上限（MB）
+    "collab_flow_quota_mb": 5120,  # 单流程配额（MB，默认 5GB）
+    "collab_trash_days": 30,  # 回收站保留天数，到期由调度器物理删除
+    "collab_min_free_percent": 10,  # 协作盘剩余空间低于此百分比时全局拒绝上传（§10#38；0 关闭）
+    # 升级「待处置」通知的额外收件人（企微 userid 列表）。流程发起人始终收；
+    # Web 管理员的 session 身份不是 userid，发不出去，故单独配置（§13.9）
+    "collab_admin_userids": [],
     "permissions_enabled": False,  # 权限体系总开关（Web 控制台「权限」页）；关闭时不校验知识库/金蝶权限
     "agent": True,  # whether to enable Agent mode
     "agent_workspace": "~/cow",  # agent workspace path, used to store skills, memory, etc.
