@@ -808,6 +808,24 @@ def _init_collab():
         logger.warning(f"[App] collaboration self-check skipped: {e}")
 
 
+def _init_ecn():
+    """Startup self-check for /ecn: data root, lock, schema, template.
+
+    Guarded end to end: a problem with the ECN data directory must never keep the
+    console (chat / kanban / collab) from booting.
+    """
+    try:
+        from agent.ecn_approval import bootstrap
+
+        state = bootstrap.ensure()
+        if state.get("warning"):
+            logger.warning(f"[App] ecn: {state['warning']}")
+        if state.get("template_error"):
+            logger.warning(f"[App] ecn: template check failed: {state['template_error']}")
+    except Exception as e:
+        logger.warning(f"[App] ECN self-check skipped: {e}")
+
+
 def run():
     try:
         # Before any TLS connection: a packaged build has no OpenSSL CA store.
@@ -817,6 +835,7 @@ def run():
         # load config
         load_config()
         _init_collab()
+        _init_ecn()
         _register_pid_file()
         _migrate_team_roster()
         _migrate_conversations()

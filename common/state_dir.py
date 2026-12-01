@@ -337,6 +337,36 @@ def collab_files_dir(ensure: bool = False) -> Path:
     return _ensure(collab_root(ensure=ensure) / "files", ensure)
 
 
+# --- ECN 审批（/ecn）----------------------------------------------------------
+#
+# 独立根 + 独立库：与 collab 完全隔离（各自一把单实例锁、各自一份备份）。
+# 这也是计划 §5 风险项 R7 的落地方式 —— 两个模块互不阻塞，一个库损坏不牵连另一个。
+
+_ECN_DEFAULT_ROOT = os.path.join("~", "CowECNFiles", "ecn")
+
+
+def ecn_root(ensure: bool = False) -> Path:
+    """Root of the ECN module (``ecn.db`` + ``files/``), default ``~/CowECNFiles/ecn``."""
+    try:
+        from config import conf
+
+        raw = str(conf().get("ecn_files_root") or "").strip()
+    except Exception:
+        raw = ""
+    root = Path(raw).expanduser() if raw else Path(_ECN_DEFAULT_ROOT).expanduser()
+    return _ensure(root, ensure)
+
+
+def ecn_db(ensure: bool = True) -> Path:
+    """The ECN SQLite file (schema lives in ``agent/ecn_approval/store.py``)."""
+    return ecn_root(ensure=ensure) / "ecn.db"
+
+
+def ecn_files_dir(ensure: bool = False) -> Path:
+    """Uploaded attachments: ``files/{instance_id}/{node_key}/{file_id}{ext}``."""
+    return _ensure(ecn_root(ensure=ensure) / "files", ensure)
+
+
 # --- Compatibility -----------------------------------------------------------
 
 def state_root_str(identity: Optional[RuntimeIdentity] = None) -> str:

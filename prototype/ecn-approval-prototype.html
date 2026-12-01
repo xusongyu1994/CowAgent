@@ -1,0 +1,3303 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>工程变更审批（ECN）· 可交互原型 v1.0</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script>
+tailwind.config = {
+  theme: {
+    extend: {
+      colors: {
+        pri: { 50:'#EAF2FF',100:'#D6E6FF',200:'#A9CBFF',300:'#7BAEFF',400:'#4A8DFF',
+               500:'#1677FF',600:'#0F5FD6',700:'#0B4BAB',800:'#0A3D8A',900:'#082F69' },
+      },
+      fontFamily: { sans: ['Inter','system-ui','-apple-system','Segoe UI','sans-serif'] },
+    }
+  }
+}
+</script>
+<style>
+  html,body{font-family:'Inter',system-ui,-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;
+            background:#F5F6F8;color:#1F2329;max-width:100%;overflow-x:hidden;}
+  #main{min-width:0;}
+  .scroll-thin::-webkit-scrollbar{width:6px;height:6px;}
+  .scroll-thin::-webkit-scrollbar-thumb{background:#D0D3D6;border-radius:9px;}
+  .card{background:#fff;border:1px solid #E9EBEF;border-radius:12px;}
+  .pill{display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 8px;border-radius:6px;font-size:12px;font-weight:600;}
+  .pill-doing{background:#EAF2FF;color:#0F5FD6;}
+  .pill-approved{background:#E6F8F0;color:#00875A;}
+  .pill-rejected{background:#FDECEE;color:#C9353F;}
+  .pill-revoked{background:#F2F3F5;color:#646A73;}
+  .pill-returned{background:#FFF3E6;color:#B25E00;}
+  .pill-skip{background:#F2F3F5;color:#8F959E;}
+  .tab{position:relative;padding:10px 2px;margin-right:22px;font-size:14px;color:#646A73;cursor:pointer;white-space:nowrap;}
+  .tab.on{color:#1677FF;font-weight:600;}
+  .tab.on::after{content:'';position:absolute;left:0;right:0;bottom:0;height:2px;border-radius:2px;background:#1677FF;}
+  .navitem{display:flex;align-items:center;gap:10px;height:40px;padding:0 12px;border-radius:8px;font-size:14px;color:#41464D;cursor:pointer;}
+  .navitem:hover{background:#F2F3F5;}
+  .navitem.on{background:#EAF2FF;color:#0F5FD6;font-weight:600;}
+  .stepbar{display:flex;align-items:center;gap:6px;overflow-x:auto;}
+  .step{display:flex;align-items:center;gap:8px;padding:8px 12px;border-radius:8px;font-size:13px;color:#646A73;white-space:nowrap;}
+  .step.done{background:#E6F8F0;color:#00875A;}
+  .step.cur{background:#EAF2FF;color:#0F5FD6;font-weight:600;box-shadow:inset 0 0 0 1px #A9CBFF;}
+  .step .num{width:20px;height:20px;border-radius:50%;display:flex;align-items:center;justify-content:center;
+            font-size:11px;font-weight:700;background:#EDEFF2;color:#646A73;}
+  .step.done .num{background:#00A870;color:#fff;}
+  .step.cur .num{background:#1677FF;color:#fff;}
+  .tl{position:relative;padding-left:26px;}
+  .tl::before{content:'';position:absolute;left:9px;top:8px;bottom:14px;width:1.5px;background:#E9EBEF;}
+  .tl-item{position:relative;padding:0 0 22px 0;}
+  .tl-dot{position:absolute;left:-26px;top:2px;width:18px;height:18px;border-radius:50%;background:#fff;
+          border:2px solid #D0D3D6;display:flex;align-items:center;justify-content:center;font-size:10px;color:#fff;}
+  .tl-dot.done{background:#00A870;border-color:#00A870;}
+  .tl-dot.cur{background:#fff;border-color:#1677FF;box-shadow:0 0 0 4px #EAF2FF;}
+  .tl-dot.rej{background:#E34D59;border-color:#E34D59;}
+  .tl-dot.skip{background:#F2F3F5;border-color:#D0D3D6;}
+  .field{border-bottom:1px dashed #EEF0F3;padding:10px 0;}
+  .flabel{font-size:12px;color:#8F959E;margin-bottom:2px;}
+  .fval{font-size:14px;color:#1F2329;line-height:1.6;white-space:pre-wrap;}
+  .fedit{font-size:11px;color:#B0B4B9;margin-left:6px;}
+  .inp{width:100%;border:1px solid #DCE0E5;border-radius:8px;padding:8px 10px;font-size:14px;outline:none;background:#fff;}
+  .inp:focus{border-color:#1677FF;box-shadow:0 0 0 3px #EAF2FF;}
+  .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:36px;padding:0 16px;
+       border-radius:8px;font-size:14px;font-weight:500;cursor:pointer;transition:.15s;border:1px solid transparent;}
+  .btn-pri{background:#1677FF;color:#fff;}
+  .btn-pri:hover{background:#0F5FD6;}
+  .btn-line{background:#fff;border-color:#DCE0E5;color:#1F2329;}
+  .btn-line:hover{border-color:#1677FF;color:#1677FF;}
+  .btn-danger{background:#fff;border-color:#F5C2C7;color:#C9353F;}
+  .btn-danger:hover{background:#FDECEE;}
+  .btn:disabled{opacity:.45;cursor:not-allowed;}
+  .flowwrap{overflow:auto;cursor:grab;background:#FAFBFC;border-radius:10px;}
+  .flowwrap.dragging{cursor:grabbing;}
+  .sheet-mask{position:fixed;inset:0;background:rgba(15,23,42,.45);z-index:60;display:flex;align-items:center;justify-content:center;padding:16px;}
+  .sheet{background:#fff;border-radius:14px;width:100%;max-width:520px;max-height:86vh;overflow:auto;box-shadow:0 16px 48px rgba(0,0,0,.18);}
+  .toast{position:fixed;left:50%;bottom:40px;transform:translateX(-50%);z-index:80;background:rgba(31,35,41,.94);
+         color:#fff;font-size:13px;padding:9px 16px;border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.18);}
+  .chip{display:inline-flex;align-items:center;gap:4px;height:24px;padding:0 8px;border-radius:6px;background:#F2F3F5;
+        color:#41464D;font-size:12px;}
+  .mono{font-variant-numeric:tabular-nums;letter-spacing:.2px;}
+  .gtext{font-size:11px;fill:#1F2329;font-weight:600;dominant-baseline:middle;}
+  .gsub{font-size:9px;fill:#8F959E;dominant-baseline:middle;}
+  .gstage{font-size:12px;fill:#41464D;font-weight:700;}
+  .glane{font-size:11px;fill:#646A73;font-weight:600;}
+  .clickable{cursor:pointer;}
+  .fade{animation:fade .18s ease;}
+  @keyframes fade{from{opacity:0;transform:translateY(3px);}to{opacity:1;transform:none;}}
+  /* 通知抽屉 */
+  .drawer-mask{position:fixed;inset:0;background:rgba(15,23,42,.35);z-index:60;}
+  .drawer{position:fixed;top:0;right:0;bottom:0;width:100%;max-width:400px;background:#fff;z-index:61;
+          box-shadow:-8px 0 32px rgba(0,0,0,.12);display:flex;flex-direction:column;animation:slideIn .2s ease;}
+  @keyframes slideIn{from{transform:translateX(28px);opacity:.5;}to{transform:none;opacity:1;}}
+  /* 字段级错误 */
+  .err{display:none;font-size:11.5px;color:#C9353F;margin-top:4px;}
+  .err.on{display:block;}
+  .inp.bad{border-color:#E34D59;box-shadow:0 0 0 3px #FDECEE;}
+  /* 打印版式（浏览器打印 / 导出 PDF） */
+  .print-only{display:none;}
+  #printArea{display:none;}
+  @media print{
+    header,.side,.mobilebar,.no-print,#layer,#toast,.sticky.bottom-0{display:none !important;}
+    html,body{background:#fff;}
+    .card{border:none;border-radius:0;box-shadow:none;}
+    .print-only{display:block !important;}
+    .print-watermark{display:block !important;}
+    .flowwrap{max-height:none !important;overflow:visible !important;}
+    #main{padding:0 !important;}
+    body.printing #main,body.printing header,body.printing .side,body.printing .mobilebar,body.printing #toast{display:none !important;}
+    body.printing #printArea{display:block !important;}
+    #printArea{font-size:11px;color:#1F2329;}
+    #printArea .p-head{display:flex;justify-content:space-between;align-items:flex-start;border-bottom:2px solid #1F2329;padding-bottom:6px;margin-bottom:10px;}
+    #printArea .p-title{font-size:16px;font-weight:700;}
+    #printArea .p-sub{font-size:10px;color:#646A73;margin-top:2px;}
+    #printArea h3{font-size:12px;margin:10px 0 4px;border-left:3px solid #1677FF;padding-left:6px;}
+    #printArea table{width:100%;border-collapse:collapse;margin:2px 0 8px;}
+    #printArea th,#printArea td{border:1px solid #C9CDD4;padding:3px 6px;text-align:left;vertical-align:top;}
+    #printArea th{background:#F2F3F5;font-weight:600;width:110px;}
+    #printArea .p-flow{border-bottom:1px dashed #DCE0E5;padding:3px 0;page-break-inside:avoid;}
+    #printArea .p-flow b{font-weight:600;}
+    #printArea .p-foot{margin-top:12px;border-top:1px solid #C9CDD4;padding-top:4px;font-size:9.5px;color:#646A73;display:flex;justify-content:space-between;}
+    #printArea .p-watermark{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
+      font-size:90px;font-weight:800;color:#EFF1F4;letter-spacing:10px;transform:rotate(-18deg);z-index:-1;}
+  }
+  .print-watermark{display:none;position:fixed;inset:0;z-index:0;pointer-events:none;
+    align-items:center;justify-content:center;font-size:96px;font-weight:800;
+    color:#E9EBEF;letter-spacing:12px;transform:rotate(-18deg);}
+  @media print{ .print-watermark{display:flex !important;} }
+  @media (max-width:1023px){ .side{display:none;} .mobilebar{display:flex;} }
+  @media (min-width:1024px){ .mobilebar{display:none;} }
+  @media (max-width:640px){ .flowwrap{max-height:58vh;} }
+</style>
+</head>
+<body>
+
+<!-- 顶栏 -->
+<header class="sticky top-0 z-40 bg-white border-b border-[#E9EBEF]">
+  <div class="max-w-[1400px] mx-auto h-14 px-4 flex items-center gap-3">
+    <div class="flex items-center gap-2">
+      <div class="w-7 h-7 rounded-lg bg-pri-500 text-white flex items-center justify-center text-[13px] font-bold">E</div>
+      <span class="font-semibold text-[15px]">工程变更审批</span>
+      <span class="chip ml-1">ECN</span>
+    </div>
+    <div class="flex-1"></div>
+    <div class="hidden md:flex items-center gap-2 h-9 px-3 rounded-lg bg-[#F5F6F8] w-[280px]">
+      <span class="text-[#8F959E] text-sm">🔍</span>
+      <input id="q" class="bg-transparent outline-none text-sm w-full" placeholder="搜索单号 / 料号 / 标题">
+    </div>
+    <div class="flex items-center gap-2">
+      <button class="relative w-9 h-9 rounded-lg hover:bg-[#F2F3F5] flex items-center justify-center" onclick="openNotices()" title="通知">
+        <span class="text-[16px] leading-none">🔔</span>
+        <span id="bellDot" class="hidden absolute top-0.5 right-0.5 min-w-[15px] h-[15px] px-1 rounded-full bg-[#E34D59] text-white text-[9px] leading-[15px] text-center font-semibold">0</span>
+      </button>
+      <button class="btn btn-line hidden md:inline-flex" onclick="openHelp()">❔ 帮助</button>
+      <div class="flex items-center gap-2 pl-2 border-l border-[#E9EBEF]">
+        <span id="meAva" class="w-7 h-7 rounded-full bg-pri-100 text-pri-700 flex items-center justify-center text-[12px] font-bold">王</span>
+        <div class="hidden md:block leading-tight">
+          <div id="meName" class="text-[13px] font-medium">王建国</div>
+          <div id="meDept" class="text-[11px] text-[#8F959E]">项目管理部</div>
+        </div>
+        <select id="whoAmI" onchange="switchUser(this.value)" title="演示视角切换"
+          class="text-[11px] border border-[#DCE0E5] rounded-md px-1 py-0.5 bg-white text-[#646A73] max-w-[86px]"></select>
+      </div>
+    </div>
+  </div>
+  <!-- 移动端 Tab -->
+  <div class="mobilebar px-3 pb-2 gap-1 overflow-x-auto">
+    <div class="tab on" data-mtab="todo" onclick="setTab('todo')">待处理 <span id="mbTodo"></span></div>
+    <div class="tab" data-mtab="done" onclick="setTab('done')">已处理</div>
+    <div class="tab" data-mtab="mine" onclick="setTab('mine')">我发起的</div>
+    <div class="tab" data-mtab="cc" onclick="setTab('cc')">抄送我的</div>
+    <div class="tab" data-mtab="draft" onclick="setTab('draft')">草稿</div>
+    <div class="tab" data-mtab="create" onclick="go('create')">＋发起</div>
+  </div>
+</header>
+
+<div class="max-w-[1400px] mx-auto flex gap-5 px-4 py-5">
+  <!-- 左侧导航 -->
+  <aside class="side w-[208px] shrink-0">
+    <div class="card p-2 sticky top-20">
+      <div class="px-2 py-1.5 text-[11px] font-semibold text-[#8F959E]">审批中心</div>
+      <div class="navitem on" data-nav="todo" onclick="setTab('todo')">
+        <span>📥</span><span class="flex-1">待我处理</span><span id="navTodo" class="text-[11px] text-pri-600 font-semibold"></span>
+      </div>
+      <div class="navitem" data-nav="done" onclick="setTab('done')"><span>✅</span><span>已处理</span></div>
+      <div class="navitem" data-nav="mine" onclick="setTab('mine')"><span>📤</span><span>我发起的</span></div>
+      <div class="navitem" data-nav="all" id="navAll" style="display:none" onclick="setTab('all')"><span>🗂</span><span>全部单据</span></div>
+      <div class="navitem" data-nav="cc" onclick="setTab('cc')">
+        <span>📨</span><span class="flex-1">抄送我的</span><span id="navCc" class="text-[11px] text-[#B25E00] font-semibold"></span>
+      </div>
+      <div class="navitem" data-nav="draft" onclick="setTab('draft')">
+        <span>📝</span><span class="flex-1">草稿</span><span id="navDraft" class="text-[11px] text-[#8F959E] font-semibold"></span>
+      </div>
+      <div class="my-2 border-t border-[#F0F1F3]"></div>
+      <div class="navitem" data-nav="create" onclick="go('create')"><span>＋</span><span>发起变更</span></div>
+      <div class="navitem" data-nav="templates" onclick="go('templates')"><span>🗂</span><span>模板库</span></div>
+      <div class="navitem" data-nav="graph" onclick="go('graph')"><span>🗺</span><span>流程图</span></div>
+      <div class="my-2 border-t border-[#F0F1F3]"></div>
+      <div class="px-2 py-2 text-[11px] leading-relaxed text-[#8F959E]">
+        原型 v1.0 · 模仿钉钉 OA 审批<br>
+        模板 ECN v1.0.0 · 36 节点
+      </div>
+    </div>
+  </aside>
+
+  <!-- 主区 -->
+  <main id="main" class="flex-1 min-w-0"></main>
+</div>
+
+<div id="layer"></div>
+<div id="printArea"></div>
+<div id="toast"></div>
+
+<script>
+/* ============================ 数据 ============================ */
+const PEOPLE = {
+  wangjg:{name:'王建国', dept:'项目管理部', title:'项目经理', color:'#1677FF'},
+  liuxd:{name:'刘旭东', dept:'研发设计部', title:'设计主管', color:'#7B61FF'},
+  chenjp:{name:'陈建平', dept:'品质部', title:'品质主管', color:'#00A870'},
+  zhaolei:{name:'赵磊', dept:'商务采购部', title:'采购主管', color:'#FF7D00'},
+  sunyf:{name:'孙一帆', dept:'商务业务部', title:'商务主管', color:'#E34D59'},
+  zhoumin:{name:'周敏', dept:'PMC', title:'PMC 主管', color:'#0FA3B1'},
+  hulb:{name:'胡立波', dept:'制造部', title:'制造主管', color:'#B25E00'},
+  dengwei:{name:'邓伟', dept:'工模部', title:'模具工程师', color:'#8F959E', left:true},   // 已离职：演示审批人异常兜底
+  admin:{name:'系统管理员', dept:'IT 管理部', title:'管理员', color:'#646A73', admin:true},
+  guest:{name:'外部访客', dept:'非项目成员', title:'访客', color:'#8F959E', outsider:true},
+};
+let ME = { id:'wangjg' };
+// 演示视角切换：权限口径与方案 §7 一致（管理员可见全部，无关人 404）
+function switchUser(uid){
+  if(!PEOPLE[uid]) return;
+  ME = { id:uid };
+  S.route='list'; S.tab='todo'; S.id=''; S.edit=false;
+  S.from=''; S.st=''; S.q=''; S.range='30d'; S.ccFilter=''; S.ccSel={}; S.page=1; S.assignOverride={};
+  const q=$('#q'); if(q) q.value='';
+  render(); window.scrollTo({top:0});
+  toast('视角已切换：'+PEOPLE[uid].name);
+}
+// 通讯录在职判定：模板固定成员离职 → 节点阻断，等发起人指派（不自动通过）
+function isActive(u){ const p=PEOPLE[u]; return !!p && !p.left && !p.admin && !p.outsider; }
+function isAdmin(){ return !!PEOPLE[ME.id].admin; }
+function isOutsiderUser(){ return !!PEOPLE[ME.id].outsider; }
+const LANES = [
+  {k:'biz',t:'商务业务'},{k:'design',t:'研发设计'},{k:'proj',t:'项目'},{k:'qa',t:'质量'},
+  {k:'purchase',t:'商务采购'},{k:'mfg',t:'制造'},{k:'tool',t:'工模'},{k:'pmc',t:'PMC'}
+];
+const STAGES = [
+  {k:'s1',t:'变更可行性评估',rows:[4,14]},
+  {k:'s2',t:'变更有效性验证',rows:[15,22]},
+  {k:'s3',t:'变更执行',rows:[23,26]},
+];
+// 36 个节点：k key, t type, n 名称, s 阶段, l 泳道, r 行号, u 处理人
+function N(k,t,n,s,l,r,u,extra){ return Object.assign({k,t,n,s,l,r,u:u||[],x:extra||{}},{}); }
+const NODES = [
+  N('apply','start','发起工程变更申请','s1','proj',4,['starter']),
+  N('sw_source','condition','按来源分流','s1','proj',4,[]),
+  N('s_eco','handle','接收客户 ECO','s1','biz',5,['sunyf']),
+  N('s_ecr_int','handle','接收内部 ECR','s1','proj',5,['wangjg']),
+  N('s_ecr_sup','handle','接收供应商 ECR','s1','purchase',5,['zhaolei']),
+  N('n_group','handle','组建评估小组 · 编制编号','s1','proj',6,['wangjg']),
+  N('n_apply_doc','handle','书面提出评估需求','s1','proj',7,['wangjg']),
+  N('n_risk','handle','可行性与风险评估','s1','design',8,['liuxd']),
+  N('ap1','approval','是否可行且风险可控？','s1','proj',9,['wangjg','liuxd','chenjp'],{policy:'all'}),
+  N('n_mat','handle','受影响物料统计','s1','pmc',10,['zhoumin']),
+  N('n_mold','handle','受影响模具评估','s1','design',11,['liuxd'],{skip:'mold'}),
+  N('n_fix','handle','受影响夹治具评估','s1','proj',11,['wangjg'],{skip:'fixture'}),
+  N('n_gauge','handle','受影响检具评估','s1','qa',11,['chenjp'],{skip:'gauge'}),
+  N('n_doc','handle','受影响文件评估','s1','proj',12,['wangjg','chenjp']),
+  N('n_cost','handle','费用评估','s1','proj',13,['wangjg']),
+  N('n_level','handle','确定变更等级','s1','proj',14,['wangjg']),
+  N('n_cust','handle','客户沟通（内容/费用/等级）','s2','biz',15,['sunyf']),
+  N('ap2','approval','客户是否同意变更？','s2','biz',16,['sunyf'],{policy:'any'}), // 16 仅为与同泳道的 n_cust 错开；模板 row=15，执行顺序按 nodes
+  N('n_brief','handle','召开变更说明会','s2','proj',16,['wangjg']),
+  N('n_upd_mold','handle','受影响模具更新','s2','design',17,['liuxd','dengwei'],{skip:'mold'}),
+  N('n_upd_fix','handle','夹治具与作业文件更新','s2','proj',17,['wangjg'],{skip:'fixture'}),
+  N('n_upd_gauge','handle','检具与检验文件更新','s2','qa',17,['chenjp'],{skip:'gauge'}),
+  N('n_upd_sup','handle','供应商变更跟踪与采购','s2','purchase',17,['zhaolei'],{skip:'material'}),
+  N('n_follow','handle','跟进更改事项完成','s2','proj',18,['wangjg']),
+  N('n_wo','handle','排配量试生产工令','s2','pmc',19,['zhoumin']),
+  N('n_trial','handle','执行量试生产','s2','mfg',20,['hulb']),
+  N('n_check','handle','变更检查 · 量试品质追踪','s2','qa',21,['chenjp']),
+  N('ap3','approval','量试是否合格？','s2','qa',22,['chenjp'],{policy:'any'}), // 22 仅为与同泳道的 n_check 错开；模板 row=21，执行顺序按 nodes
+  N('n_sample','handle','送样客户确认（可选）','s2','biz',22,['sunyf'],{optional:true}),
+  N('n_ecn','handle','发布正式 ECN','s3','proj',23,['wangjg']),
+  N('n_sup_mat','handle','供应商处物料处理与新料采购','s3','purchase',24,['zhaolei'],{skip:'material'}),
+  N('n_pmc_mat','handle','物料处理与切换时间','s3','pmc',24,['zhoumin']),
+  N('n_switch','handle','在线执行切换','s3','mfg',25,['hulb']),
+  N('n_qc','handle','切换品质管理与追溯','s3','qa',26,['chenjp']),
+  N('n_close','handle','变更执行追踪至结案','s3','proj',26,['wangjg']),
+  N('end','end','流程结束','s3','proj',26,[]),
+];
+const NODE_MAP = {}; NODES.forEach(n=>NODE_MAP[n.k]=n);
+/* 节点时限（小时）与三档提醒：75% 临期 / 100% 逾期 / 200% 严重逾期（方案 §5.6） */
+const SLA_H = { s_eco:8, s_ecr_int:8, s_ecr_sup:8, n_group:8, n_apply_doc:8, ap1:24, n_risk:24,
+  n_mat:24, n_mold:16, n_fix:16, n_gauge:16, n_doc:16, n_cost:16, n_level:8, n_cust:48, ap2:24,
+  n_brief:24, n_upd_mold:72, n_upd_fix:72, n_upd_gauge:72, n_upd_sup:72, n_follow:16, n_wo:8,
+  n_trial:48, n_check:24, ap3:24, n_sample:72, n_ecn:8, n_sup_mat:48, n_pmc_mat:24, n_switch:24,
+  n_qc:24, n_close:72 };
+function slaOf(k){ return SLA_H[k]||24; }
+function slaState(x,k){
+  const n=x.nodes[k]; if(!n) return null;
+  // 时限快照：发起时按统一倍率 + 逐节点覆盖算好后落在实例上（方案 §5.6）
+  const limit=(x.slaH && x.slaH[k]) || slaOf(k), used=+(n.elapsedH||0), pct=limit?used/limit:0;
+  const stage = pct>=2?3 : pct>=1?2 : pct>=0.75?1 : 0;
+  return { limit, used, pct, stage };
+}
+const SLA_TXT = { 1:'临期', 2:'逾期', 3:'严重逾期' };
+const TPL = { id:'ecn', name:'工程变更申请（ECN）', version:'1.0.0',
+  summary:'从申请、可行性评估、客户确认、量试验证到正式切换的完整审批流',
+  counts:{stage:3, lane:8, node:36, approval:3, field:28} };
+
+const STATUS_TXT = { doing:'审批中', approved:'已通过', rejected:'已拒绝', revoked:'已撤销' };
+/* 管理员「终止」是撤销终态 + terminated 标记，展示上区分「已终止」 */
+function statTxt(x){ return (x&&x.terminated)?'已终止':(STATUS_TXT[x&&x.status]||((x&&x.status)||'')); }
+const ACTION_TXT = { submit:'提交办理', agree:'同意', reject:'拒绝', return:'退回', add_sign:'加签知会',
+  transfer:'转交', revoke:'撤销', assign:'改派', skip:'标记不需要', finish:'流程结束', terminate:'终止流程',
+  invite:'@ 拉入本单', remove_cc:'移除抄送人' };
+const NSTAT = { done:'已完成', doing:'处理中', pending:'待开始', skipped:'已跳过', rejected:'已拒绝', returned:'已退回' };
+/* 4 类来源（方案 §9.4 / Excel J4）；ecr_internal 仅作旧数据兼容别名 */
+const SOURCE_TXT = { eco:'客户 ECO', ecr_supplier:'供应商 ECR', ecr_new:'新品导入 ECR',
+  ecr_improve:'量产/内部改进 ECR', ecr_internal:'内部 ECR' };
+function entryOf(src){
+  return { eco:'s_eco', ecr_supplier:'s_ecr_sup', ecr_new:'s_ecr_int', ecr_improve:'s_ecr_int', ecr_internal:'s_ecr_int' }[src] || 's_ecr_int';
+}
+
+/* 执行顺序（原型内把并行支线线性化：模具→夹治具→检具→文件→…） */
+function execOrder(src){
+  const entry = entryOf(src);
+  return ['apply','sw_source',entry,'n_group','n_apply_doc','n_risk','ap1','n_mat',
+    'n_mold','n_fix','n_gauge','n_doc','n_cost','n_level','n_cust','ap2','n_brief',
+    'n_upd_mold','n_upd_fix','n_upd_gauge','n_upd_sup','n_follow','n_wo','n_trial','n_check','ap3',
+    'n_sample','n_ecn','n_sup_mat','n_pmc_mat','n_switch','n_qc','n_close','end'];
+}
+
+let SEQ = 6;
+function newInst(o){
+  const order = execOrder(o.source);
+  const idx = o.at ? order.indexOf(o.at) : order.length-1;
+  const nodes = {};
+  let t = 0;
+  const tm = ()=>{ t+=7; return '10-26 '+(9+Math.floor(t/60))+':'+String(t%60).padStart(2,'0'); };
+  NODES.forEach(n=>{ const ov=(o.assignees&&o.assignees[n.k]&&o.assignees[n.k].length)?o.assignees[n.k]:n.u;
+    nodes[n.k] = {status:'pending', assignees:ov.slice(), votes:{}, opinion:'', at:'', by:'', nodeData:{}}; });
+  // 未走到的分支入口
+  ['s_eco','s_ecr_int','s_ecr_sup'].forEach(k=>{ if(k!==entryOf(o.source)) nodes[k].status='skipped'; });
+  // 影响范围跳过（与模板 skip_when 逐条对齐，方案 §9.4）
+  if(o.impact){
+    const has = k => o.impact.includes(k);
+    const skipMap = {
+      n_mold: !has('mold'), n_upd_mold: !has('mold'),
+      n_fix: !has('fixture'),
+      n_upd_fix: !has('fixture') && !has('doc'),      // 夹治具更新合并了作业指导文件更新
+      n_gauge: !has('gauge'),
+      n_upd_gauge: !has('gauge') && !has('doc'),      // 检具更新合并了检验指导文件更新
+      n_upd_sup: !has('material'), n_sup_mat: !has('material')
+      // n_doc / n_mat / n_pmc_mat 不跳过：文件评估是通用判断，物料统计与切换始终执行
+    };
+    Object.keys(skipMap).forEach(k=>{ if(skipMap[k] && nodes[k]) nodes[k].status='skipped'; });
+  }
+  order.forEach((k,i)=>{
+    if(nodes[k].status==='skipped') return;
+    if(i<idx){ nodes[k].status='done'; nodes[k].at=tm(); nodes[k].by = NODE_MAP[k].u[0]||'wangjg'; }
+    else if(i===idx){ nodes[k].status='doing'; nodes[k].at=tm(); }
+  });
+  if(o.status==='rejected'){
+    nodes[o.at].status='rejected'; nodes[o.at].by=o.rejectBy; nodes[o.at].opinion=o.rejectOpinion||'';
+  }
+  if(o.status==='approved'){ NODES.forEach(n=>{ if(nodes[n.k].status!=='skipped'){ nodes[n.k].status='done'; if(!nodes[n.k].at) nodes[n.k].at=tm(); if(!nodes[n.k].by) nodes[n.k].by=n.u[0]||'wangjg'; } }); }
+  if(o.status==='rejected'){ order.slice(idx).forEach(k=>{ if(nodes[k].status!=='skipped'&&k!==o.at) nodes[k].status='skipped'; }); }
+  (o.votes||[]).forEach(v=>{ nodes[v.k].votes[v.u]={v:v.v, at:v.at||'10-26 14:20', op:v.op||''}; });
+  if(o.opinions) Object.keys(o.opinions).forEach(k=>{ nodes[k].opinion=o.opinions[k]; });
+  return {
+    no:o.no, title:o.title, tpl:'工程变更申请（ECN）', tplVer:'1.0.0',
+    status:o.status, source:o.source, starter:o.starter,
+    startedAt:o.startedAt, finishedAt:o.finishedAt||'',
+    cur:o.status==='doing' ? (o.at||order[idx]) : '', stage:o.at?NODE_MAP[o.at].s:'s3',
+    rework:o.rework||0, nodes, cc:o.cc||[], files:o.files||[],
+    comments:o.comments||[], form:o.form, curStage: o.at ? NODE_MAP[o.at].s : 's3',
+  };
+}
+
+const FORM_A = {
+  source:'eco', ecn_no:'ECO-2026-0831', partner:'ABB 传动', part_no:'SM-80-2200',
+  part_name:'伺服电机端盖', change_kind:['design','material'], expect_date:'2026-11-15',
+  before:'端盖壁厚 3.0mm，压铸后需二次车削加工，单件工时 4.2 分钟。',
+  after:'壁厚改为 3.5mm，一次压铸成型，取消二次车削，单件工时降至 2.6 分钟。',
+  reason:'客户要求提升防护等级至 IP65，同时承受年度降价 3% 的成本压力。',
+  impact:['mold','doc','material'],
+  feasible:'yes', risk_level:'mid', risk_action:'模具首件需做 3 模验证；压铸缩水率变化由设计复核。',
+  level:'immediate',
+  mat_table:[{kind:'半成品',part_no:'SM-80-2200-01',qty:820,stock:260,wip:340,transit:220,disposal:'返工'}],
+  cost_table:[{item:'模具修改费',amount:18000,bearer:'客户'},{item:'旧版端盖报废',amount:4200,bearer:'公司内部'}],
+  attach_before:['端盖改型对比图.pdf（286KB）','现有模具照片.jpg（1.2MB）'],
+};
+
+const DB = [
+  newInst({ // A：待我处理（会签 ap1，我未投）
+    no:'ECN-20261026-001', title:'ECN变更 · SM-80-2200 伺服电机端盖改型',
+    status:'doing', source:'eco', at:'ap1', starter:'sunyf', startedAt:'10-26 10:12',
+    impact:['mold','doc','material'], form:FORM_A,
+    votes:[{k:'ap1',u:'liuxd',v:'agree',at:'10-26 14:20',op:'结构可成型，需注意顶出平衡'}],
+    comments:[
+      {by:'zhoumin',at:'10-26 11:40',body:'在途 220 件预计 10-28 到厂，建议先冻结这部分库存。'},
+    ],
+    files:[{name:'端盖变更前后对比.pdf',size:'286KB',by:'sunyf',at:'10-26 10:12'}],
+    cc:['zhoumin'],
+  }),
+  newInst({ // B：待我处理（费用评估）+ 我发起的
+    no:'ECN-20261026-002', title:'ECN变更 · CU-12-0450 端子镀层厚度调整',
+    status:'doing', source:'ecr_improve', at:'n_cost', starter:'wangjg', startedAt:'10-26 09:05',
+    impact:['material','doc'],
+    form:Object.assign({},FORM_A,{source:'ecr_improve',ecn_no:'ECR-2026-0412',part_no:'CU-12-0450',
+      part_name:'接线端子', before:'镀锡层 3~5μm，盐雾 24h。', after:'镀锡层 5~8μm，盐雾 48h。',
+      reason:'客户端出现 2 起氧化不良，需提升耐蚀性。', impact:['material','doc'], level:'natural'}),
+    opinions:{ap1:'风险可控，同意导入。'},
+    cc:[],
+  }),
+  newInst({ // C：已通过 + 我发起的
+    no:'ECN-20261020-002', title:'ECN变更 · MJ-33-1180 注塑模腔数 2→4',
+    status:'approved', source:'eco', starter:'wangjg', startedAt:'10-20 09:30', finishedAt:'10-23 16:40',
+    impact:['mold','fixture','material'],
+    form:Object.assign({},FORM_A,{ecn_no:'ECO-2026-0790',part_no:'MJ-33-1180',part_name:'上盖',
+      before:'一模 2 腔，日产能 1.8 万件。', after:'一模 4 腔，日产能 3.4 万件。', level:'immediate'}),
+    votes:[{k:'ap1',u:'wangjg',v:'agree',at:'10-20 14:05',op:'模具结构可行，同意开改'}],
+    cc:['sunyf'],
+  }),
+  newInst({ // D：已拒绝（我在 ap1 同意过，故出现在"已处理"）
+    no:'ECN-20261015-001', title:'ECN变更 · LB-05-0072 包装标签改版',
+    status:'rejected', source:'eco', at:'ap2', starter:'wangjg', startedAt:'10-15 14:20', finishedAt:'10-17 11:05',
+    impact:['doc'],
+    rejectBy:'sunyf', rejectOpinion:'客户市场部未批准新标签版式，本季度不做切换。',
+    form:Object.assign({},FORM_A,{ecn_no:'ECO-2026-0761',part_no:'LB-05-0072',part_name:'包装标签',
+      before:'旧版标签，条码区 40×20mm。', after:'新版标签，增加二维码与法规标识。',
+      reason:'欧盟新规要求加贴二维码。', impact:['doc'], level:'natural'}),
+    votes:[{k:'ap1',u:'wangjg',v:'agree',at:'10-16 09:12',op:'文件类变更，无需量试'}],
+    cc:[],
+  }),
+  newInst({ // E：抄送我的
+    no:'ECN-20261023-005', title:'ECN变更 · ST-77-0310 定子铁芯叠厚变更',
+    status:'doing', source:'ecr_supplier', at:'n_ecn', starter:'zhaolei', startedAt:'10-23 15:00',
+    impact:['material','doc'],
+    form:Object.assign({},FORM_A,{source:'ecr_supplier',ecn_no:'ECR-2026-0399',partner:'精达冲压',
+      part_no:'ST-77-0310',part_name:'定子铁芯', before:'叠厚 45.0mm，供应商硅钢片 0.35mm。',
+      after:'叠厚 45.0mm，改用 0.30mm 硅钢片，片数 150→175。',
+      reason:'供应商 0.35mm 硅钢片停产，提出替代方案。', impact:['material','doc'], level:'immediate'}),
+    cc:['wangjg','chenjp'],
+  }),
+];
+
+/* F：审批人离职 · 节点阻断（待指派） */
+(function seedBlocked(){
+  const x = newInst({
+    no:'ECN-20261024-003', title:'ECN变更 · MJ-33-1180 上盖浇口位置调整',
+    status:'doing', source:'ecr_new', at:'n_upd_mold', starter:'wangjg', startedAt:'10-24 09:15',
+    impact:['mold','doc'],
+    form:Object.assign({},FORM_A,{source:'ecr_new',ecn_no:'ECR-2026-0408',part_no:'MJ-33-1180',
+      part_name:'上盖', before:'侧浇口 2 点进胶，熔接线位于外观面。', after:'改为扇形浇口 1 点进胶，熔接线移至非外观面。',
+      reason:'缓解外观熔接线不良（月均 1200 件）。', impact:['mold','doc'], level:'immediate'}),
+    cc:['chenjp'],
+  });
+  // 「受影响模具更新」模板成员含已离职的邓伟，且当前只剩他 → 节点阻断
+  x.nodes.n_upd_mold.assignees = ['dengwei'];
+  x.nodes.n_upd_mold.status = 'blocked';
+  DB.push(x);
+})();
+
+/* 超时演示数据：当前节点的已用时长（原型无实时时钟，用固定值演示三档） */
+(function seedSla(){
+  const m = { 'ECN-20261026-001':18.5, 'ECN-20261026-002':16.5, 'ECN-20261023-005':30 };
+  DB.forEach(x=>{ if(x.cur && m[x.no]!=null) x.nodes[x.cur].elapsedH = m[x.no]; });
+})();
+
+/* 草稿：owner + template 唯一，不占编号、不建节点、不通知任何人 */
+const DRAFTS = [
+  { id:'drf-1', owner:ME.id, template_id:'ecn', title:'未命名草稿', updated_at:'11-16 09:42',
+    form:{ source:'ecr_supplier', ecn_no:'ECR-2026-0455', partner:'精达冲压', part_no:'ST-77-0310',
+      part_name:'定子铁芯', expect_date:'2026-12-10', change_kind:['material'], impact:['material','doc'],
+      before:'叠厚 45.0mm，供应商 0.35mm 硅钢片。', after:'叠厚 45.0mm，改用 0.30mm 硅钢片，片数 150→175。',
+      reason:'供应商 0.35mm 硅钢片停产，提出替代方案。' } },
+];
+
+/* 站内通知（与企微推送分表；未读 = read_at 为空） */
+const NOTICES = [
+  { id:'nt-1', userid:ME.id, instance_id:'ECN-20261026-001', group_key:'todo', kind:'todo',
+    title:'待你处理 · 是否可行且风险可控？', body:'ECN-20261026-001 · 伺服电机端盖改型 · 会签待你投票',
+    read_at:'', created_at:'10-26 14:22' },
+  { id:'nt-2', userid:ME.id, instance_id:'ECN-20261023-005', group_key:'cc', kind:'cc',
+    title:'抄送给你 · 无需处理', body:'ECN-20261023-005 · 定子铁芯叠厚变更',
+    read_at:'', created_at:'10-23 15:02' },
+  { id:'nt-3', userid:ME.id, instance_id:'ECN-20261020-002', group_key:'result', kind:'approved',
+    title:'审批通过', body:'ECN-20261020-002 已通过，耗时 3 天 7 小时',
+    read_at:'10-23 16:45', created_at:'10-23 16:40' },
+  { id:'nt-4', userid:ME.id, instance_id:'ECN-20261024-003', group_key:'result', kind:'blocked',
+    title:'节点阻断 · 审批人已离职', body:'ECN-20261024-003 的「受影响模具更新」审批人已离职，请指派',
+    read_at:'', created_at:'10-24 09:20' },
+];
+let NSEQ = 100;
+/* 站内通知：同日 + 同单 + 同类型合并为一条（方案 §4.7 聚合），未读数只算合并后的条数 */
+function pushNotice(o){
+  const n=Object.assign({ id:'nt'+(++NSEQ), userid:ME.id, read_at:'', created_at:now(), count:1 }, o);
+  const day=String(n.created_at).slice(0,5);
+  const dup=NOTICES.find(v=> v.userid===n.userid && v.instance_id===n.instance_id && v.kind===n.kind
+    && (v.group_key||'')===(n.group_key||'') && !v.read_at && String(v.created_at).slice(0,5)===day);
+  if(dup){ dup.count=(dup.count||1)+1; dup.title=n.title; dup.body=n.body; dup.created_at=n.created_at; return dup; }
+  NOTICES.unshift(n); return n;
+}
+/* 超时提醒三档：临期 75% / 逾期 100% / 严重逾期 200%，同节点同档只提醒一次 */
+function sweepSla(){
+  DB.forEach(x=>{
+    if(x.status!=='doing' || !x.cur) return;
+    const n=x.nodes[x.cur]; if(!n || n.status!=='doing') return;
+    const s=slaState(x,x.cur); if(!s || !s.stage) return;
+    if((n.remindStage||0)>=s.stage) return;
+    n.remindStage=s.stage;
+    const title=SLA_TXT[s.stage]+' · '+NODE_MAP[x.cur].n;
+    const body=x.no+' 已用 '+s.used.toFixed(1)+'h / 限时 '+s.limit+'h';
+    // v1.2：逐级加人——75% 处理人；100% 处理人+发起人；200% 处理人+发起人+管理员
+    const base=(n.assignees||[]).filter(isActive);
+    const recips = s.stage>=2 ? Array.from(new Set(base.concat([x.starter], s.stage>=3?['admin']:[]))) : base;
+    recips.filter(u=>PEOPLE[u]).forEach(u=>pushNotice({ userid:u, instance_id:x.no, group_key:'result', kind:'overdue', title, body }));
+  });
+}
+
+/* ============================ 状态与通用 ============================ */
+const S = { route:'list', tab:'todo', id:'', detailTab:'form', q:'', st:'', from:'', range:'30d',
+            sheet:null, zoom:0.8, edit:false, draftId:'', ccFilter:'',
+            showChanges:false, page:1, ccSel:{}, rowSeq:0, showTrash:false, assignOverride:{} };
+const TODAY = new Date(2026,10,16,18,0).getTime();   // 原型基准日：2026-11-16
+function ts(s){
+  const m=/^(\d{2})-(\d{2})\s+(\d{2}):(\d{2})$/.exec(String(s||'').trim());
+  if(!m) return 0;
+  return new Date(2026, +m[1]-1, +m[2], +m[3], +m[4]).getTime();
+}
+/* 筛选条件全部进 URL：q / st / from / range（分享、刷新后保持同一屏） */
+const TABS = ['todo','done','mine','cc','draft','all'];
+/* URL 模型（方案 §3.2 / §10.3）：`/ecn?no=…&view=…` 为主；旧 hash 仅兼容
+   `?no=` 与 `?id=` 同义，单独出现即可直达详情（企微卡片落地页依赖这一点） */
+(function initFromURL(){
+  const u = new URLSearchParams(location.search);
+  const raw=(location.hash||'').replace(/^#\/?/,'');
+  const hi=raw.indexOf('?');
+  const rp=new URLSearchParams(hi>=0?raw.slice(hi+1):'');
+  const get=k=>u.get(k)||rp.get(k)||'';
+  const route=get('route'), tab=get('tab'), id=get('no')||get('id'), view=get('view');
+  if(TABS.includes(tab)) S.tab=tab;
+  if(get('q')) S.q=get('q');
+  if(['doing','approved','rejected','revoked'].includes(get('st'))) S.st=get('st');
+  if(get('from')) S.from=get('from');
+  if(['7d','30d','90d','all'].includes(get('range'))) S.range=get('range');
+  if(id && DB.some(x=>x.no===id)){ S.route='detail'; S.id=id; }
+  else if(['create','graph','templates'].includes(route)) S.route=route;
+  else if(['graph','templates'].includes(get('page'))) S.route=get('page');
+  if(['form','flow','graph'].includes(view)) S.detailTab=view;
+  // 兼容旧 hash：#detail/ECN-20261026-001/flow 或 #todo?st=doing
+  const h=hi>=0?raw.slice(0,hi):raw;
+  if(h){
+    const [r,a,b]=h.split('/');
+    if(r==='detail' && a && DB.some(x=>x.no===a)){ S.route='detail'; S.id=a; if(['form','flow','graph'].includes(b)) S.detailTab=b; }
+    else if(['create','graph','templates'].includes(r)) S.route=r;
+    else if(TABS.includes(r)){ S.route='list'; S.tab=r; }
+  }
+  if(S.route==='detail' && !tab) S.tab='todo';
+})();
+function syncURL(){
+  const p = new URLSearchParams();
+  if(S.route==='detail'){
+    p.set('no', S.id);
+    p.set('view', S.detailTab||'form');
+    if(S.tab && S.tab!=='todo') p.set('tab', S.tab);
+  } else if(S.route==='list'){
+    if(S.tab && S.tab!=='todo') p.set('tab', S.tab);
+  } else if(S.route!=='create'){
+    p.set('page', S.route);
+  }
+  if(S.q) p.set('q',S.q);
+  if(S.st) p.set('st',S.st);
+  if(S.from) p.set('from',S.from);
+  if(S.range && S.range!=='30d') p.set('range',S.range);
+  const qs=p.toString();
+  try{ history.replaceState(null,'', qs?'?'+qs:location.pathname.split('/').pop()); }catch(e){}
+}
+const $ = s => document.querySelector(s);
+function esc(s){ return String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+function me(u){ return PEOPLE[u]||{name:u,dept:'',color:'#8F959E'}; }
+function ava(u,sz){ const p=me(u); const s=sz||24; return `<span style="display:inline-flex;width:${s}px;height:${s}px;border-radius:50%;background:${p.color};color:#fff;align-items:center;justify-content:center;font-size:${Math.round(s*0.42)}px;font-weight:600;flex-shrink:0">${esc(p.name.slice(0,1))}</span>`; }
+function toast(msg){ const el=$('#toast'); el.innerHTML=`<div class="toast fade">${esc(msg)}</div>`; clearTimeout(el._t); el._t=setTimeout(()=>el.innerHTML='',2200); }
+function now(){ const d=new Date(); const p=n=>String(n).padStart(2,'0'); return `${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`; }
+/* 列表里的时间统一显示相对时间（方案 §4.1） */
+function rel(t){
+  const v=ts(t); if(!v) return t||'';
+  const m=Math.round((TODAY-v)/60000);
+  if(m<1) return '刚刚';
+  if(m<60) return m+' 分钟前';
+  const h=Math.round(m/60);
+  if(h<24) return h+' 小时前';
+  const d=Math.round(h/24);
+  return d<30? d+' 天前' : t;
+}
+function inst(no){ return DB.find(x=>x.no===(no||S.id)); }
+function curInst(){ return inst(S.id); }
+function isTodo(x){
+  if(x.status!=='doing'||!x.cur) return false;
+  if(isAdmin()||isOutsiderUser()) return false;
+  const n=x.nodes[x.cur];
+  if(x.cur==='apply') return x.starter===ME.id && n.status==='doing';   // 退回至发起人补充资料
+  if(n.status==='blocked') return false;                                 // 阻断态等发起人指派，不进待办
+  return (n.assignees||[]).includes(ME.id) && n.status==='doing' && !(n.votes[ME.id]&&n.votes[ME.id].v==='agree');
+}
+function hasActed(x){
+  return Object.keys(x.nodes).some(k=>x.nodes[k].votes && x.nodes[k].votes[ME.id])
+      || (x.actions||[]).some(a=>a.by===ME.id);
+}
+/* 权限：能看见 ≠ 能审批（方案 §7） */
+function isCc(x){ return (x.cc||[]).includes(ME.id); }
+function canView(x){
+  if(!x) return false;
+  if(isAdmin()) return true;
+  if(isOutsiderUser()) return false;
+  if(x.starter===ME.id || isCc(x) || hasActed(x)) return true;
+  if(x.cur && (x.nodes[x.cur].assignees||[]).includes(ME.id)) return true;
+  return false;
+}
+function canAssign(x){
+  if(!x || x.status!=='doing' || !x.cur) return false;
+  if(isAdmin()) return true;
+  return x.starter===ME.id && x.nodes[x.cur].status==='blocked';
+}
+function canRevoke(x){
+  if(!x || x.status!=='doing' || !x.cur || x.starter!==ME.id) return false;
+  const n=x.nodes[x.cur];
+  return !Object.keys(n.votes||{}).length && !n.by && !n.opinion && n.status==='doing';
+}
+/* 附件写权限：仅发起人与当前节点处理人（方案 §7：抄送人 / 历史处理人只读，仅可评论） */
+function canEditFiles(x){
+  if(!x || x.status!=='doing' || !x.cur) return false;
+  if(x.starter===ME.id) return true;
+  return (x.nodes[x.cur].assignees||[]).includes(ME.id);
+}
+function isCcRead(x){ return (x.ccRead||[]).includes(ME.id); }
+function isBlocked(x){ return !!(x && x.cur && x.nodes[x.cur] && x.nodes[x.cur].status==='blocked'); }
+function invalidAssignees(x){
+  if(!x||!x.cur) return [];
+  const n=x.nodes[x.cur];
+  return (n.assignees||[]).filter(u=>!isActive(u));
+}
+/* 客户对接人改派：发起人 / 管理员可改（方案 §5.9），只改未完成的 n_cust / ap2 */
+function canChangeContact(x){
+  if(!x || x.status!=='doing') return false;
+  if(!(x.starter===ME.id || isAdmin())) return false;
+  return ['n_cust','ap2'].some(k=>x.nodes[k] && ['pending','doing'].includes(x.nodes[k].status));
+}
+function askChangeContact(){
+  const x=curInst(); if(!x) return;
+  if(!canChangeContact(x)){ toast('当前不可改派（仅发起人/管理员，且客户沟通或客户确认尚未完成）'); return; }
+  const opts=Object.keys(PEOPLE).filter(u=>isActive(u) && u!==ME.id);
+  sheet('改派客户对接人', `<div class="text-[12px] text-[#8F959E] mb-3">改派后由新人负责「客户沟通」与「客户是否同意」；只在节点未完成时生效，写 assign 留痕。</div>
+    <div class="flabel mb-1">新对接人</div>
+    <select id="newContact" class="inp">
+      ${opts.map(u=>`<option value="${u}" ${x.form.contact===u?'selected':''}>${esc(me(u).name)} · ${esc(PEOPLE[u].dept)}</option>`).join('')}
+    </select>
+    <div class="flabel mb-1 mt-3">改派说明（选填）</div>
+    <input id="cReason" class="inp" placeholder="如：客户由质量窗口对接">
+  `, [{t:'取消',f:'closeSheet'},{t:'确认改派',f:'doChangeContact()',cls:'btn-pri'}]);
+}
+function doChangeContact(){
+  const x=curInst(); if(!x) return;
+  const uid=(($('#newContact')||{}).value||'');
+  const reason=(($('#cReason')||{}).value||'').trim();
+  if(!uid || !PEOPLE[uid]){ toast('请选择新对接人'); return; }
+  if(uid===x.form.contact){ closeSheet(); toast('对接人未变化'); return; }
+  x.form.contact=uid;
+  ['n_cust','ap2'].forEach(k=>{
+    const n=x.nodes[k]; if(!n) return;
+    if(!['pending','doing'].includes(n.status)) return;
+    n.assignees=[uid];
+    if(n.status==='doing') notifyNode(x,k,ME.id);
+  });
+  logAction(x,'assign','改派客户对接人',{node:'n_cust',to:[uid],opinion:reason});
+  closeSheet(); render(); toast('已改派给 '+me(uid).name);
+}
+
+/* 抄送人管理：发起人 / 管理员可移除（含被 @ 拉入的人），方案 §4.3 */
+function canManageCc(x){ return !!x && x.status==='doing' && (x.starter===ME.id || isAdmin()); }
+function askRemoveCc(u){
+  const x=curInst(); if(!x) return;
+  if(!canManageCc(x)){ toast('仅发起人或管理员可移除抄送人'); return; }
+  sheet('移除抄送人', `<div class="text-[13px] leading-6">移除 <b>${esc(me(u).name)}</b> 后不再收到本单抄送通知；<b>已产生的评论、通知与历史操作保留</b>（若他曾办理/评论过，仍可按历史处理人查看）。</div>`,
+    [{t:'取消',f:'closeSheet'},{t:'确认移除',f:"doRemoveCc('"+u+"')",cls:'btn-pri !bg-[#C9353F]'}]);
+}
+function doRemoveCc(u){
+  const x=curInst(); if(!x) return;
+  if(!canManageCc(x)){ closeSheet(); toast('仅发起人或管理员可移除抄送人'); return; }
+  x.cc=(x.cc||[]).filter(v=>v!==u);
+  x.ccRead=(x.ccRead||[]).filter(v=>v!==u);
+  logAction(x,'remove_cc','移除抄送人',{to:[u]});
+  closeSheet(); render(); toast('已移除抄送人 '+me(u).name);
+}
+function markCcRead(no){
+  const x=inst(no); if(!x) return;
+  x.ccRead=x.ccRead||[];
+  if(!x.ccRead.includes(ME.id)) x.ccRead.push(ME.id);
+  if(!(x.cc||[]).includes(ME.id)) x.cc.push(ME.id);
+  toast('已标记已阅：'+x.no);
+  render();
+}
+/* ---------- 站内通知 ---------- */
+function myNotices(){ return NOTICES.filter(n=>n.userid===ME.id); }
+function unreadNotices(){ return myNotices().filter(n=>!n.read_at).length; }
+function openDetail(no){
+  myNotices().forEach(n=>{ if(n.instance_id===no && !n.read_at) n.read_at=now(); });
+  go('detail',no);
+}
+function openNotices(){
+  const gs=[['todo','待我处理'],['cc','抄送我的'],['result','结果']];
+  const items = myNotices().sort((a,b)=>ts(b.created_at)-ts(a.created_at));
+  const body = gs.map(([k,label])=>{
+    const arr=items.filter(n=>n.group_key===k);
+    return `<div class="mb-3">
+      <div class="flex items-center gap-2 px-1 mb-1">
+        <span class="text-[12px] font-semibold text-[#41464D]">${label}</span>
+        <span class="text-[11px] text-[#8F959E]">${arr.length}</span>
+      </div>
+      ${arr.length? arr.map(n=>`
+        <div class="rounded-lg px-3 py-2.5 mb-1.5 cursor-pointer hover:bg-[#F7F9FB] ${n.read_at?'':'bg-[#F5F9FF]'}"
+             onclick="openNotice('${n.id}')">
+          <div class="flex items-start gap-2">
+            <span class="mt-1 w-1.5 h-1.5 rounded-full shrink-0 ${n.read_at?'bg-transparent':'bg-[#E34D59]'}"></span>
+            <div class="min-w-0 flex-1">
+              <div class="text-[13px] ${n.read_at?'text-[#41464D]':'font-semibold'} truncate">${esc(n.title)}${(n.count||1)>1?`<span class="chip ml-1.5">${n.count} 条</span>`:''}</div>
+              <div class="text-[12px] text-[#8F959E] mt-0.5 leading-5">${esc(n.body)}</div>
+              <div class="text-[11px] text-[#B0B4B9] mt-1">${esc(n.created_at)} · ${esc(n.instance_id)}</div>
+            </div>
+          </div>
+        </div>`).join('') : `<div class="px-3 py-3 text-[12px] text-[#8F959E] bg-[#FAFBFC] rounded-lg">暂无</div>`}
+    </div>`;
+  }).join('');
+  const un=unreadNotices();
+  $('#layer').innerHTML = `
+    <div class="drawer-mask no-print" onclick="if(event.target===this)closeSheet()">
+      <div class="drawer">
+        <div class="px-4 py-3 border-b border-[#F0F1F3] flex items-center gap-2">
+          <span class="text-[15px] font-semibold">通知</span>
+          <span class="chip">未读 ${un}</span>
+          <div class="flex-1"></div>
+          <button class="text-[12px] text-pri-600 hover:underline" onclick="markAllNotices()">全部已读</button>
+          <button class="text-[#8F959E] text-lg leading-none ml-1" onclick="closeSheet()">✕</button>
+        </div>
+        <div class="flex-1 overflow-auto scroll-thin px-3 py-3">${body}</div>
+        <div class="px-4 py-2.5 border-t border-[#F0F1F3] text-[11px] text-[#8F959E]">
+          角标只算站内未读，与「待我处理」待办数分开计数。
+        </div>
+      </div>
+    </div>`;
+}
+function openNotice(id){
+  const n=NOTICES.find(v=>v.id===id); if(!n) return;
+  if(!n.read_at) n.read_at=now();
+  closeSheet();
+  if(inst(n.instance_id)) openDetail(n.instance_id);
+  else { render(); toast(n.body); }
+}
+function markAllNotices(){
+  const t=now(); myNotices().forEach(n=>{ if(!n.read_at) n.read_at=t; });
+  closeSheet(); render(); toast('全部通知已标为已读');
+}
+
+/* ============================ 路由 ============================ */
+function setTab(t){
+  if(t==='all' && !isAdmin()){ toast('「全部单据」仅管理员可见'); t='todo'; }
+  S.route='list'; S.tab=t; S.id=''; S.edit=false; S.page=1; S.ccSel={};
+  render(); window.scrollTo({top:0});
+}
+function go(route,id){
+  if(route==='create' && isOutsiderUser()){ toast('当前视角没有发起权限'); return; }
+  S.route=route; if(id) S.id=id; if(route==='detail') S.detailTab='form'; S.edit=false; render(); window.scrollTo({top:0});
+}
+function setDetailTab(t){ S.detailTab=t; S.edit=false; render(); }
+function setSt(v){ S.st=v; render(); }
+function setCcFilter(v){ S.ccFilter=v; S.ccSel={}; render(); }
+function setPage(p){ S.page=Math.max(1,p); render(); window.scrollTo({top:0}); }
+/* 抄送批量已阅（方案 §4.1：仅「抄送我的」支持批量） */
+function toggleCcSel(no,on){
+  S.ccSel=S.ccSel||{};
+  if(on) S.ccSel[no]=1; else delete S.ccSel[no];
+  render();
+}
+/* 抄送列表当前页（方案 §4.1/T28：全选只作用当前页，且要带上筛选条件） */
+function ccPageData(){
+  const PAGE=20;
+  const arr=listData().filter(passFilters).filter(x=>!S.ccFilter || (S.ccFilter==='read')===isCcRead(x));
+  const pages=Math.max(1, Math.ceil(arr.length/PAGE));
+  const p=Math.min(Math.max(1,S.page), pages);
+  return arr.slice((p-1)*PAGE, p*PAGE);
+}
+function selectAllCc(){
+  S.ccSel=S.ccSel||{};
+  const arr=ccPageData().filter(x=>!isCcRead(x));
+  arr.forEach(x=>{ S.ccSel[x.no]=1; });
+  render(); toast('已选中本页 '+arr.length+' 张未阅抄送单');
+}
+function batchCcRead(){
+  // 方案 §8/T28：单次批量 ≤200 条，只处理本人的抄送单
+  const nos=Object.keys(S.ccSel||{}).slice(0,200);
+  if(!nos.length){ toast('请先勾选要已阅的抄送单'); return; }
+  let n=0;
+  nos.forEach(no=>{
+    const x=inst(no);
+    if(x && isCc(x) && !isCcRead(x)){ x.ccRead=x.ccRead||[]; x.ccRead.push(ME.id); n++; }
+  });
+  S.ccSel={};
+  render(); toast('已标记已阅 '+n+' 张');
+}
+function openHelp(){ sheet('使用说明', `<div class="text-[13px] leading-7 text-[#41464D]">
+  <p><b>这是一份可交互原型</b>，不是最终页面。数据是内置的 6 张单 + 1 份草稿 + 通知。</p>
+  <ul class="list-disc pl-5 mt-2 space-y-1">
+    <li><b>视角切换</b>：右上角下拉可在王建国 / 孙一帆 / 陈建平 / 邓伟（离职）/ 管理员 / 外部访客之间切换，用来走通全流程并验证权限（无关人打开详情是「不存在或无权查看」）。</li>
+    <li><b>待我处理</b>：ECN-20261026-001 在「是否可行且风险可控？」等你会签；ECN-20261026-002 在「费用评估」等你填。</li>
+    <li><b>节点表单</b>：办理/审批弹层里会要求填本节点字段（如 ap1 的评估结论与风险等级、n_cost 的费用、n_trial 的量试数量），校验不过原地红字提示。</li>
+    <li><b>草稿</b>：「存草稿」立即落库，编辑中每 30 秒静默暂存；草稿不占编号、不建节点、不通知任何人。</li>
+    <li><b>🔔 通知</b>：右侧抽屉分「待我处理 / 抄送我的 / 结果」三组，未读角标与待办数分开计数，可「全部已读」。</li>
+    <li><b>筛选</b>：发起人 + 时间范围 + 状态 + 关键字全部进 URL，刷新或转发后看到同一屏。</li>
+    <li><b>会签</b>：3 人全同意才推进，弹层会明确「本次提交不会推进」；或签一人即决。</li>
+    <li><b>拒绝 / 退回</b>：ap1/ap2 拒绝终止；ap3（量试 NG）可选「退回说明会重做」或「退回再评审」，节点记「已退回」，不写同意票。退回只能选当前节点**之前**的节点。</li>
+    <li><b>退回至发起人</b>：详情页出现「编辑并重新提交」编辑态，改完<b>回到被退回的节点</b>继续，前序已完成的审批不重跑。</li>
+    <li><b>加签 = 知会</b>：不参与计票、不阻塞；<b>转交</b>不能转给发起人。<b>多人办理</b>节点需全部提交才推进。</li>
+    <li><b>撤销</b>：仅当前节点无人处理时可撤销，已有人投票则按钮置灰并说明原因。</li>
+    <li><b>可选节点</b>：n_sample 可「标记不需要」，填意见后记不适用并推进。</li>
+    <li><b>审批人离职</b>：ECN-20261024-003 的「受影响模具更新」审批人邓伟已离职，节点阻断，需发起人（或管理员）指派在职成员，不自动通过。</li>
+    <li><b>附件</b>：仅发起人与当前处理人可上传 / 删除（单文件 50MB / 单据 500MB），图片与 PDF 在线预览、下载；删除进回收站保留 30 天可恢复；抄送人只读。</li>
+    <li><b>超时提醒</b>：列表卡与时间轴显示「临期 / 逾期 / 严重逾期」与已用 / 限时；三档分别提醒处理人、处理人、发起人与管理员。</li>
+    <li><b>重复发起</b>：同料号或同变更单号已有在途单时会弹提醒，可确认继续发起。</li>
+    <li><b>字段留痕</b>：表单底部「字段改动记录」可展开；打印与导出会附在审批流程之后。</li>
+    <li><b>管理员终止</b>：管理员视角详情页可终止流程（必须填原因），终止后显示「已终止」，待办全部关闭。</li>
+    <li><b>PDF / 打印</b>：「生成 PDF」可选/上传 PDF 模板（服务端生成）；「打印」输出表单+流程+意见+字段改动+附件清单，已拒绝/已撤销/已终止带水印。</li>
+    <li><b>流程图</b>：左侧导航或详情页进入，可缩放、可全屏、手机端横向滚动。</li>
+  </ul></div>`, [{t:'知道了',f:'closeSheet'}]);
+}
+
+/* ============================ 列表页 ============================ */
+function listData(){
+  if(S.tab==='draft') return DRAFTS.filter(d=>d.owner===ME.id).sort((a,b)=>ts(b.updated_at)-ts(a.updated_at));
+  if(S.tab==='todo') return DB.filter(isTodo);
+  // 「已处理」= 我投过票/填写过，含仍在途的单；当前轮到我处理的仍归待办
+  if(S.tab==='done') return DB.filter(x=>hasActed(x) && !isTodo(x));
+  if(S.tab==='mine') return DB.filter(x=>x.starter===ME.id);
+  if(S.tab==='all') return isAdmin()? DB.slice() : [];
+  // 抄送列表：既是当前处理人又是抄送人时只进「待我处理」，避免同一单在两处重复
+  return DB.filter(x=>isCc(x) && !isTodo(x));
+}
+function inRange(t){
+  if(!S.range || S.range==='all') return true;
+  const days={'7d':7,'30d':30,'90d':90}[S.range]||30;
+  return ts(t) >= TODAY - days*864e5;
+}
+function passFilters(x){
+  if(S.st && x.status!==S.st) return false;
+  if(S.from && x.starter!==S.from) return false;
+  if(!inRange(x.startedAt)) return false;
+  const q=S.q.trim().toLowerCase();
+  if(q && !((x.no||'').toLowerCase().includes(q) || (x.title||'').toLowerCase().includes(q)
+    || (x.form.part_no||'').toLowerCase().includes(q) || (x.form.partner||'').toLowerCase().includes(q))) return false;
+  return true;
+}
+function setFrom(v){ S.from=v; render(); }
+function setRange(v){ S.range=v; render(); }
+function clearFilters(){ S.st=''; S.from=''; S.range='30d'; S.q=''; const q=$('#q'); if(q) q.value=''; render(); }
+function listView(){
+  const isDraft = S.tab==='draft';
+  const data = isDraft
+    ? listData().filter(d=>{
+        if(!inRange(d.updated_at)) return false;
+        const q=S.q.trim().toLowerCase();
+        if(q && !((d.title||'').toLowerCase().includes(q)
+          || ((d.form&&d.form.part_no)||'').toLowerCase().includes(q)
+          || ((d.form&&d.form.part_name)||'').toLowerCase().includes(q))) return false;
+        return true;
+      })
+    : listData().filter(passFilters).filter(x=>S.tab!=='cc' || !S.ccFilter || (S.ccFilter==='read')===isCcRead(x));
+  const titleMap={todo:'待我处理',done:'已处理',mine:'我发起的',cc:'抄送我的',draft:'草稿',all:'全部单据'};
+  const emptyMap={
+    todo: isOutsiderUser()?'当前视角没有待办（外部访客）':'暂无待处理单据，去看看「我发起的」',
+    done:'还没有处理过的单据', mine:'还没有发起过变更', cc:'暂无抄送给你的单据',
+    draft:'暂无草稿，去「发起变更」写一份', all:'暂无单据'
+  };
+  const filterOn = !!(S.st||S.from||(S.range&&S.range!=='30d'));
+  const starters = Array.from(new Set(DB.map(x=>x.starter)));
+  const rangeChips = [['7d','近 7 天'],['30d','近 30 天'],['90d','近 90 天'],['all','全部']];
+  // 分页（方案 §11.1 第 10 条：默认 20/页）
+  const PAGE_SIZE = 20;
+  const total = data.length;
+  const pages = Math.max(1, Math.ceil(total/PAGE_SIZE));
+  if(S.page>pages) S.page=pages;
+  if(S.page<1) S.page=1;
+  const pageData = data.slice((S.page-1)*PAGE_SIZE, S.page*PAGE_SIZE);
+  const ccSelN = Object.keys(S.ccSel||{}).length;
+  return `
+  <div class="flex items-center justify-between mb-3">
+    <div class="flex items-baseline gap-2">
+      <h1 class="text-[20px] font-semibold">${titleMap[S.tab]}</h1>
+      <span class="text-[13px] text-[#8F959E]">${data.length} ${isDraft?'份':'张'}</span>
+    </div>
+    <button class="btn btn-pri" onclick="go('create')">＋ 发起变更</button>
+  </div>
+  <div class="card px-4">
+    <div class="flex items-center border-b border-[#F0F1F3] overflow-x-auto">
+      ${TABS.filter(t=>t!=='all'||isAdmin()).map(t=>`<div class="tab ${S.tab===t?'on':''}" onclick="setTab('${t}')">${titleMap[t]}</div>`).join('')}
+    </div>
+    <div class="py-2 flex items-center gap-2 flex-wrap border-b border-[#F7F8FA]">
+      <span class="text-[12px] text-[#8F959E]">时间</span>
+      ${rangeChips.map(([v,l])=>`<button class="chip ${(S.range||'30d')===v?'!bg-pri-50 !text-pri-700':''}" aria-pressed="${(S.range||'30d')===v}" onclick="setRange('${v}')">${l}</button>`).join('')}
+      ${isDraft ? '' : `
+      <span class="text-[12px] text-[#8F959E] ml-2">发起人</span>
+      <select class="inp !w-[132px] !py-1 !text-[12px]" onchange="setFrom(this.value)">
+        <option value="" ${S.from?'':'selected'}>全部</option>
+        ${starters.map(u=>`<option value="${u}" ${S.from===u?'selected':''}>${esc(me(u).name)}</option>`).join('')}
+      </select>
+      <div class="flex-1"></div>
+      ${filterOn?`<button class="text-[12px] text-pri-600 hover:underline" onclick="clearFilters()">清除筛选</button>`:''}
+      <span class="text-[12px] text-[#8F959E]">按${isDraft?'编辑':'提交'}时间倒序</span>`}
+    </div>
+    ${isDraft?'':`<div class="py-2 flex items-center gap-2 flex-wrap">
+      <span class="text-[12px] text-[#8F959E]">状态</span>
+      ${[['','全部'],['doing','审批中'],['approved','已通过'],['rejected','已拒绝'],['revoked','已撤销']].map(([v,l])=>
+        `<button class="chip ${((S.st||'')===v)?'!bg-pri-50 !text-pri-700':''}" aria-pressed="${(S.st||'')===v}" onclick="setSt('${v}')">${l}</button>`).join('')}
+      <div class="flex-1"></div>
+      <span class="text-[12px] text-[#8F959E]">筛选条件已写入 URL</span>
+    </div>`}
+    ${S.tab==='cc'?`<div class="py-2 flex items-center gap-2 flex-wrap border-t border-[#F7F8FA]">
+      <span class="text-[12px] text-[#8F959E]">已阅</span>
+      ${[['','全部'],['unread','未阅'],['read','已阅']].map(([v,l])=>
+        `<button class="chip ${((S.ccFilter||'')===v)?'!bg-pri-50 !text-pri-700':''}" aria-pressed="${(S.ccFilter||'')===v}" onclick="setCcFilter('${v}')">${l}</button>`).join('')}
+      <div class="flex-1"></div>
+      <button class="btn btn-line !h-7 !px-2 !text-[12px]" onclick="selectAllCc()">全选本页</button>
+      <button class="btn btn-pri !h-7 !px-2 !text-[12px] ${ccSelN?'':'opacity-45'}" onclick="batchCcRead()">已阅选中（${ccSelN}）</button>
+      <span class="text-[12px] text-[#8F959E]">已阅 = 业务确认，与通知「已读」分开</span>
+    </div>`:''}
+    <div class="divide-y divide-[#F5F6F8]">
+      ${pageData.length
+        ? (isDraft? pageData.map(draftRow).join('') : pageData.map(rowCard).join(''))
+        : `<div class="py-16 text-center text-[13px] text-[#8F959E]">${S.tab==='cc'&&S.ccFilter==='read'?'还没有已阅的抄送单据':emptyMap[S.tab]}</div>`}
+    </div>
+    <div class="py-2.5 flex items-center gap-2 text-[12px] text-[#8F959E] border-t border-[#F7F8FA]">
+      <span>共 ${total} 条 · 每页 ${PAGE_SIZE} 条 · 第 ${S.page}/${pages} 页</span>
+      <div class="flex-1"></div>
+      <button class="btn btn-line !h-7 !px-2 !text-[12px] ${S.page<=1?'opacity-45 cursor-not-allowed':''}" ${S.page<=1?'disabled aria-disabled="true"':''} onclick="setPage(${S.page-1})">上一页</button>
+      <button class="btn btn-line !h-7 !px-2 !text-[12px] ${S.page>=pages?'opacity-45 cursor-not-allowed':''}" ${S.page>=pages?'disabled aria-disabled="true"':''} onclick="setPage(${S.page+1})">下一页</button>
+    </div>
+  </div>`;
+}
+function draftRow(d){
+  return `
+  <div class="py-3.5 flex items-start gap-3 hover:bg-[#FAFBFC] -mx-4 px-4 cursor-pointer" onclick="resumeDraft('${d.id}')">
+    <div class="w-9 h-9 rounded-lg bg-[#FFF7E8] text-[#B25E00] flex items-center justify-center text-[16px] shrink-0">📝</div>
+    <div class="min-w-0 flex-1">
+      <div class="flex items-center gap-2 flex-wrap">
+        <span class="text-[14px] font-medium truncate">${esc(d.title||'未命名草稿')}</span>
+        <span class="chip">草稿 · 不占编号</span>
+      </div>
+      <div class="mt-1 text-[12px] text-[#8F959E] flex items-center gap-3 flex-wrap">
+        <span>${esc(d.form.part_no||'—')}</span>
+        <span>${esc(d.form.part_name||'')}</span>
+        <span>最后编辑 ${esc(d.updated_at)}</span>
+      </div>
+    </div>
+    <div class="flex items-center gap-2 shrink-0" onclick="event.stopPropagation()">
+      <button class="btn btn-line !h-8 !px-2.5 !text-[12px]" onclick="resumeDraft('${d.id}')">继续填写</button>
+      <button class="btn btn-danger !h-8 !px-2.5 !text-[12px]" onclick="askDeleteDraft('${d.id}')">删除</button>
+    </div>
+  </div>`;
+}
+function rowCard(x){
+  const node = x.cur? NODE_MAP[x.cur] : null;
+  const blocked = isBlocked(x);
+  const sla = (x.status==='doing' && x.cur && !blocked)? slaState(x,x.cur) : null;
+  const who = node ? (node.assignees||[]).filter(isActive).map(u=>me(u).name).join('、') : '';
+  const cur = blocked
+    ? '节点阻断 · 审批人已离职，待指派'
+    : x.status==='doing'
+      ? (node ? `待 <b class="text-[#1F2329]">${esc(who)}</b> ${node.t==='approval'?'审批':'处理'} · ${esc(node.n)}` : '')
+      : (x.status==='approved'? '流程已完结' : (x.status==='rejected'? '被拒绝 · 流程终止' : '发起人已撤销'));
+  const ccFlag = isCc(x)&&S.tab==='cc';
+  const ccBtn = ccFlag
+    ? (isCcRead(x) ? '<span class="chip">已阅</span>'
+       : `<button class="btn btn-line !h-7 !px-2 !text-[12px]" onclick="event.stopPropagation();markCcRead('${x.no}')">标记已阅</button>`)
+    : '';
+  return `
+  <div class="py-3.5 flex items-start gap-3 hover:bg-[#FAFBFC] -mx-4 px-4 cursor-pointer" onclick="openDetail('${x.no}')">
+    ${S.tab==='cc'?`<input type="checkbox" class="mt-2 shrink-0" ${S.ccSel[x.no]?'checked':''}
+       onclick="event.stopPropagation()" onchange="toggleCcSel('${x.no}',this.checked)" title="选中后可批量已阅">`:''}
+    <div class="w-9 h-9 rounded-lg bg-pri-50 text-pri-600 flex items-center justify-center text-[16px] shrink-0">🔄</div>
+    <div class="min-w-0 flex-1">
+      <div class="flex items-center gap-2 flex-wrap">
+        <span class="text-[14px] font-medium truncate">${esc(x.title)}</span>
+        ${blocked?`<span class="pill pill-returned">待指派</span>`:`<span class="pill pill-${x.status==='doing'?'doing':x.status}">${statTxt(x)||x.status}</span>`}
+        ${x.rework?`<span class="pill pill-returned">已退回 ${x.rework} 次</span>`:''}
+        ${sla&&sla.stage?`<span class="chip ${sla.stage>=2?'!bg-[#FDECEE] !text-[#C9353F]':'!bg-[#FFF3E6] !text-[#B25E00]'}">${SLA_TXT[sla.stage]} ${sla.used.toFixed(0)}h/${sla.limit}h</span>`:''}
+        ${ccFlag?`<span class="chip ${isCcRead(x)?'':'!bg-[#FFF3E6] !text-[#B25E00]'}">${isCcRead(x)?'抄送 · 已阅':'抄送 · 未阅'}</span>`:''}
+      </div>
+      <div class="mt-1 text-[12px] text-[#8F959E] flex items-center gap-3 flex-wrap">
+        <span class="mono">${esc(x.no)}</span>
+        <span>${esc(SOURCE_TXT[x.source]||'')}</span>
+        <span>${esc(x.form.part_no||'')}</span>
+        <span class="truncate">${cur}</span>
+      </div>
+    </div>
+    <div class="text-right shrink-0 flex items-center gap-2">
+      ${ccBtn}
+      <div>
+        <div class="text-[12px] text-[#8F959E]" title="${esc(x.finishedAt||x.startedAt)}">${esc(rel(x.finishedAt||x.startedAt))}</div>
+        <div class="mt-1 flex items-center justify-end gap-1 text-[12px] text-[#8F959E]">${ava(x.starter,20)}<span class="ml-1">${esc(me(x.starter).name)}</span></div>
+      </div>
+    </div>
+  </div>`;
+}
+
+/* ============================ 详情页 ============================ */
+function detailView(){
+  const x = curInst();
+  if(!x) return `<div class="card p-10 text-center text-[13px] text-[#8F959E]">单据不存在</div>`;
+  if(!canView(x)){
+    return `<div class="card p-10 text-center">
+      <div class="text-[15px] font-semibold text-[#41464D]">单据不存在或无权查看</div>
+      <div class="mt-2 text-[12.5px] text-[#8F959E]">为避免泄露单据是否存在，此处不区分「不存在」与「无权限」。</div>
+      <button class="btn btn-line mt-4" onclick="setTab('todo')">返回列表</button>
+    </div>`;
+  }
+  const cNode = x.cur? x.nodes[x.cur] : null;
+  const can = isTodo(x);
+  const iAmStarter = x.starter===ME.id;
+  const stageNow = x.status==='doing'? x.curStage : 's3';
+  const iAmCc = isCc(x);
+  return `
+  <div class="print-only mb-4">
+    <div class="flex items-start justify-between border-b-2 border-[#1F2329] pb-2">
+      <div>
+        <div class="text-[16px] font-bold">工程变更审批单（ECN）</div>
+        <div class="text-[11px] text-[#646A73] mt-0.5">CowAgent · 审批中心 · 模板 v${esc(x.tplVer)}</div>
+      </div>
+      <div class="text-right text-[12px]">
+        <div class="mono font-semibold">${esc(x.no)}</div>
+        <div>${statTxt(x)}</div>
+      </div>
+    </div>
+  </div>
+  ${(x.status==='rejected'||x.status==='revoked')?`<div class="print-watermark">${statTxt(x)}</div>`:''}
+
+  <div class="flex items-start gap-2 mb-3 min-w-0">
+    <button class="btn btn-line !h-8 !px-2.5 shrink-0 mt-0.5 no-print" onclick="backToList()">←</button>
+    <div class="min-w-0 flex-1">
+      <div class="flex items-center gap-2 flex-wrap">
+        <h1 class="text-[18px] font-semibold truncate">${esc(x.title)}</h1>
+        <span class="pill pill-${x.status==='doing'?'doing':x.status}">${statTxt(x)}</span>
+      </div>
+      <div class="mt-1 flex items-center gap-3 text-[12px] text-[#8F959E] flex-wrap">
+        <button class="mono hover:text-pri-600" onclick="copyNo()" title="复制编号">${esc(x.no)} ⧉</button>
+        <span>${ava(x.starter,16)}</span>
+        <span>${esc(me(x.starter).name)} · ${esc(me(x.starter).dept)}</span>
+        <span>${esc(x.startedAt)} 提交</span>
+        <span>模板 v${esc(x.tplVer)}</span>
+        ${x.rework?`<span class="text-[#B25E00]">已退回 ${x.rework} 次</span>`:''}
+      </div>
+    </div>
+    <div class="flex-1"></div>
+    <div class="flex items-center gap-2 no-print">
+      <button class="btn btn-line" onclick="askMore()" title="PDF / 打印 / 导出 / 撤销 / 重新发起">⋯ 更多</button>
+    </div>
+  </div>
+
+  ${isBlocked(x)?`<div class="card px-4 py-3 mb-3 bg-[#FFF8EA] border-[#F5D08A] flex items-start gap-3 no-print">
+    <span class="text-[15px]">⚠️</span>
+    <div class="text-[13px] leading-6 text-[#B25E00] flex-1">
+      「${esc(NODE_MAP[x.cur].n)}」的审批人 <b>${esc(invalidAssignees(x).map(u=>me(u).name).join('、')||'（空）')}</b> 已离职 / 停用，该节点已<b>阻断</b>。
+      按方案只做发起人指派，<b>不自动通过</b>。
+    </div>
+    ${iAmStarter
+      ? `<button class="btn btn-line !h-8 shrink-0" onclick="askAssign()">指派审批人</button>`
+      : `<span class="chip shrink-0">等待发起人指派</span>`}
+  </div>`:''}
+
+  ${x.status==='doing' && x.cur==='apply' && iAmStarter ? `<div class="card px-4 py-3 mb-3 bg-[#FFF8EA] border-[#F5D08A] flex items-center gap-3 no-print">
+    <span class="text-[15px]">↩️</span>
+    <div class="text-[13px] leading-6 text-[#B25E00] flex-1">单据已退回至发起人，补充资料后重新提交即可继续。</div>
+    <button class="btn btn-pri !h-8 shrink-0" onclick="startEdit()">编辑并重新提交</button>
+  </div>`:''}
+
+  ${iAmCc?`<div class="card px-4 py-2.5 mb-3 flex items-center gap-3 no-print">
+    <span>📨</span>
+    <div class="text-[12.5px] text-[#646A73] flex-1">你在本单的抄送列表中。<b>已阅</b> = 业务确认，与通知的「已读」分开计算。</div>
+    ${isCcRead(x)?'<span class="chip">已阅</span>':`<button class="btn btn-line !h-8 shrink-0" onclick="markCcRead('${x.no}')">标记已阅</button>`}
+  </div>`:''}
+
+  <div class="card px-3 py-2 mb-3">
+    <div class="stepbar">
+      ${STAGES.map((st,i)=>{
+        const stNodes = NODES.filter(n=>n.s===st.k && n.t!=='condition' && n.t!=='end');
+        const done = stNodes.filter(n=>{const s=x.nodes[n.k]; return s && (s.status==='done');}).length;
+        const total = stNodes.filter(n=>{const s=x.nodes[n.k]; return s && s.status!=='skipped';}).length;
+        const cls = x.status==='approved'||done===total&&total>0 ? 'done' : (stageNow===st.k? 'cur':'');
+        const mark = (x.status==='approved'||done===total&&total>0)?'✓':(i+1);
+        return `<div class="step ${cls}" onclick="jumpStage('${st.k}')">
+          <span class="num">${mark}</span><span>${st.t}</span>
+          <span class="text-[11px] opacity-70">${done}/${total}</span></div>
+          ${i<2?'<span class="text-[#C9CDD4] px-1">›</span>':''}`;
+      }).join('')}
+      ${x.status!=='doing'?`<span class="ml-auto pill pill-${x.status==='approved'?'approved':x.status==='rejected'?'rejected':'revoked'}">${statTxt(x)}</span>`:''}
+    </div>
+  </div>
+
+  <div class="grid grid-cols-1 lg:grid-cols-[1fr_300px] gap-4">
+    <div class="min-w-0">
+      <div class="card">
+        <div class="px-4 border-b border-[#F0F1F3] flex items-center overflow-x-auto">
+          ${[['form','表单信息'],['flow','审批流程'],['graph','流程图']].map(([k,l])=>
+            `<div class="tab ${S.detailTab===k?'on':''}" onclick="setDetailTab('${k}')">${l}</div>`).join('')}
+          <div class="flex-1"></div>
+          ${x.status==='doing'&&cNode?`<span class="text-[12px] text-[#8F959E] pr-2">当前：${esc(NODE_MAP[x.cur].n)}</span>`:''}
+        </div>
+        <div class="p-4">
+          ${S.detailTab==='form'? formBlock(x)+changeBlock(x) : S.detailTab==='flow'? flowBlock(x) : graphBlock(x,true)}
+        </div>
+      </div>
+      <div class="card mt-4">
+        <div class="px-4 py-3 border-b border-[#F0F1F3] flex items-center gap-2">
+          <span class="text-[14px] font-semibold">操作记录</span>
+          <span class="text-[12px] text-[#8F959E]">${(x.actions||[]).length}</span>
+          <div class="flex-1"></div>
+          <span class="text-[11px] text-[#B0B4B9]">不可删改 · 退回后仍保留</span>
+        </div>
+        <div class="p-4 space-y-2">
+          ${(x.actions||[]).length
+            ? (x.actions||[]).slice().reverse().map(a=>`
+              <div class="flex items-start gap-2 text-[12.5px]">
+                <span class="chip shrink-0">${esc(ACTION_TXT[a.kind]||a.kind)}</span>
+                <div class="min-w-0 flex-1">
+                  <div class="text-[#41464D]">${esc(me(a.by).name)}${a.node?' · '+esc(NODE_MAP[a.node]?NODE_MAP[a.node].n:a.node):''}
+                    <span class="text-[#B0B4B9] ml-1">${esc(a.at)}</span></div>
+                  ${a.opinion?`<div class="text-[#646A73] mt-0.5">${esc(a.opinion)}</div>`:''}
+                  ${a.to&&a.to.length?`<div class="text-[11.5px] text-[#8F959E] mt-0.5">→ ${esc(a.to.map(u=>me(u).name).join('、'))}</div>`:''}
+                </div>
+              </div>`).join('')
+            : `<div class="text-[12px] text-[#8F959E]">暂无操作记录</div>`}
+        </div>
+      </div>
+      <div class="card mt-4">
+        <div class="px-4 py-3 border-b border-[#F0F1F3] flex items-center">
+          <span class="text-[14px] font-semibold">评论</span>
+          <span class="ml-1 text-[12px] text-[#8F959E]">${x.comments.length}</span>
+        </div>
+        <div class="p-4 space-y-3">
+          ${x.comments.length? x.comments.map(c=>`
+            <div class="flex gap-2">
+              ${ava(c.by,26)}
+              <div class="min-w-0">
+                <div class="text-[12px] text-[#8F959E]"><b class="text-[#1F2329]">${esc(me(c.by).name)}</b> · ${esc(c.at)}</div>
+                <div class="text-[13px] mt-1 leading-6">${fmtComment(c.body)}</div>
+                ${(c.mentions||[]).length?`<div class="text-[11px] text-[#8F959E] mt-0.5">已通知 ${c.mentions.map(u=>esc(me(u).name)).join('、')}</div>`:''}
+              </div>
+            </div>`).join('') : `<div class="text-[12px] text-[#8F959E]">还没有评论，用 @ 提及同事同步线下沟通结果。</div>`}
+          <div class="flex gap-2 pt-1">
+            <input id="cmt" class="inp" placeholder="写评论，@ 提及本单参与人…" onkeydown="if(event.key==='Enter')addComment()">
+            <button class="btn btn-line shrink-0" onclick="askMention()" title="只能 @ 本单可见人">@</button>
+            <button class="btn btn-line shrink-0" onclick="addComment()">发送</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="space-y-4">
+      <div class="card p-4">
+        <div class="text-[12px] font-semibold text-[#8F959E] mb-3">审批信息</div>
+        <div class="space-y-2.5 text-[13px]">
+          <div class="flex justify-between"><span class="text-[#8F959E]">审批编号</span><span class="mono">${esc(x.no)}</span></div>
+          <div class="flex justify-between"><span class="text-[#8F959E]">发起人</span><span>${esc(me(x.starter).name)}</span></div>
+          <div class="flex justify-between"><span class="text-[#8F959E]">变更来源</span><span>${esc(SOURCE_TXT[x.source]||'')}</span></div>
+          <div class="flex justify-between"><span class="text-[#8F959E]">当前节点</span><span class="text-right">${x.cur?esc(NODE_MAP[x.cur].n):'—'}</span></div>
+          <div class="flex justify-between"><span class="text-[#8F959E]">客户对接人</span><span class="text-right">${x.form.contact?esc(me(x.form.contact).name):'—'}${canChangeContact(x)?`<button class="ml-1 text-[12px] text-pri-600 hover:underline" onclick="askChangeContact()">改派</button>`:''}</span></div>
+          <div class="flex justify-between"><span class="text-[#8F959E]">提交时间</span><span>${esc(x.startedAt)}</span></div>
+          ${x.finishedAt?`<div class="flex justify-between"><span class="text-[#8F959E]">结束时间</span><span>${esc(x.finishedAt)}</span></div>`:''}
+        </div>
+      </div>
+      <div class="card p-4">
+        <div class="text-[12px] font-semibold text-[#8F959E] mb-3">抄送人</div>
+        ${x.cc.length? `<div class="flex flex-wrap gap-2">${x.cc.map(u=>`<span class="chip">${ava(u,18)} ${esc(me(u).name)}${canManageCc(x)?`<button class="ml-1 text-[#C9353F] leading-none" title="移除抄送" onclick="askRemoveCc('${u}')">×</button>`:''}</span>`).join('')}</div>` : `<div class="text-[12px] text-[#8F959E]">无</div>`}
+      </div>
+      <div class="card p-4">
+        <div class="flex items-center gap-2 mb-3">
+          <span class="text-[12px] font-semibold text-[#8F959E]">附件</span>
+          <span class="text-[11px] text-[#B0B4B9]">${visibleFiles(x).length} 个 · 单文件 ≤50MB</span>
+          <div class="flex-1"></div>
+          ${canEditFiles(x)?`<label class="text-[12px] text-pri-600 cursor-pointer hover:underline no-print">
+            上传<input type="file" multiple accept="${ACCEPT_ATTR}" class="hidden" onchange="uploadFiles(this)">
+          </label>`:''}
+        </div>
+        ${visibleFiles(x).length? x.files.map((f,i)=> f.trashedAt?'':`
+          <div class="flex items-center gap-2 text-[13px] py-1.5">
+            <span class="text-[#8F959E]">${fileIcon(f.name)}</span>
+            <button class="truncate flex-1 text-left hover:text-pri-600" onclick="previewFile(${i})" title="预览">${esc(f.name)}</button>
+            <span class="text-[11px] text-[#8F959E] shrink-0">${esc(f.size)}</span>
+            <button class="text-[11px] text-pri-600 hover:underline shrink-0 no-print" onclick="downloadFile(${i})">下载</button>
+            ${(canEditFiles(x)||f.by===ME.id)?`<button class="text-[11px] text-[#C9353F] hover:underline shrink-0 no-print" onclick="trashFile(${i})">删除</button>`:''}
+          </div>`).join('') : `<div class="text-[12px] text-[#8F959E]">无</div>`}
+        ${trashedFiles(x).length?`<button class="mt-2 text-[11.5px] text-[#8F959E] hover:text-pri-600 no-print" onclick="toggleTrash()">回收站（${trashedFiles(x).length}）${S.showTrash?'▾':'▸'}</button>
+        ${S.showTrash?`<div class="mt-1 space-y-1 no-print">${x.files.map((f,i)=>f.trashedAt?`
+          <div class="flex items-center gap-2 text-[12px] text-[#8F959E]">
+            <span class="truncate flex-1 line-through">${esc(f.name)}</span>
+            <span class="shrink-0">${esc(f.size)}</span>
+            <span class="shrink-0">剩 ${trashLeft(f)} 天</span>
+            <button class="text-pri-600 hover:underline shrink-0" onclick="restoreFile(${i})">恢复</button>
+          </div>`:'').join('')}</div>`:''}`:''}
+        <div class="mt-2 text-[11px] text-[#8F959E] leading-5">删除进回收站，保留 30 天后自动清理；图片 / PDF 可预览。</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="print-only mt-6 border-t border-[#C9CDD4] pt-2 flex items-center justify-between text-[10px] text-[#646A73]">
+    <span>打印时间 ${now()} · 本页由系统生成</span>
+    <span class="mono">${esc(x.no)}</span>
+  </div>
+
+  ${actionBar(x, cNode, can)}`;
+}
+
+function actionBar(x, node, can){
+  if(x.status!=='doing') return '';
+  const bar = (inner)=>`<div class="sticky bottom-0 mt-4 -mx-4 px-4 py-3 bg-white/95 backdrop-blur border-t border-[#E9EBEF] no-print">
+    <div class="flex items-center gap-2 flex-wrap">${inner}</div></div>`;
+  if(isAdmin()){
+    return bar(`<span class="text-[12px] text-[#8F959E] mr-1">管理员视角：只读，可对节点改派 / 终止流程</span>
+      <div class="flex-1"></div>
+      ${canAssign(x)?`<button class="btn btn-line" onclick="askAssign()">改派审批人</button>`:''}
+      <button class="btn btn-line !text-[#C9353F] !border-[#F3C9CC]" onclick="askTerminate()">终止流程</button>`);
+  }
+  if(x.cur==='apply' && x.starter===ME.id && node.status==='doing'){
+    return bar(`<span class="text-[12px] text-[#B25E00] mr-1">已退回至发起人：补充资料后重新提交</span>
+      <div class="flex-1"></div><button class="btn btn-pri" onclick="startEdit()">编辑并重新提交</button>`);
+  }
+  if(isBlocked(x)){
+    if(x.starter===ME.id) return bar(`<span class="text-[12px] text-[#B25E00] mr-1">当前节点审批人已离职，请指派后继续</span>
+      <div class="flex-1"></div><button class="btn btn-pri" onclick="askAssign()">指派审批人</button>`);
+    return `<div class="mt-4 card px-4 py-3 flex items-center gap-2 text-[12.5px] text-[#B25E00] no-print">
+      <span>该节点审批人已离职，等待发起人指派后再继续。</span></div>`;
+  }
+  if(!can){
+    const isCcHere=isCc(x)&&!hasActed(x);
+    const av = node? (node.assignees||[]).filter(isActive).map(u=>me(u).name).join('、') : '';
+    return `<div class="mt-4 card px-4 py-3 flex items-center gap-2 text-[12.5px] text-[#8F959E] no-print">
+      <span>${isCcHere?'你是本单抄送人，只读；可评论或用上方「标记已阅」。':'当前待 '+esc(av)+' 处理，你无需操作。'}</span></div>`;
+  }
+  const def = NODE_MAP[x.cur];
+  const isAp = def.t==='approval';
+  const optional = !!def.x.optional;
+  return bar(`<span class="text-[12px] text-[#8F959E] mr-1">${isAp?'审批':'办理'}：${esc(def.n)}</span>
+    <div class="flex-1"></div>
+    ${optional?`<button class="btn btn-line" onclick="askSkipSample()">标记不需要</button>`:''}
+    <button class="btn btn-line" onclick="askReturn()">退回</button>
+    <button class="btn btn-line" onclick="askAddSign()">加签（知会）</button>
+    <button class="btn btn-line" onclick="askTransfer()">转交</button>
+    ${isAp?`<button class="btn btn-danger" onclick="askReject()">拒绝</button>`:''}
+    <button class="btn btn-pri" onclick="askAgree()">${isAp?'同意':'提交'}</button>`);
+}
+function backToList(){ S.route='list'; S.id=''; S.edit=false; render(); }
+
+/* ---------- 表单 ---------- */
+function fieldVal(v){
+  if(Array.isArray(v)) return v.length
+    ? v.map(o=>(o&&typeof o==='object')? Object.values(o).filter(x=>x!==''&&x!=null).join(' / ') : o).join('；')
+    : '—';
+  if(v===true) return '是'; if(v===false) return '否';
+  if(v===''||v==null) return '—';
+  return String(v);
+}
+function rowTable(rows, cols){
+  if(!rows||!rows.length) return '<div class="text-[12px] text-[#8F959E]">暂无</div>';
+  return `<div class="overflow-x-auto"><table class="w-full text-[12px] border border-[#EEF0F3] rounded">
+    <thead class="bg-[#FAFBFC] text-[#646A73]"><tr>${cols.map(c=>`<th class="text-left px-2 py-1.5 font-medium whitespace-nowrap">${esc(c)}</th>`).join('')}</tr></thead>
+    <tbody>${rows.map(r=>`<tr class="border-t border-[#EEF0F3]">${Object.values(r).map(v=>`<td class="px-2 py-1.5 whitespace-nowrap">${esc(v)}</td>`).join('')}</tr>`).join('')}</tbody>
+  </table></div>`;
+}
+function formBlock(x){
+  const f = x.form;
+  const editing = S.edit && x.cur==='apply' && x.starter===ME.id;
+  // 字段级「谁在何时填」：取真实节点记录，不再写死
+  const ap1=x.nodes.ap1||{};
+  const ap1Who=Object.keys(ap1.votes||{}).length
+    ? Object.keys(ap1.votes).map(u=>me(u).name).join('、')
+    : (ap1.by? me(ap1.by).name : '');
+  const ap1At=ap1.at||Object.values(ap1.votes||{}).map(v=>v.at).filter(Boolean).pop()||'';
+  const ap1Meta=ap1Who? `${ap1Who} ${ap1At}`.trim() : '';
+  const byNode=k=>{ const n=x.nodes[k]||{}; const v=Object.values(n.votes||{}).map(x2=>x2.at).filter(Boolean).pop();
+    const who=Object.keys(n.votes||{}).length? Object.keys(n.votes).map(u=>me(u).name).join('、') : (n.by? me(n.by).name:'');
+    return who? `${who} ${n.at||v||''}`.trim() : ''; };
+  const g = (title, rows)=>`<div class="mb-5"><div class="text-[13px] font-semibold mb-1">${title}</div>${rows}</div>`;
+  const r = (label,val,by)=>`<div class="field flex gap-3">
+      <div class="w-[132px] shrink-0"><div class="flabel">${label}</div></div>
+      <div class="flex-1 min-w-0"><div class="fval">${esc(fieldVal(val))}</div>
+      ${by?`<div class="fedit">${by}</div>`:''}</div></div>`;
+  return `
+  ${g('申请信息', [
+    r('变更来源', SOURCE_TXT[f.source], me(x.starter).name+' '+x.startedAt),
+    r('变更单号', f.ecn_no),
+    r('客户 / 供应商', f.partner),
+    r('产品料号', f.part_no),
+    r('品名 / 规格', f.part_name),
+    r('变更类别', (f.change_kind||[]).map(k=>({design:'设计',process:'工艺',material:'物料',doc:'文件',software:'软件'}[k]||k))),
+    r('期望生效日期', f.expect_date),
+    r('影响范围', (f.impact||[]).map(k=>({mold:'模具',fixture:'夹治具',gauge:'检具',doc:'作业/检验文件',material:'物料',software:'软件'}[k]||k))),
+  ].join(''))}
+  ${g('变更内容', editing ? `
+    <div class="mt-1"><div class="flabel">变更前 *</div>
+      <textarea id="ed_before" class="inp" rows="3">${esc(f.before)}</textarea><div class="err" id="e_ed_before"></div></div>
+    <div class="mt-3"><div class="flabel">变更后 *</div>
+      <textarea id="ed_after" class="inp" rows="3">${esc(f.after)}</textarea><div class="err" id="e_ed_after"></div></div>
+    <div class="mt-3"><div class="flabel">变更原因 *</div>
+      <textarea id="ed_reason" class="inp" rows="2">${esc(f.reason)}</textarea><div class="err" id="e_ed_reason"></div></div>
+    <div class="mt-3 flex items-center gap-2 flex-wrap">
+      <button class="btn btn-pri" onclick="doResubmit()">保存并重新提交</button>
+      <button class="btn btn-line" onclick="cancelEdit()">取消</button>
+      <span class="text-[11.5px] text-[#8F959E]">提交后从当前节点重新推进；退回原因与历史意见保留留痕。</span>
+    </div>` : [r('变更前', f.before), r('变更后', f.after), r('变更原因', f.reason),
+      r('变更前后对比资料', (f.attach_before||[]).join('、')||'未上传')].join(''))}
+  ${g('可行性评估', [
+    r('评估结论', f.feasible==='yes'?'可行':(f.feasible==='no'?'不可行':'—'), ap1Meta),
+    r('风险等级', {low:'低',mid:'中',high:'高'}[f.risk_level]||'—', ap1Meta),
+    r('风险控制对策', f.risk_action, ap1Meta),
+    `<div class="field"><div class="flabel mb-2">受影响物料</div>${rowTable(f.mat_table,['类别','料号','数量','在库','在制','在途','处置方式'])}</div>`,
+    `<div class="field"><div class="flabel mb-2">费用评估</div>${rowTable((f.cost_table||[]).map(c=>({...c,amount:'¥'+Number(c.amount).toLocaleString()})),['费用项','金额','承担方'])}</div>`,
+    r('变更等级', {natural:'自然切换',immediate:'立即切换',recall:'召回与返工'}[f.level]||'—', byNode('n_level')),
+  ].join(''))}
+  ${g('验证结论', [
+    r('客户回执 / PCN 回复', f.cust_reply||'待上传', byNode('n_cust')),
+    r('PCN 客户回执', f.pcn_file||'待上传', byNode('n_cust')),
+    r('量试说明会记录', f.brief_file||'待上传', byNode('n_brief')),
+    r('量试工令', f.trial_wo?f.trial_wo+(f.trial_wo_qty?'（'+f.trial_wo_qty+' 件）':''):'待填写', byNode('n_wo')),
+    r('量试结论', f.trial_result==='pass'?'合格，可导入':(f.trial_result==='ng'?'NG，需重新量试':'待填写'), byNode('n_trial')),
+    r('量试报告 / 检验记录', f.trial_report||'待上传', byNode('n_check')),
+    r('客户确认结果', f.cust_result==='agree'?'同意变更':(f.cust_result==='disagree'?'不同意':'待确认'), byNode('ap2')),
+  ].join(''))}
+  ${g('执行与结案', [
+    r('ECN 发布', f.ecn_file?(f.ecn_file+(f.ecn_date?'（'+f.ecn_date+'）':'')):'待上传', byNode('n_ecn')),
+    r('旧版物料处置结果', f.old_mat_result||'待填写', byNode('n_pmc_mat')),
+    r('切换时间', f.switch_date||'待填写', byNode('n_pmc_mat')),
+    r('首批切换工令', f.first_wo||'待填写', byNode('n_pmc_mat')),
+    r('供应商旧料处置', f.sup_old_result||'待填写', byNode('n_sup_mat')),
+    r('切换实施结果', f.switch_result||'待填写', byNode('n_switch')),
+    r('追溯信息', f.trace_info||'待填写', byNode('n_qc')),
+    r('客户接收确认函', (x.files||[]).some(fi=>fi.nodeKey==='n_close'&&!fi.trashedAt)?'已上传（见附件）':'—', byNode('n_close')),
+    r('结案说明', f.close_note||'待填写', byNode('n_close')),
+  ].join(''))}`;
+}
+
+/* ---------- 字段改动记录（方案 §5.10：表单底部折叠） ---------- */
+function changeBlock(x){
+  const list=(x.fieldChanges||[]).slice().reverse();
+  if(!list.length) return '';
+  return `<div class="mt-5 border-t border-[#F0F1F3] pt-3">
+    <button class="flex items-center gap-1.5 text-[12.5px] text-[#646A73] hover:text-pri-600" onclick="toggleChanges()">
+      <span>${S.showChanges?'▾':'▸'}</span><span>字段改动记录（${list.length}）</span>
+    </button>
+    ${S.showChanges?`<div class="mt-2 space-y-1.5">${list.map(c=>`
+      <div class="text-[12px] text-[#646A73] flex items-center gap-1.5 flex-wrap">
+        <span class="chip">${esc(c.node && NODE_MAP[c.node]?NODE_MAP[c.node].n:c.node)}</span>
+        <b class="text-[#41464D] font-medium">${esc(c.label)}</b>
+        <span class="text-[#B0B4B9] line-through">${esc(fieldVal(c.old))}</span>
+        <span class="text-[#8F959E]">→</span>
+        <span class="text-[#1F2329]">${esc(fieldVal(c.new))}</span>
+        <span class="text-[#B0B4B9]">· ${esc(me(c.by).name)} ${esc(c.at)}</span>
+      </div>`).join('')}</div>`:''}
+    <div class="mt-1.5 text-[11px] text-[#B0B4B9]">只读不可删改；打印与导出会附在审批流程之后。</div>
+  </div>`;
+}
+function toggleChanges(){ S.showChanges=!S.showChanges; render(); }
+
+/* ---------- 流程时间轴 ---------- */
+function flowBlock(x){
+  const order = execOrder(x.source);
+  const list = x.status==='rejected'
+    ? order.filter(k=>x.nodes[k].status!=='skipped' || k===x.cur)
+    : order;
+  let html='';
+  STAGES.forEach(st=>{
+    const ks = list.filter(k=>NODE_MAP[k].s===st.k && NODE_MAP[k].t!=='condition' && NODE_MAP[k].t!=='end');
+    if(!ks.length) return;
+    html += `<div class="mb-2 mt-1 flex items-center gap-2">
+      <span class="text-[12px] font-semibold text-[#41464D]">${st.t}</span>
+      <span class="text-[11px] text-[#8F959E]">${ks.filter(k=>x.nodes[k].status==='done').length}/${ks.filter(k=>x.nodes[k].status!=='skipped').length}</span>
+    </div>`;
+    html += `<div class="tl">${ks.map(k=>tlItem(x,k)).join('')}</div>`;
+  });
+  return `<div id="flowRoot">${html}</div>`;
+}
+function tlItem(x,k){
+  const n = NODE_MAP[k], st = x.nodes[k];
+  if(!st) return '';
+  if(st.status==='skipped'){
+    return `<div class="tl-item opacity-60">
+      <span class="tl-dot skip">–</span>
+      <div class="flex items-center gap-2"><span class="text-[13px] text-[#8F959E] line-through">${esc(n.n)}</span>
+      <span class="pill pill-skip">不适用</span></div>
+      ${st.opinion?`<div class="mt-1 text-[11.5px] text-[#8F959E]">跳过原因：${esc(st.opinion)}</div>`:''}</div>`;
+  }
+  // 已撤销：未完成的节点统一显示「已关闭」（不写成“不适用”）
+  if(x.voided && ['pending','doing','blocked','returned'].includes(st.status)){
+    return `<div class="tl-item opacity-60">
+      <span class="tl-dot skip">–</span>
+      <div class="flex items-center gap-2"><span class="text-[13px] text-[#8F959E] line-through">${esc(n.n)}</span>
+      <span class="pill pill-revoked">已关闭</span></div></div>`;
+  }
+  const dotCls = st.status==='done'?'done':(st.status==='doing'?'cur':(st.status==='rejected'?'rej':''));
+  const votes = Object.keys(st.votes||{});
+  const isAp = n.t==='approval';
+  const multiHandle = !isAp && (st.assignees||[]).length>1;
+  const isMulti = (isAp || multiHandle) && (st.assignees||[]).length>1;
+  const pending = (st.assignees||[]).filter(u=>!(st.votes[u]&&st.votes[u].v==='agree'));
+  let sub='';
+  if((isAp || multiHandle) && ['doing','done','rejected'].includes(st.status)){
+    sub = `<div class="mt-2 space-y-1.5">${(st.assignees||[]).map(u=>{
+      const v = st.votes[u];
+      const same = v && v.v==='agree';
+      const isRej = st.status==='rejected' && st.by===u;
+      const okTxt = isAp?' ✓ 同意':' ✓ 已提交';
+      const waitTxt = isAp?' ⏳ 待审批':' ⏳ 待提交';
+      return `<div class="flex items-start gap-2 text-[12.5px]">
+        ${ava(u,20)}
+        <div class="min-w-0 flex-1">
+          <span class="${same?'text-[#00875A]':(isRej?'text-[#C9353F]':'text-[#41464D]')}">${esc(me(u).name)}</span>
+          ${same?`<span class="text-[#00875A]">${okTxt}</span><span class="text-[#B0B4B9] ml-1">${esc(v.at)}</span>`:''}
+          ${isRej?`<span class="text-[#C9353F]"> ✕ 拒绝</span><span class="text-[#B0B4B9] ml-1">${esc(st.at)}</span>`:''}
+          ${!same&&!isRej&&st.status==='doing'?`<span class="text-[#8F959E]">${waitTxt}</span>`:''}
+          ${v&&v.op?`<div class="text-[#646A73] mt-0.5">${esc(v.op)}</div>`:''}
+        </div></div>`;
+    }).join('')}</div>`;
+    if(st.status==='doing' && pending.length){
+      sub += `<div class="mt-1.5 text-[11px] text-[#B25E00]">等待 ${pending.map(u=>me(u).name).join('、')}（${isAp?'审批':'提交'}后才推进）</div>`;
+    }
+  }
+  const meta = [];
+  if(isAp) meta.push(n.x.policy==='all'?'会签 · 全部同意':'或签 · 一人决定');
+  else if(multiHandle) meta.push('多人办理 · 全部提交');
+  if(st.status==='doing'){
+    const sl=slaState(x,k);
+    if(sl && sl.stage) meta.push(SLA_TXT[sl.stage]+' '+sl.used.toFixed(0)+'h / 限时 '+sl.limit+'h');
+    else if(sl) meta.push('已用 '+sl.used.toFixed(0)+'h / 限时 '+sl.limit+'h');
+  }
+  if(n.t==='start') meta.push('发起人：'+me(x.starter).name);
+  else if(!isMulti && (st.assignees||[]).length) meta.push(st.assignees.map(u=>me(u).name).join('、'));
+  if((st.watchers||[]).length) meta.push('知会：'+st.watchers.map(u=>me(u).name).join('、'));
+  // 方案 §5.11：同 `row` 的节点为并行组（图上并列、实际按顺序逐个办理），标 k/N 避免误解
+  {
+    const oRow=m=>m.k==='ap2'?15:(m.k==='ap3'?21:m.r);   // ap2/ap3 原型做了半格偏移，分组仍按模板 row 15/21
+    const grp=NODES.filter(m=>oRow(m)===oRow(n));
+    if(grp.length>1 && !['done','skipped'].includes(st.status)){
+      meta.push('并行组 '+(grp.findIndex(m=>m.k===n.k)+1)+'/'+grp.length);
+    }
+  }
+  return `<div class="tl-item" id="tl-${k}">
+    <span class="tl-dot ${dotCls}">${st.status==='done'?'✓':(st.status==='rejected'?'✕':'')}</span>
+    <div class="flex items-start gap-2 flex-wrap">
+      <span class="text-[13.5px] font-medium ${st.status==='doing'?'text-pri-700':''}">${esc(n.n)}</span>
+      ${n.t==='approval'?'<span class="pill pill-doing !h-[18px] !text-[10px]">审批</span>':''}
+      ${st.status==='doing'?`<span class="pill pill-doing">${n.t==='approval'?'审批中':'处理中'}</span>`:''}
+      ${st.status==='rejected'?`<span class="pill pill-rejected">已拒绝</span>`:''}
+      ${st.status==='returned'?`<span class="pill pill-returned">已退回</span>`:''}
+      ${st.status==='blocked'?`<span class="pill pill-returned">待指派</span>`:''}
+      ${n.x.optional?'<span class="chip">可选</span>':''}
+      ${canReassign(x,k)?`<button class="ml-auto text-[11.5px] text-pri-600 hover:underline" onclick="askReassign('${k}')">改派</button>`:''}
+    </div>
+    <div class="mt-0.5 text-[11.5px] text-[#8F959E]">${esc(meta.join(' · '))}${st.at?' · '+esc(st.at):''}</div>
+    ${st.opinion?`<div class="mt-2 text-[13px] bg-[#FAFBFC] border border-[#F0F1F3] rounded-lg px-3 py-2 leading-6">
+      <span class="text-[#8F959E] mr-1">意见</span>${esc(st.opinion)}</div>`:''}
+    ${sub}
+  </div>`;
+}
+
+/* ---------- 泳道流程图 ---------- */
+const GW = { laneW:132, nodeW:112, nodeH:44, rowH:62, labelW:96, top:44 };
+function nodePos(n){
+  const si = STAGES.findIndex(s=>s.k===n.s);
+  let y = GW.top;
+  for(let i=0;i<si;i++){ const s=STAGES[i]; y += (s.rows[1]-s.rows[0]+1)*GW.rowH + 34; }
+  y += (n.r - STAGES[si].rows[0]) * GW.rowH;
+  const li = LANES.findIndex(l=>l.k===n.l);
+  return { x: GW.labelW + li*GW.laneW + (GW.laneW-GW.nodeW)/2, y };
+}
+function graphBlock(x, mini, zOverride, lockClick){
+  const W = GW.labelW + 8*GW.laneW + 12;
+  let H = GW.top;
+  STAGES.forEach(s=>{ H += (s.rows[1]-s.rows[0]+1)*GW.rowH + 34; });
+  H += 20;
+  const z = zOverride || (mini? 0.52 : S.zoom);
+  let svg = `<svg width="${W*z}" height="${H*z}" viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg" style="display:block">
+    <rect width="${W}" height="${H}" fill="#FAFBFC"/>`;
+  // 泳道表头 + 列背景
+  LANES.forEach((l,i)=>{
+    const xx = GW.labelW + i*GW.laneW;
+    svg += `<rect x="${xx}" y="0" width="${GW.laneW}" height="${H}" fill="${i%2?'#FFFFFF':'#F7F9FB'}"/>`;
+    svg += `<text class="glane" x="${xx+GW.laneW/2}" y="26" text-anchor="middle">${esc(l.t)}</text>`;
+    svg += `<line x1="${xx}" y1="${GW.top-8}" x2="${xx}" y2="${H}" stroke="#E9EBEF"/>`;
+  });
+  svg += `<rect x="0" y="0" width="${GW.labelW}" height="${H}" fill="#F2F3F5"/>`;
+  svg += `<text class="glane" x="${GW.labelW/2}" y="26" text-anchor="middle">阶段</text>`;
+  // 阶段带
+  let y = GW.top;
+  STAGES.forEach((s,i)=>{
+    const h = (s.rows[1]-s.rows[0]+1)*GW.rowH;
+    if(i%2===0) svg += `<rect x="0" y="${y-10}" width="${W}" height="${h+14}" fill="#F7F9FB" opacity=".55"/>`;
+    svg += `<text class="gstage" x="${GW.labelW/2}" y="${y+20}" text-anchor="middle">${i+1}</text>`;
+    svg += `<text class="glane" x="${GW.labelW/2}" y="${y+38}" text-anchor="middle">${esc(s.t.slice(0,4))}</text>`;
+    if(s.t.length>4) svg += `<text class="glane" x="${GW.labelW/2}" y="${y+52}" text-anchor="middle">${esc(s.t.slice(4))}</text>`;
+    svg += `<line x1="0" y1="${y-10}" x2="${W}" y2="${y-10}" stroke="#E9EBEF"/>`;
+    y += h + 34;
+  });
+  // 连线
+  const seen = {};
+  EDGES.forEach(e=>{
+    if(!NODE_MAP[e[0]]||!NODE_MAP[e[1]]) return;
+    // 只画本单走过的分支
+    if(x && x.nodes[e[0]] && x.nodes[e[0]].status==='skipped') return;
+    if(x && x.nodes[e[1]] && x.nodes[e[1]].status==='skipped') return;
+    const k = e[0]+'>'+e[1]; if(seen[k]) return; seen[k]=1;
+    const rj = e[2]==='reject';
+    const a = nodePos(NODE_MAP[e[0]]), b = nodePos(NODE_MAP[e[1]]);
+    // 驳回边从节点侧边出、回到上游节点侧边，避免与主路径重叠
+    const x1 = rj? a.x+GW.nodeW : a.x+GW.nodeW/2, y1 = rj? a.y+GW.nodeH/2 : a.y+GW.nodeH;
+    const x2 = rj? b.x+GW.nodeW : b.x+GW.nodeW/2, y2 = rj? b.y+GW.nodeH/2 : b.y;
+    const my = (y1+y2)/2;
+    const d = `M${x1},${y1} L${x1},${my} L${x2},${my} L${x2},${y2}`;
+    svg += `<path d="${d}" fill="none" stroke="${rj?'#F0A9AF':'#CBD2DA'}" stroke-width="1.2"
+      ${rj?'stroke-dasharray="4 3"':''} marker-end="url(#${rj?'arr':'ar'})"/>`;
+  });
+  // 节点
+  NODES.forEach(n=>{
+    if(n.t==='condition'||n.t==='end') return;
+    const p = nodePos(n);
+    const st = x ? x.nodes[n.k] : {status:'pending'};
+    const sk = st.status==='skipped' || !!(x && x.voided && ['pending','doing','blocked','returned'].includes(st.status));
+    const done = st.status==='done';
+    const doing = st.status==='doing';
+    const rej = st.status==='rejected';
+    const stroke = sk? '#D0D3D6' : rej? '#E34D59' : doing? '#1677FF' : done? '#00A870' : '#DCE0E5';
+    const fill = sk? '#F5F6F8' : done? '#F2FBF7' : doing? '#F0F6FF' : '#FFFFFF';
+    const isAp = n.t==='approval';
+    const clickAttr = lockClick? '' : ` onclick="clickNode('${n.k}')"`;
+    svg += `<g class="clickable"${clickAttr}>
+      <rect x="${p.x}" y="${p.y}" width="${GW.nodeW}" height="${GW.nodeH}" rx="${isAp?10:8}"
+        fill="${fill}" stroke="${stroke}" stroke-width="${doing?2:1.3}" ${sk?'stroke-dasharray="3 3"':''}/>
+      ${isAp?`<rect x="${p.x}" y="${p.y}" width="${GW.nodeW}" height="4" rx="2" fill="#FF7D00"/>`:''}
+      <text class="gtext" x="${p.x+8}" y="${p.y+ (isAp?24:19)}">${esc(n.n.length>11? n.n.slice(0,11)+'…': n.n)}</text>
+      <text class="gsub" x="${p.x+8}" y="${p.y+ (isAp?36:33)}">${isAp?'审批 · '+((n.u||[]).length>1?'会签':'或签'):(n.t==='start'?'发起人':((n.u||[]).map(u=>me(u).name).join('、')||'系统'))}</text>
+      ${done?'<text x="'+(p.x+GW.nodeW-14)+'" y="'+(p.y+13)+'" font-size="10" fill="#00A870">✓</text>':''}
+      ${doing?'<circle cx="'+(p.x+GW.nodeW-12)+'" cy="'+(p.y+12)+'" r="3.5" fill="#1677FF"/>':''}
+      ${sk?'<text x="'+(p.x+GW.nodeW-14)+'" y="'+(p.y+13)+'" font-size="9" fill="#8F959E">–</text>':''}
+    </g>`;
+  });
+  svg += `<defs><marker id="ar" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto">
+    <path d="M0,0 L6,3 L0,6 z" fill="#CBD2DA"/></marker>
+    <marker id="arr" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto">
+    <path d="M0,0 L6,3 L0,6 z" fill="#F0A9AF"/></marker></defs>`;
+  svg += `</svg>`;
+  if(mini){
+    return `${zOverride?'':`<div class="flex items-center gap-2 mb-1 no-print"><span class="text-[11.5px] text-[#8F959E]">只读预览</span><div class="flex-1"></div><button class="btn btn-line !h-7 !px-2 !text-[12px]" onclick="openFullGraph()">⛶ 全屏</button></div>`}
+    <div class="flowwrap ${zOverride?'h-full':'max-h-[520px]'}" onmousedown="dragStart(event)" onmousemove="dragMove(event)" onmouseup="dragEnd()" onmouseleave="dragEnd()">${svg}</div>
+    ${zOverride?'':`<div class="mt-2 text-[11.5px] text-[#8F959E]">只读预览：8 条责任单位泳道 × 3 个阶段，共 36 个节点（橙色标签为审批节点）。</div>`}`;
+  }
+  return `
+  <div class="flex items-center gap-2 mb-2">
+    <span class="text-[13px] font-semibold">ECN 变更流程图</span>
+    <span class="chip">36 节点</span><span class="chip">3 审批点</span>
+    <div class="flex-1"></div>
+    <button class="btn btn-line !h-8 !px-2.5" onclick="zoom(-0.1)" title="缩小">−</button>
+    <span class="text-[12px] w-12 text-center mono">${Math.round(S.zoom*100)}%</span>
+    <button class="btn btn-line !h-8 !px-2.5" onclick="zoom(0.1)" title="放大">＋</button>
+    <button class="btn btn-line !h-8" onclick="fitWidth()">适应宽度</button>
+    <button class="btn btn-line !h-8" onclick="openFullGraph()">⛶ 全屏</button>
+  </div>
+  <div class="flowwrap max-h-[640px]" onmousedown="dragStart(event)" onmousemove="dragMove(event)" onmouseup="dragEnd()" onmouseleave="dragEnd()">${svg}</div>
+  <div class="mt-2 flex flex-wrap items-center gap-3 text-[11.5px] text-[#8F959E]">
+    <span><i class="inline-block w-2.5 h-2.5 rounded-sm bg-[#F2FBF7] border border-[#00A870]"></i> 已完成</span>
+    <span><i class="inline-block w-2.5 h-2.5 rounded-sm bg-[#F0F6FF] border border-[#1677FF]"></i> 处理中</span>
+    <span><i class="inline-block w-2.5 h-2.5 rounded-sm bg-white border border-[#DCE0E5]"></i> 待开始</span>
+    <span><i class="inline-block w-2.5 h-2.5 rounded-sm bg-[#F5F6F8] border border-dashed border-[#D0D3D6]"></i> 不适用</span>
+    <span>橙色顶边 = 审批节点</span>
+  </div>`;
+}
+
+/* 边表：与模板 `agent/ecn_approval/templates/ecn.json` 的 44 条 edges 一一对应
+   第三位 'reject' 标记驳回边（ap2→n_cust、ap3→n_brief），画红色虚线 */
+const EDGES = [
+  ['apply','sw_source'],['sw_source','s_eco'],['sw_source','s_ecr_int'],['sw_source','s_ecr_sup'],
+  ['s_eco','n_group'],['s_ecr_int','n_group'],['s_ecr_sup','n_group'],
+  ['n_group','n_apply_doc'],['n_apply_doc','n_risk'],['n_risk','ap1'],['ap1','n_mat'],
+  ['n_mat','n_mold'],['n_mat','n_fix'],['n_mat','n_gauge'],
+  ['n_mold','n_doc'],['n_fix','n_doc'],['n_gauge','n_doc'],
+  ['n_doc','n_cost'],['n_cost','n_level'],['n_level','n_cust'],['n_cust','ap2'],['ap2','n_brief'],
+  ['ap2','n_cust','reject'],
+  ['n_brief','n_upd_mold'],['n_brief','n_upd_fix'],['n_brief','n_upd_gauge'],['n_brief','n_upd_sup'],
+  ['n_upd_mold','n_follow'],['n_upd_fix','n_follow'],['n_upd_gauge','n_follow'],['n_upd_sup','n_follow'],
+  ['n_follow','n_wo'],['n_wo','n_trial'],['n_trial','n_check'],['n_check','ap3'],
+  ['ap3','n_sample'],['ap3','n_brief','reject'],
+  ['n_sample','n_ecn'],['n_ecn','n_sup_mat'],['n_sup_mat','n_pmc_mat'],
+  ['n_pmc_mat','n_switch'],['n_switch','n_qc'],['n_qc','n_close'],['n_close','end'],
+];
+
+/* ============================ 交互动作 ============================ */
+let drag=null;
+function dragStart(e){ const w=e.currentTarget; if(e.target.closest('g')) return; drag={w,x:e.clientX,y:e.clientY,l:w.scrollLeft,t:w.scrollTop}; w.classList.add('dragging'); }
+function dragMove(e){ if(!drag) return; drag.w.scrollLeft = drag.l-(e.clientX-drag.x); drag.w.scrollTop = drag.t-(e.clientY-drag.y); }
+function dragEnd(){ if(drag){ drag.w.classList.remove('dragging'); drag=null; } }
+function zoom(d){ S.zoom=Math.min(2,Math.max(0.5,+(S.zoom+d).toFixed(2))); render(); }
+function fitWidth(){ const w=document.querySelector('.flowwrap'); if(w) S.zoom=Math.min(2,Math.max(0.5,+((w.clientWidth-8)/ (GW.labelW+8*GW.laneW+12)).toFixed(2))); render(); }
+function clickNode(k){
+  const n=NODE_MAP[k];
+  // 方案 §5#9：独立流程图页点节点 → 回到详情「流程图」并定位，不再只弹 toast
+  if(S.route!=='detail'){
+    const cand=DB.filter(v=>canView(v)).sort((a,b)=>ts(b.startedAt)-ts(a.startedAt));
+    const tgt=cand.find(v=>v.status==='doing') || cand[0];
+    if(!tgt){ toast('暂无可查看的单据'); return; }
+    S.route='detail'; S.id=tgt.no; S.detailTab='flow'; render();
+    const el=document.getElementById('tl-'+k);
+    if(el) el.scrollIntoView({block:'center',behavior:'smooth'});
+    toast('已打开「'+tgt.no+'」并定位到「'+n.n+'」');
+    return;
+  }
+  const x=curInst();
+  const st = x && x.nodes[k] ? x.nodes[k].status : 'pending';
+  S.detailTab='flow'; render();
+  const el=document.getElementById('tl-'+k); if(el) el.scrollIntoView({block:'center',behavior:'smooth'});
+  toast('「'+n.n+'」· '+(NSTAT[st]||'待开始'));
+}
+function jumpStage(sk){ const k=NODES.find(n=>n.s===sk&&n.t!=='condition'&&n.t!=='end'); if(!k) return; S.detailTab='flow'; render(); const el=document.getElementById('tl-'+k.k); if(el){ el.scrollIntoView({block:'center',behavior:'smooth'}); el.style.outline='2px solid #3E8BFF'; el.style.outlineOffset='2px'; setTimeout(()=>{ el.style.outline=''; el.style.outlineOffset=''; },1800); } toast('已定位到「'+k.n+'」'); }
+function copyNo(){ const x=curInst(); navigator.clipboard && navigator.clipboard.writeText(x.no); toast('已复制编号 '+x.no); }
+/* ---------- 评论 @ 提及（方案 §4.3：可 @ 任意企微成员；非本单成员被 @ 后自动拉入本单，只读） ---------- */
+function isParticipant(x,u){
+  if(!x) return false;
+  if(u===x.starter || (x.cc||[]).includes(u)) return true;
+  return Object.keys(x.nodes||{}).some(k=>(x.nodes[k].assignees||[]).includes(u));
+}
+function mentionTargets(){
+  return Object.keys(PEOPLE).filter(u=>u!==ME.id && isActive(u));
+}
+function fmtComment(body){
+  let s=esc(body);
+  Object.keys(PEOPLE).forEach(u=>{
+    const n=esc(me(u).name);
+    s=s.split('@'+n).join(`<span class="inline-flex items-center rounded bg-pri-50 text-pri-700 px-1 mx-0.5">@${n}</span>`);
+  });
+  return s;
+}
+function askMention(){
+  const arr=mentionTargets();
+  if(!arr.length){ toast('通讯录里没有可 @ 的人'); return; }
+  const x=curInst();
+  sheet('@ 提及', `<div class="text-[12px] text-[#8F959E] mb-3">可 @ <b>任意在职企微成员</b>；不是本单成员的人被 @ 后会自动**加入本单（只读 + 可评论）**并留痕，不产生待办、不进审批链。</div>
+    <div class="flex flex-wrap gap-2">${arr.map(u=>`<button class="btn btn-line !h-8" onclick="pickMention('${u}')">${esc(me(u).name)} · ${esc(PEOPLE[u].dept)}${isParticipant(x,u)?'':' ＋'}</button>`).join('')}</div>
+    <div class="text-[11px] text-[#B0B4B9] mt-2">带「＋」的表示当前不在本单，@ 后会把他拉进来（抄送权限）。</div>`,
+  [{t:'取消',f:'closeSheet'}]);
+}
+function pickMention(u){
+  const el=$('#cmt'); if(!el){ closeSheet(); return; }
+  el.value=(el.value||'')+'@'+me(u).name+' ';
+  S.mentions=S.mentions||[]; if(!S.mentions.includes(u)) S.mentions.push(u);
+  closeSheet(); if(el.focus) el.focus();
+  toast('已 @ '+me(u).name+'，发布后会通知他');
+}
+function addComment(){
+  const el=$('#cmt'); const v=(el.value||'').trim();
+  if(!v){ toast('请输入评论内容'); if(el) el.focus(); return; }
+  const x=curInst();
+  const pool=mentionTargets();
+  const ms=(S.mentions||[]).filter(u=>pool.includes(u) && v.includes('@'+me(u).name));
+  x.comments.push({by:ME.id,at:now(),body:v,mentions:ms});
+  const invited=[];
+  ms.forEach(u=>{
+    const joined=isParticipant(x,u);
+    if(!joined){
+      x.cc=x.cc||[]; if(!x.cc.includes(u)) x.cc.push(u);
+      invited.push(u);
+      logAction(x,'invite','评论 @ 拉入本单',{node:x.cur||'',to:[u]});
+    }
+    pushNotice({ userid:u, instance_id:x.no, group_key:'cc', kind:'mention',
+      title: joined?'在评论里提到了你':'评论 @ 你，已加入本单（只读）',
+      body: me(ME.id).name+' · '+x.no+'：'+v.slice(0,30) });
+  });
+  S.mentions=[]; el.value='';
+  render();
+  const parts=[];
+  if(ms.length) parts.push('已通知 '+ms.length+' 人');
+  if(invited.length) parts.push('已把 '+invited.map(u=>me(u).name).join('、')+' 拉入本单（只读）');
+  toast(parts.length? '评论已发布，'+parts.join('；') : '评论已发布');
+}
+function save(){ /* 原型内存态，无需持久化 */ }
+
+/* ---------- 退回至发起人：重新提交编辑态 ---------- */
+function startEdit(){ S.edit=true; S.detailTab='form'; render(); toast('进入编辑态，改完保存并重新提交'); }
+function cancelEdit(){ S.edit=false; render(); }
+function doResubmit(){
+  const x=curInst(); if(!x || x.cur!=='apply') return;
+  const errs=[];
+  const pick=(id,label)=>{ const el=document.getElementById(id); const v=(el?el.value:'').trim(); return [v,el,label]; };
+  const fields=[['ed_before','变更前'],['ed_after','变更后'],['ed_reason','变更原因']];
+  fields.forEach(([id,label])=>{
+    const [v,el,l]=pick(id,label);
+    const box=document.getElementById('e_'+id);
+    if(!v){ errs.push({el,box,msg:l+'不能为空'}); }
+    else if(box){ box.classList.remove('on'); }
+  });
+  if(errs.length){
+    errs.forEach(e=>{ if(e.el) e.el.classList.add('bad'); if(e.box){ e.box.textContent=e.msg; e.box.classList.add('on'); } });
+    if(errs[0].el && errs[0].el.scrollIntoView) errs[0].el.scrollIntoView({block:'center',behavior:'smooth'});
+    toast('请补全必填项（'+errs.length+' 处）');
+    return;
+  }
+  const beforeForm=JSON.parse(JSON.stringify(x.form));
+  x.form.before=val('ed_before'); x.form.after=val('ed_after'); x.form.reason=val('ed_reason');
+  logFieldChanges(x, beforeForm, {before:x.form.before, after:x.form.after, reason:x.form.reason}, 'apply');
+  S.edit=false;
+  logAction(x,'submit','补充资料后重新提交',{node:'apply',target:x.returnFrom||''});
+  const back=x.returnFrom;
+  x.nodes.apply.status='done'; x.nodes.apply.at=now(); x.nodes.apply.by=ME.id;
+  if(back && x.nodes[back]){
+    const t=x.nodes[back];
+    t.status='doing'; t.at=now(); t.votes={}; t.opinion=''; t.nodeData={};
+    x.cur=back; x.curStage=NODE_MAP[back].s; x.returnFrom='';
+    notifyNode(x,back,ME.id);
+    render(); toast('已重新提交，流程回到「'+NODE_MAP[back].n+'」');
+    return;
+  }
+  advance(x);
+}
+
+/* ---------- 审批人离职 / 为空：发起人指派 ---------- */
+function askAssign(){
+  const x=curInst(); if(!x) return;
+  if(!canAssign(x)){ toast('当前视角没有指派权限'); return; }
+  const node=NODE_MAP[x.cur];
+  const opts=Object.keys(PEOPLE).filter(isActive);
+  sheet('指派审批人', `
+    <div class="text-[12.5px] leading-6 text-[#646A73] mb-3">
+      节点「<b>${esc(node.n)}</b>」当前审批人：<b>${esc((x.nodes[x.cur].assignees||[]).map(u=>me(u).name).join('、')||'（空）')}</b>${invalidAssignees(x).length?'（已离职/停用）':''}。<br>
+      指派后替换该节点成员并重建待办，<b>不会自动通过</b>；记录原处理人 → 新处理人。
+    </div>
+    <div class="flabel mb-1">指派给（在职）</div>
+    <select id="who" class="inp mb-3">${opts.map(u=>`<option value="${u}">${esc(PEOPLE[u].name)} · ${esc(PEOPLE[u].dept)}</option>`).join('')}</select>
+    <div class="flabel mb-1">指派原因（必填）</div>
+    <textarea id="op" class="inp" rows="2" placeholder="如：原模具负责人已离职，由工模部主管承接"></textarea>`,
+  [{t:'取消',f:'closeSheet'},{t:'确认指派',f:'doAssign()',cls:'btn-pri'}]);
+}
+function doAssign(){
+  const who=($('#who')||{}).value; const op=(($('#op')||{}).value||'').trim();
+  if(!op){ toast('请填写指派原因'); return; }
+  if(!who){ toast('请选择在职成员'); return; }
+  const x=curInst(); if(!x) return;
+  const node=x.nodes[x.cur];
+  const before=(node.assignees||[]).slice();
+  node.assignees=[who];
+  node.status='doing';
+  node.at=now(); node.votes={}; node.opinion='';
+  // 指派后节点重新计时：清空超时提醒档位，避免新处理人收不到临期/逾期提醒
+  node.elapsedH=0; node.remindStage=0;
+  x.assignLog=x.assignLog||[];
+  x.assignLog.push({node:x.cur,from:before,to:[who],reason:op,by:ME.id,at:now()});
+  logAction(x,'assign',op,{node:x.cur,from:before,to:[who]});
+  pushNotice({ userid:who, instance_id:x.no, group_key:'todo', kind:'todo',
+    title:'指派给你处理 · '+NODE_MAP[x.cur].n, body:x.no+' · '+op });
+  if(ME.id!==x.starter && PEOPLE[x.starter]) pushNotice({ userid:x.starter, instance_id:x.no, group_key:'result', kind:'reassigned',
+    title:'节点已完成指派', body:x.no+' · '+NODE_MAP[x.cur].n+'：'+(before.map(u=>me(u).name).join('、')||'（空）')+' → '+me(who).name });
+  closeSheet(); render(); toast('已指派 '+me(who).name+'，节点恢复处理中');
+}
+
+/* ---------- 流程图全屏 ---------- */
+const FS = { no:'', z:0.9 };
+function openFullGraph(){
+  const x = S.route==='detail'? curInst() : null;
+  FS.no = x? x.no : '';
+  const W = GW.labelW + 8*GW.laneW + 12;
+  FS.z = Math.min(1.2, Math.max(0.45, +((window.innerWidth-48)/W).toFixed(2)));
+  paintFullGraph();
+}
+function paintFullGraph(){
+  const x = FS.no? inst(FS.no) : null;
+  $('#layer').innerHTML = `<div class="fixed inset-0 z-[70] bg-black/45 p-2 sm:p-3 no-print" onclick="if(event.target===this)closeFullGraph()">
+    <div class="bg-white rounded-xl w-full h-full flex flex-col overflow-hidden">
+      <div class="px-3 sm:px-4 py-2.5 border-b border-[#F0F1F3] flex items-center gap-2 shrink-0">
+        <span class="text-[14px] font-semibold">ECN 变更流程图</span>
+        <span class="chip hidden sm:inline-flex">36 节点 · 3 阶段 × 8 泳道</span>
+        <div class="flex-1"></div>
+        <button class="btn btn-line !h-8 !px-2.5" onclick="fsZoom(-0.1)" title="缩小">−</button>
+        <span class="text-[12px] w-11 text-center mono">${Math.round(FS.z*100)}%</span>
+        <button class="btn btn-line !h-8 !px-2.5" onclick="fsZoom(0.1)" title="放大">＋</button>
+        <button class="btn btn-line !h-8" onclick="closeFullGraph()">关闭</button>
+      </div>
+      <div class="flex-1 min-h-0">${graphBlock(x,true,FS.z,true)}</div>
+      <div class="px-4 py-2 border-t border-[#F0F1F3] text-[11px] text-[#8F959E] shrink-0">拖动可平移；手机端可横向滚动。</div>
+    </div></div>`;
+}
+function fsZoom(d){ FS.z=Math.min(2,Math.max(0.4,+(FS.z+d).toFixed(2))); paintFullGraph(); }
+function closeFullGraph(){ $('#layer').innerHTML=''; }
+
+/* ---------- 附件：上传 / 预览 / 下载 / 回收站 ---------- */
+const MAX_FILE = 50*1024*1024, MAX_TOTAL = 500*1024*1024, TRASH_DAYS = 30;
+/* 扩展名白名单（方案 §9.4）：图纸 / 文档 / 图片 / 压缩包 */
+const ALLOW_EXT = 'pdf doc docx xls xlsx ppt pptx txt csv md png jpg jpeg gif webp bmp dwg dxf step stp igs iges zip rar 7z'.split(' ');
+const ACCEPT_ATTR = ALLOW_EXT.map(e=>'.'+e).join(',');
+function extOf(name){ return String(name||'').split('.').pop().toLowerCase(); }
+function extAllowed(f){ return !!f && ALLOW_EXT.includes(extOf(f.name)); }
+function visibleFiles(x){ return (x.files||[]).filter(f=>!f.trashedAt); }
+function trashedFiles(x){ return (x.files||[]).filter(f=>!!f.trashedAt); }
+function trashLeft(f){ return Math.max(0, TRASH_DAYS - Math.floor((TODAY-ts(f.trashedAt))/864e5)); }
+function purgeTrash(x){
+  x.files=(x.files||[]).filter(f=>!f.trashedAt || trashLeft(f)>0);
+}
+function trashFile(i){
+  const x=curInst(); if(!x) return;
+  if(!canEditFiles(x)){ toast('只有发起人与当前处理人可以删除附件'); return; }
+  const f=x.files[i]; if(!f) return;
+  f.trashedAt=now(); render(); toast('已移入回收站，保留 30 天');
+}
+function restoreFile(i){
+  const x=curInst(); if(!x) return;
+  if(!canEditFiles(x)){ toast('只有发起人与当前处理人可以恢复附件'); return; }
+  const f=x.files[i]; if(!f||!f.trashedAt) return;
+  delete f.trashedAt; render(); toast('已恢复 '+f.name);
+}
+function toggleTrash(){ S.showTrash=!S.showTrash; render(); }
+function fmtSize(n){ if(n>=1024*1024) return (n/1024/1024).toFixed(1)+'MB'; if(n>=1024) return Math.round(n/1024)+'KB'; return n+'B'; }
+function fileKind(name){
+  const e=String(name||'').split('.').pop().toLowerCase();
+  if(['png','jpg','jpeg','gif','webp','bmp'].includes(e)) return 'image';
+  if(e==='pdf') return 'pdf';
+  return 'other';
+}
+function fileIcon(name){
+  const k=fileKind(name);
+  return k==='image'?'🖼':(k==='pdf'?'📕':'📎');
+}
+function uploadFiles(input){
+  const x=curInst(); if(!x) return;
+  const list=Array.from(input.files||[]);
+  if(!list.length) return;
+  if(x.status!=='doing'){ toast('流程已结束，不能再上传附件'); input.value=''; return; }
+  if(!canEditFiles(x)){ toast('只有发起人与当前处理人可以上传附件'); input.value=''; return; }
+  const used=(x.files||[]).reduce((s,f)=>s+(f.bytes||0),0);
+  const accepted=[];
+  for(const f of list){
+    if(!extAllowed(f)){ toast(`${f.name} 类型不允许（仅限图纸 / 文档 / 图片 / 压缩包）`); continue; }
+    if(f.size>MAX_FILE){ toast(`${f.name} 超过单文件 50MB，已跳过`); continue; }
+    if(used+accepted.reduce((s,v)=>s+v.size,0)+f.size>MAX_TOTAL){ toast('本单附件总量将超过 500MB，已跳过剩余文件'); break; }
+    accepted.push(f);
+  }
+  accepted.forEach(f=>{
+    x.files.push({ name:f.name, size:fmtSize(f.size), bytes:f.size, by:ME.id, at:now(),
+      nodeKey:x.cur||'', url:(window.URL&&URL.createObjectURL)? URL.createObjectURL(f) : '' });
+  });
+  input.value='';
+  if(accepted.length){ render(); toast(`已上传 ${accepted.length} 个附件`); }
+}
+function previewFile(i){
+  const x=curInst(); const f=x&&x.files[i]; if(!f) return;
+  const k=fileKind(f.name);
+  let body;
+  if(f.url && k==='image') body=`<img src="${f.url}" class="w-full rounded-lg border border-[#EEF0F3]" alt="${esc(f.name)}">`;
+  else if(f.url && k==='pdf') body=`<iframe src="${f.url}" class="w-full h-[60vh] rounded-lg border border-[#EEF0F3]"></iframe>`;
+  else body=`<div class="rounded-lg border border-dashed border-[#DCE0E5] bg-[#FAFBFC] py-14 text-center">
+      <div class="text-[26px]">${fileIcon(f.name)}</div>
+      <div class="mt-2 text-[13px] text-[#646A73]">${esc(f.name)}</div>
+      <div class="mt-1 text-[11.5px] text-[#8F959E]">原型内置附件无真实字节；图片 / PDF 会内嵌预览，其余类型直接下载。</div>
+    </div>`;
+  sheet('附件预览', `<div class="mb-2 text-[12px] text-[#8F959E]">${esc(f.name)} · ${esc(f.size)} · 上传人 ${esc(me(f.by).name)}</div>${body}`,
+    [{t:'下载',f:'downloadFile('+i+')',cls:'btn-line'},{t:'关闭',f:'closeSheet',cls:'btn-pri'}]);
+}
+function downloadFile(i){
+  const x=curInst(); const f=x&&x.files[i]; if(!f) return;
+  if(f.url){
+    const a=document.createElement('a'); a.href=f.url; a.download=f.name; document.body.appendChild(a); a.click(); a.remove();
+  } else {
+    blobDownload(f.name, `ECN 附件占位：${f.name}\n单据：${x.no}\n大小：${f.size}\n上传人：${me(f.by).name} ${f.at}\n（原型无真实文件字节）`);
+  }
+  toast('开始下载 '+f.name);
+}
+function blobDownload(name, text, type){
+  const blob=new Blob([text], {type:type||'text/plain;charset=utf-8'});
+  const url=URL.createObjectURL(blob);
+  const a=document.createElement('a'); a.href=url; a.download=name; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(()=>URL.revokeObjectURL(url), 1500);
+}
+
+/* ---------- 打印 / PDF 与 Markdown 导出 ---------- */
+/* PDF 模板（原型内存态；真实实现见方案 §4.8 / API pdf-templates） */
+let PDF_TPL=[
+  {id:'builtin', name:'内置 A4 审批单（默认）', builtin:true},
+  {id:'tpl-1', name:'客户版 A4（AcroForm 6 字段）', builtin:false},
+];
+/* 头部「⋯ 更多」（方案 §4.3）：PDF / 打印 / 导出 MD / 撤销 / 重新发起，按状态与角色显隐 */
+function askMore(){
+  const x=curInst(); if(!x) return;
+  const iAmStarter = x.starter===ME.id;
+  const rows=[
+    `<button class="btn btn-line w-full !justify-start" onclick="closeSheet();askPdf()">⬇ 生成 PDF</button>`,
+    `<button class="btn btn-line w-full !justify-start" onclick="closeSheet();exportPrint()">🖨 打印</button>`,
+    `<button class="btn btn-line w-full !justify-start" onclick="closeSheet();exportMarkdown()">📄 导出 Markdown</button>`
+  ];
+  if(iAmStarter && x.status==='doing'){
+    rows.push(canRevoke(x)
+      ? `<button class="btn btn-line w-full !justify-start !text-[#C9353F] !border-[#F3C9CC]" onclick="closeSheet();askRevoke()">撤销流程</button>`
+      : `<div class="text-[12px] text-[#8F959E] px-1 py-2">撤销不可用：已有审批记录</div>`);
+  }
+  if(iAmStarter && (x.status==='rejected'||x.status==='revoked')){
+    rows.push(`<button class="btn btn-line w-full !justify-start" onclick="closeSheet();askRestart()">↻ 重新发起</button>`);
+  }
+  sheet('更多操作', `<div class="space-y-2">${rows.join('')}</div>`, [{t:'关闭',f:'closeSheet'}]);
+}
+function askPdf(){
+  const x=curInst(); if(!x) return;
+  const body=`
+    <div class="text-[12.5px] leading-6 text-[#646A73] mb-3">
+      PDF 由<b>服务端</b>生成；模板里的 AcroForm 文本域需与 ECN 字段 key 同名（如 <code>ecn_no</code> / <code>part_no</code> / <code>risk_level</code>）。
+    </div>
+    <div class="flabel mb-1">选择 PDF 模板</div>
+    <select id="pdfTpl" class="inp mb-3">
+      ${PDF_TPL.map(t=>`<option value="${t.id}">${esc(t.name)}</option>`).join('')}
+    </select>
+    <div class="text-[11.5px] text-[#8F959E] leading-5">模板由管理员在「模板库 → PDF 模板」统一维护（上传 / 停用），这里只负责选择与生成。</div>`;
+  sheet('生成 PDF', body, [
+    {t:'取消',f:'closeSheet'},
+    {t:'管理模板',f:"closeSheet();go('templates')",cls:'btn-line'},
+    {t:'生成',f:'doExportPdf()',cls:'btn-pri'}
+  ]);
+}
+/* PDF 模板上传入口放在模板库（管理员） */
+function askUploadPdfTpl(){
+  if(!isAdmin()){ toast('仅管理员可上传 PDF 模板'); return; }
+  sheet('上传 PDF 模板', `<div class="text-[12px] text-[#8F959E] mb-3">模板里的 AcroForm 文本域需与 ECN 字段 key 同名（如 ecn_no / part_no / risk_level）；加密、扫描件、无文本域且未配置映射的模板会被拒绝。</div>
+    <div class="flabel mb-1">模板名称</div>
+    <input id="pdfTplName" class="inp mb-3" placeholder="如：客户版 ECN 审批单">
+    <div class="flabel mb-1">PDF 文件（≤20MB）</div>
+    <input id="pdfFile" type="file" accept="application/pdf" class="inp !py-1.5">`,
+  [{t:'取消',f:'closeSheet'},{t:'上传',f:'doUploadPdfTpl()',cls:'btn-pri'}]);
+}
+function doUploadPdfTpl(){
+  if(!isAdmin()){ closeSheet(); toast('仅管理员可上传 PDF 模板'); return; }
+  const el=document.getElementById('pdfFile');
+  const f=el&&el.files&&el.files[0];
+  if(!f){ toast('请选择一个 .pdf 文件'); return; }
+  if(!/\.pdf$/i.test(f.name)){ toast('仅支持 .pdf 模板'); return; }
+  if(f.size>20*1024*1024){ toast('模板文件不能超过 20MB'); return; }
+  const nm=(($('#pdfTplName')||{}).value||'').trim() || f.name.replace(/\.pdf$/i,'');
+  PDF_TPL.push({id:'tpl-'+(PDF_TPL.length+1), name:nm, builtin:false});
+  closeSheet(); render(); toast('模板已上传：'+nm);
+}
+function doExportPdf(){
+  const x=curInst(); if(!x) return;
+  const tplId=($('#pdfTpl')||{}).value;
+  const tpl=PDF_TPL.find(t=>t.id===tplId)||PDF_TPL[0];
+  closeSheet();
+  toast('已提交服务端生成：'+x.no+'（'+tpl.name+'）');
+  setTimeout(()=>{
+    if(S.id!==x.no) return;
+    sheet('PDF 已生成（原型模拟）', `<div class="text-[13px] leading-7 text-[#41464D]">
+      单据 <b class="mono">${esc(x.no)}</b> · 模板 <b>${esc(tpl.name)}</b><br>
+      真实接口：<code class="text-[12px] bg-[#F5F6F8] px-1.5 py-0.5 rounded">GET /api/ecn/instances/${esc(x.no)}/export?format=pdf&template_id=${esc(tpl.id)}</code>
+      <div class="mt-2 text-[12px] text-[#8F959E]">原型不产出真实文件；后端用 reportlab + CJK 字体生成，模板字段缺失时附「未填充字段」清单。</div>
+    </div>`, [{t:'关闭',f:'closeSheet',cls:'btn-pri'}]);
+  }, 600);
+}
+/* 打印全文：表单 + 流程 + 意见 + 附件清单（方案 T20） */
+function buildPrint(x){
+  const f=x.form;
+  const esc2=esc;
+  const row=(k,v)=>`<tr><th>${esc2(k)}</th><td>${esc2(fieldVal(v))}</td></tr>`;
+  const groups=[
+    ['申请信息',[
+      ['变更来源', SOURCE_TXT[f.source]],
+      ['变更单号', f.ecn_no], ['客户 / 供应商', f.partner], ['产品料号', f.part_no],
+      ['品名 / 规格', f.part_name], ['期望生效日期', f.expect_date],
+      ['变更类别', (f.change_kind||[]).map(k=>({design:'设计',process:'工艺',material:'物料',doc:'文件',software:'软件'}[k]||k))],
+      ['影响范围', (f.impact||[]).map(k=>({mold:'模具',fixture:'夹治具',gauge:'检具',doc:'作业/检验文件',material:'物料',software:'软件'}[k]||k))],
+    ]],
+    ['变更内容',[['变更前',f.before],['变更后',f.after],['变更原因',f.reason],
+      ['变更前后对比资料', (f.attach_before||[]).join('、')||'—']]],
+    ['可行性评估',[
+      ['评估结论', f.feasible==='yes'?'可行':(f.feasible==='no'?'不可行':'—')],
+      ['风险等级', {low:'低',mid:'中',high:'高'}[f.risk_level]||'—'],
+      ['风险控制对策', f.risk_action],
+      ['变更等级', {natural:'自然切换',immediate:'立即切换',recall:'召回与返工'}[f.level]||'—'],
+      ['PFMEA / 风险识别', f.fmea||'—'],
+    ]],
+    ['验证结论',[
+      ['客户回执 / PCN 回复', f.cust_reply||'—'],
+      ['PCN 客户回执', f.pcn_file||'—'],
+      ['量试说明会记录', f.brief_file||'—'],
+      ['量试工令', f.trial_wo?f.trial_wo+(f.trial_wo_qty?'（'+f.trial_wo_qty+' 件）':''):'—'],
+      ['量试数量', f.trial_qty||'—'],
+      ['量试结论', f.trial_result==='pass'?'合格，可导入':(f.trial_result==='ng'?'NG，需重新量试':'待填写')],
+      ['量试报告 / 检验记录', f.trial_report||'—'],
+      ['客户确认结果', f.cust_result==='agree'?'同意变更':(f.cust_result==='disagree'?'不同意':'待确认')],
+    ]],
+    ['执行与结案',[
+      ['ECN 发布文件', f.ecn_file||'—'], ['ECN 发布日期', f.ecn_date||'—'],
+      ['旧版物料处置结果', f.old_mat_result||'—'], ['切换时间', f.switch_date],
+      ['首批切换工令', f.first_wo||'—'], ['供应商旧料处置', f.sup_old_result||'—'],
+      ['切换实施结果', f.switch_result||'—'], ['追溯信息', f.trace_info],
+      ['客户接收确认函', '见附件'],
+      ['结案说明', f.close_note],
+    ]],
+  ];
+  const order=execOrder(x.source);
+  const flow=order.filter(k=>{
+    const st=x.nodes[k], n=NODE_MAP[k];
+    return st && st.status!=='skipped' && n.t!=='condition' && n.t!=='end';
+  }).map(k=>{
+    const st=x.nodes[k], n=NODE_MAP[k];
+    const who=(st.assignees||[]).map(u=>me(u).name).join('、');
+    const votes=Object.keys(st.votes||{}).map(u=>`${me(u).name}：${st.votes[u].v==='agree'?'同意':'—'}${st.votes[u].op?('（'+st.votes[u].op+'）'):''}`).join('；');
+    const watchers=(st.watchers||[]).map(u=>me(u).name).join('、');
+    return `<div class="p-flow">
+      <b>${esc(n.n)}</b> · ${esc(NSTAT[st.status]||st.status)}
+      ${who?' · 处理人：'+esc(who):''}${st.at?' · '+esc(st.at):''}
+      ${watchers?' · 知会：'+esc(watchers):''}
+      ${st.opinion?'<div>意见：'+esc(st.opinion)+'</div>':''}
+      ${votes?'<div>票：'+esc(votes)+'</div>':''}
+    </div>`;
+  }).join('');
+  return `
+    ${(x.status==='rejected'||x.status==='revoked')?`<div class="p-watermark">${statTxt(x)}</div>`:''}
+    <div class="p-head">
+      <div>
+        <div class="p-title">工程变更审批单（ECN）</div>
+        <div class="p-sub">CowAgent · 审批中心 · 模板 v${esc(x.tplVer)}</div>
+      </div>
+      <div style="text-align:right;font-size:11px">
+        <div class="mono"><b>${esc(x.no)}</b></div>
+        <div>${statTxt(x)}</div>
+      </div>
+    </div>
+    <table><tr><th>发起人</th><td>${esc(me(x.starter).name)} · ${esc(me(x.starter).dept)}</td>
+      <th>提交时间</th><td>${esc(x.startedAt)}</td></tr>
+      <tr><th>当前节点</th><td>${x.cur?esc(NODE_MAP[x.cur].n):'—'}</td>
+      <th>退回次数</th><td>${x.rework||0}</td></tr></table>
+    ${groups.map(([title,rows])=>`<h3>${title}</h3><table>${rows.map(([k,v])=>row(k,v)).join('')}</table>`).join('')}
+    <h3>审批流程</h3><div>${flow||'—'}</div>
+    <h3>字段改动记录</h3>
+    ${(x.fieldChanges||[]).length? `<table><tr><th>字段</th><th>旧值</th><th>新值</th><th>操作人</th><th>时间</th></tr>
+      ${x.fieldChanges.map(c=>`<tr><td>${esc(c.label)}</td><td>${esc(fieldVal(c.old))}</td><td>${esc(fieldVal(c.new))}</td><td>${esc(me(c.by).name)}</td><td>${esc(c.at)}</td></tr>`).join('')}</table>`
+      : '<div>无</div>'}
+    <h3>附件清单</h3>
+    ${visibleFiles(x).length? `<table><tr><th>文件名</th><th>大小</th><th>上传人</th><th>时间</th></tr>
+      ${visibleFiles(x).map(fi=>`<tr><td>${esc(fi.name)}</td><td>${esc(fi.size)}</td><td>${esc(me(fi.by).name)}</td><td>${esc(fi.at)}</td></tr>`).join('')}</table>`
+      : '<div>无</div>'}
+    <div class="p-foot"><span>生成时间 ${now()} · 本页由系统生成</span><span class="mono">${esc(x.no)}</span></div>`;
+}
+function exportPrint(){
+  closeSheet();
+  const x=curInst(); if(!x) return;
+  $('#printArea').innerHTML=buildPrint(x);
+  document.body.classList.add('printing');
+  setTimeout(()=>window.print(), 80);
+}
+window.addEventListener('afterprint', ()=>{ document.body.classList.remove('printing'); });
+function exportMarkdown(){
+  const x=curInst(); if(!x) return;
+  const f=x.form;
+  const L=[];
+  L.push(`# ECN 审批单 ${x.no}`,'');
+  L.push(`- 标题：${x.title}`);
+  L.push(`- 状态：${statTxt(x)}${isBlocked(x)?'（节点待指派）':''}`);
+  L.push(`- 发起人：${me(x.starter).name}（${me(x.starter).dept}）`);
+  L.push(`- 变更来源：${SOURCE_TXT[x.source]||''}`);
+  L.push(`- 提交时间：${x.startedAt}${x.finishedAt?' · 结束时间：'+x.finishedAt:''}`);
+  L.push(`- 模板版本：v${x.tplVer}`,'');
+  L.push('## 申请信息','');
+  L.push(`- 变更单号：${f.ecn_no||'—'}`);
+  L.push(`- 客户 / 供应商：${f.partner||'—'}`);
+  L.push(`- 产品料号：${f.part_no||'—'}`);
+  L.push(`- 品名 / 规格：${f.part_name||'—'}`);
+  L.push(`- 期望生效日期：${f.expect_date||'—'}`,'');
+  L.push('## 变更内容','');
+  L.push(`- 变更前：${f.before||'—'}`);
+  L.push(`- 变更后：${f.after||'—'}`);
+  L.push(`- 变更原因：${f.reason||'—'}`);
+  L.push(`- 变更前后对比资料：${(f.attach_before||[]).join('、')||'—'}`,'');
+  L.push('## 可行性评估','');
+  L.push(`- 评估结论：${f.feasible==='yes'?'可行':(f.feasible==='no'?'不可行':'—')}`);
+  L.push(`- 风险等级：${({low:'低',mid:'中',high:'高'})[f.risk_level]||'—'}`);
+  L.push(`- 风险控制对策：${f.risk_action||'—'}`);
+  L.push(`- PFMEA / 风险识别：${f.fmea||'—'}`);
+  L.push(`- 变更等级：${({natural:'自然切换',immediate:'立即切换',recall:'召回与返工'})[f.level]||'—'}`,'');
+  L.push('## 验证结论','');
+  L.push(`- 客户回执 / PCN 回复：${f.cust_reply||'—'}`);
+  L.push(`- PCN 客户回执：${f.pcn_file||'—'}`);
+  L.push(`- 量试说明会记录：${f.brief_file||'—'}`);
+  L.push(`- 量试工令：${f.trial_wo||'—'}${f.trial_wo_qty?'（'+f.trial_wo_qty+' 件）':''}`);
+  L.push(`- 量试结论：${f.trial_result==='pass'?'合格，可导入':(f.trial_result==='ng'?'NG，需重新量试':'—')}`);
+  L.push(`- 量试报告 / 检验记录：${f.trial_report||'—'}`);
+  L.push(`- 客户确认结果：${f.cust_result==='agree'?'同意变更':(f.cust_result==='disagree'?'不同意':'—')}`,'');
+  L.push('## 执行与结案','');
+  L.push(`- ECN 发布文件：${f.ecn_file||'—'}${f.ecn_date?'（'+f.ecn_date+'）':''}`);
+  L.push(`- 旧版物料处置结果：${f.old_mat_result||'—'}`);
+  L.push(`- 切换时间：${f.switch_date||'—'}`);
+  L.push(`- 首批切换工令：${f.first_wo||'—'}`);
+  L.push(`- 供应商旧料处置：${f.sup_old_result||'—'}`);
+  L.push(`- 切换实施结果：${f.switch_result||'—'}`);
+  L.push(`- 追溯信息：${f.trace_info||'—'}`);
+  L.push(`- 客户接收确认函：见附件`);
+  L.push(`- 结案说明：${f.close_note||'—'}`,'');
+  L.push('## 审批流程','');
+  execOrder(x.source).forEach(k=>{
+    const st=x.nodes[k], n=NODE_MAP[k];
+    if(!st || st.status==='skipped' || n.t==='condition' || n.t==='end') return;
+    const who=(st.assignees||[]).map(u=>me(u).name).join('、');
+    L.push(`- [${NSTAT[st.status]||st.status}] ${n.n}${who?' · '+who:''}${st.at?' · '+st.at:''}`);
+    if(st.opinion) L.push(`  - 意见：${st.opinion}`);
+  });
+  L.push('','## 字段改动记录','');
+  if(!(x.fieldChanges||[]).length) L.push('- 无');
+  (x.fieldChanges||[]).forEach(c=>L.push(`- ${c.label}：${fieldVal(c.old)} → ${fieldVal(c.new)}（${me(c.by).name} ${c.at}）`));
+  L.push('','## 附件','');
+  if(!visibleFiles(x).length) L.push('- 无');
+  visibleFiles(x).forEach(fi=>L.push(`- ${fi.name}（${fi.size}，${me(fi.by).name} ${fi.at}）`));
+  L.push('', `> 导入时间：${now()} · 本文件由系统生成`);
+  blobDownload(x.no+'.md', L.join('\n'), 'text/markdown;charset=utf-8');
+  toast('已导出 '+x.no+'.md');
+}
+
+function sheet(title, body, btns){
+  $('#layer').innerHTML = `<div class="sheet-mask fade" onclick="if(event.target===this)closeSheet()">
+    <div class="sheet">
+      <div class="px-5 py-3.5 border-b border-[#F0F1F3] flex items-center">
+        <span class="text-[15px] font-semibold">${title}</span>
+        <div class="flex-1"></div>
+        <button class="text-[#8F959E] text-lg leading-none" onclick="closeSheet()">✕</button>
+      </div>
+      <div class="px-5 py-4">${body}</div>
+      <div class="px-5 py-3 border-t border-[#F0F1F3] flex justify-end gap-2">
+        ${(btns||[{t:'取消',f:'close'}]).map(b=>`<button class="btn ${b.cls||'btn-line'}" onclick="${b.f}">${b.t}</button>`).join('')}
+      </div>
+    </div></div>`;
+}
+function closeSheet(){ $('#layer').innerHTML=''; }
+
+/* ---------- 操作留痕 / 通知 / 推进 ---------- */
+/* 字段改动留痕（方案 §5.10）：逐字段前后值，不可删改 */
+const FIELD_LABELS = {
+  ecn_no:'变更单号', partner:'客户 / 供应商', part_no:'产品料号', part_name:'品名 / 规格',
+  expect_date:'期望生效日期', before:'变更前', after:'变更后', reason:'变更原因',
+  feasible:'评估结论', risk_level:'风险等级', risk_action:'风险控制对策', level:'变更等级',
+  mat_note:'物料统计说明', mat_table:'受影响物料明细',
+  cost_table:'费用明细', attach_before:'变更前后对比资料',
+  cust_result:'客户确认结果', trial_qty:'量试数量', trial_result:'量试结论',
+  switch_date:'切换时间', trace_info:'追溯信息', close_note:'结案说明'
+};
+function logFieldChanges(x,before,data,nodeKey){
+  x.fieldChanges = x.fieldChanges || [];
+  Object.keys(data||{}).forEach(k=>{
+    if(k==='files'||k==='attachments'||k==='attach_before') return;
+    const b=before[k], a=data[k];
+    if(JSON.stringify(b===undefined?'':b)===JSON.stringify(a===undefined?'':a)) return;
+    x.fieldChanges.push({ field:k, label:FIELD_LABELS[k]||k, old:b, new:a, by:ME.id, at:now(), node:nodeKey });
+  });
+}
+function logAction(x,kind,opinion,extra){
+  x.actions=x.actions||[];
+  x.actions.push(Object.assign({kind, by:ME.id, at:now(), opinion:opinion||''}, extra||{}));
+}
+function notifyNode(x,k,except){
+  const n=x.nodes[k]; if(!n) return;
+  (n.assignees||[]).filter(u=>isActive(u) && u!==except).forEach(u=>{
+    pushNotice({ userid:u, instance_id:x.no, group_key:'todo', kind:'todo',
+      title:'待你处理 · '+NODE_MAP[k].n, body:x.no+' · '+x.title });
+  });
+}
+function finish(x){
+  x.status='approved'; x.finishedAt=now(); x.cur='';
+  x.nodes.end.status='done'; x.nodes.end.at=now();
+  logAction(x,'finish','',{node:'end'});
+  const recips=Array.from(new Set([x.starter].concat(x.cc||[])));
+  recips.filter(u=>u!==ME.id && isActive(u)).forEach(u=>{
+    pushNotice({ userid:u, instance_id:x.no, group_key:'result', kind:'approved',
+      title:'审批通过', body:x.no+' 已通过，全部节点完成' });
+  });
+  toast('流程已通过，全部节点完成'); render();
+}
+function nextNodeKey(x,order,fromIdx){
+  for(let j=fromIdx+1;j<order.length;j++){
+    const k=order[j];
+    if(x.nodes[k].status==='skipped' || x.nodes[k].status==='done') continue;   // 已完成的不重跑
+    if(NODE_MAP[k].t==='condition' || NODE_MAP[k].t==='end'){ x.nodes[k].status='done'; x.nodes[k].at=now(); continue; }
+    return k;
+  }
+  return null;
+}
+function gotoNext(x,order,i){
+  const nxt=nextNodeKey(x,order,i);
+  if(!nxt) return finish(x);
+  const nx=x.nodes[nxt];
+  nx.status='doing'; nx.at=now(); nx.votes={}; nx.opinion=''; nx.nodeData={};
+  nx.elapsedH=0; nx.remindStage=0;
+  x.cur=nxt; x.curStage=NODE_MAP[nxt].s;
+  // 方案 §5.9：部分审批人失效 → 剔除无效者，其余照常计票；全部失效才阻断
+  const invalid=(nx.assignees||[]).filter(u=>!isActive(u));
+  const valid=(nx.assignees||[]).filter(isActive);
+  if(invalid.length && valid.length){
+    nx.assignees=valid;
+    pushNotice({ userid:x.starter, instance_id:x.no, group_key:'result', kind:'blocked',
+      title:'节点审批人已失效，系统已剔除', body:x.no+' 的「'+NODE_MAP[nxt].n+'」已剔除 '+
+        invalid.map(u=>me(u).name).join('、')+'；其余成员照常处理' });
+  }
+  if(!(nx.assignees||[]).filter(isActive).length){
+    nx.status='blocked';
+    // 方案 §10.1：阻断同时通知发起人与管理员
+    [x.starter,'admin'].filter((u,i,arr)=>u && arr.indexOf(u)===i && PEOPLE[u]).forEach(u=>{
+      pushNotice({ userid:u, instance_id:x.no, group_key:'result', kind:'blocked',
+        title:'节点阻断 · 审批人已离职', body:x.no+' 的「'+NODE_MAP[nxt].n+'」审批人已失效，请指派' });
+    });
+    toast('已推进到「'+NODE_MAP[nxt].n+'」，但审批人已失效，等待发起人指派');
+  } else {
+    notifyNode(x,nxt,ME.id);
+    toast('已提交，推进到「'+NODE_MAP[nxt].n+'」');
+  }
+  render();
+}
+function advance(x){
+  const order=execOrder(x.source), i=order.indexOf(x.cur), n=x.nodes[x.cur];
+  n.status='done'; n.at=now(); n.by=ME.id;
+  gotoNext(x,order,i);
+}
+/* 方案 §5.9.1：改派后按新成员重新求值——票够立即推进（改派本身不制造票） */
+function quorumMet(x,k){
+  const st=x.nodes[k], n=NODE_MAP[k]; if(!st||!n) return false;
+  const act=(st.assignees||[]).filter(isActive);
+  if(!act.length) return false;
+  const ok=u=>!!(st.votes&&st.votes[u]&&st.votes[u].v==='agree');
+  const agreed=act.filter(ok).length;
+  if(n.t==='approval') return n.x.policy==='any' ? agreed>0 : agreed===act.length;
+  return agreed===act.length;   // handle：多人办理需全部提交
+}
+
+/* ---------- 节点办理表单（按节点填本节点字段） ---------- */
+const NODE_FORM = {
+  ap1:{ title:'可行性评估（本节点填写）', fields:[
+    {k:'feasible', label:'评估结论', t:'radio', opts:[['yes','可行'],['no','不可行']], req:true},
+    {k:'risk_level', label:'风险等级', t:'radio', opts:[['low','低'],['mid','中'],['high','高']], req:true},
+    {k:'risk_action', label:'风险控制对策', t:'textarea', reqWhen:f=>f.risk_level==='high', msg:'风险等级为高时必须填写风险控制对策'},
+    {k:'fmea', label:'交付物 · PFMEA / 风险识别文件（适宜时）', t:'file', req:false},
+  ]},
+  n_mat:{ title:'受影响物料统计', fields:[
+    {k:'mat_note', label:'说明 · 物料统计与处置', t:'textarea', req:true},
+  ]},
+  n_cost:{ title:'费用评估（填写下方费用明细）', fields:[] },
+  n_level:{ title:'确定变更等级', fields:[
+    {k:'level', label:'变更等级', t:'radio', opts:[['natural','自然切换'],['immediate','立即切换'],['recall','召回与返工']], req:true},
+  ]},
+  ap2:{ title:'客户确认结论', fields:[
+    {k:'cust_result', label:'客户确认结果', t:'radio', opts:[['agree','同意变更'],['disagree','不同意']], req:true},
+  ]},
+  n_trial:{ title:'量试结果', fields:[
+    {k:'trial_qty', label:'量试数量', t:'number', req:true, min:1, max:10000},
+    {k:'trial_result', label:'量试结论', t:'radio', opts:[['pass','合格'],['ng','NG']], req:true},
+  ]},
+  ap3:{ title:'量试判定', fields:[
+    {k:'trial_result', label:'量试判定结论', t:'radio', opts:[['pass','合格'],['ng','NG']], req:true},
+  ]},
+  n_cust:{ title:'客户沟通与授权', fields:[
+    {k:'pcn_file', label:'交付物 ·《PCN 产品变更申请单》客户回执', t:'file', req:true},
+    {k:'cust_reply', label:'交付物 · 客户回执 / PCN 回复', t:'file', req:true},
+  ]},
+  n_brief:{ title:'量试说明会', fields:[
+    {k:'brief_file', label:'交付物 · 量试说明会《会议记录》', t:'file', req:true},
+    {k:'brief_note', label:'交付物 · 量试目的与需求说明', t:'textarea', req:true},
+  ]},
+  n_wo:{ title:'量试工令', fields:[
+    {k:'trial_wo', label:'交付物 · 量试生产工令号', t:'text', req:true},
+    {k:'trial_wo_qty', label:'交付物 · 量试计划数量', t:'number', req:true, min:1},
+  ]},
+  n_check:{ title:'制程检验与追踪', fields:[
+    {k:'trial_report', label:'量试报告 / 检验记录', t:'file', req:true},
+    {k:'check_note', label:'交付物 · 稽查结论', t:'textarea', req:true},
+  ]},
+  n_ecn:{ title:'ECN 发布', fields:[
+    {k:'ecn_file', label:'交付物 ·《ECN》发布文件', t:'file', req:true},
+    {k:'ecn_date', label:'交付物 · 发布日期', t:'date', req:true},
+  ]},
+  n_sup_mat:{ title:'供应商旧料处置', fields:[
+    {k:'sup_old_result', label:'交付物 · 供应商处旧版物料处置结果', t:'textarea', req:true},
+    {k:'sup_new_po', label:'交付物 · 新料采购单号（选填）', t:'text', req:false},
+  ]},
+  n_switch:{ title:'切换执行结果', fields:[
+    {k:'switch_result', label:'交付物 · 切换实施结果', t:'textarea', req:true},
+    {k:'switch_file', label:'交付物 · 切换现场记录（选填）', t:'file', req:false},
+  ]},
+  n_pmc_mat:{ title:'物料处理与切换', fields:[
+    {k:'old_mat_result', label:'交付物 · 旧版物料处置结果', t:'textarea', req:true},
+    {k:'switch_date', label:'切换时间', t:'date', req:true},
+    {k:'first_wo', label:'切换首批工令号', t:'text', req:true},
+  ]},
+  n_qc:{ title:'追溯记录', fields:[
+    {k:'trace_info', label:'追溯信息（首批工令 / 栈板号等）', t:'textarea', req:true},
+  ]},
+  n_close:{ title:'结案', fields:[
+    {k:'close_note', label:'结案说明（客户接收确认函等作为附件上传）', t:'textarea', req:true},
+  ]},
+};
+/* 明细行编辑（方案 §9.4 table 控件）：物料 / 费用最多 20 行，数字列必须 >0 */
+const NODE_ROWS = {
+  n_mat:{ key:'mat_table', title:'受影响物料明细', max:20, cols:[
+    {k:'kind',label:'类别'},{k:'part_no',label:'料号'},{k:'qty',label:'数量',t:'number'},
+    {k:'stock',label:'在库',t:'number'},{k:'wip',label:'在制',t:'number'},
+    {k:'transit',label:'在途',t:'number'},{k:'disposal',label:'处置方式'}]},
+  n_cost:{ key:'cost_table', title:'费用明细', max:20, cols:[
+    {k:'item',label:'费用项'},{k:'amount',label:'金额（元）',t:'number'},{k:'bearer',label:'承担方'}]},
+};
+function rowHtml(def,r,i){
+  const tds=def.cols.map(c=>`<td class="px-1 py-1"><input data-col="${c.k}" type="${c.t==='number'?'number':'text'}" class="inp !h-8 !text-[12px]" value="${esc(r&&r[c.k]!=null?r[c.k]:'')}"></td>`).join('');
+  return `<tr>${tds}<td class="px-1 py-1 text-center"><button type="button" class="text-[11px] text-[#C9353F] hover:underline" onclick="delRow(this)">删</button></td></tr>`;
+}
+function rowsDefByKey(key){ return Object.values(NODE_ROWS).find(d=>d.key===key); }
+function rowsHtml(x){
+  const def=NODE_ROWS[x.cur]; if(!def) return '';
+  const nd=(x.nodes[x.cur].nodeData||{})[def.key];
+  const src=(Array.isArray(nd)&&nd.length) ? nd : ((Array.isArray(x.form[def.key])&&x.form[def.key].length) ? x.form[def.key] : [{}]);
+  return `<div class="mb-2">
+    <div class="flabel">${esc(def.title)} *<span class="font-normal text-[11px] text-[#8F959E]">（最多 ${def.max} 行；数量 / 金额需 >0）</span></div>
+    <div class="overflow-x-auto rounded-lg border border-[#EEF0F3] bg-white">
+      <table class="w-full text-[12px]" id="rows_${def.key}">
+        <thead><tr class="bg-[#FAFBFC] text-[#8C8C8C]">
+          ${def.cols.map(c=>`<th class="px-1 py-1 text-left font-normal whitespace-nowrap">${esc(c.label)}</th>`).join('')}
+          <th class="w-8"></th>
+        </tr></thead>
+        <tbody>${src.map((r,i)=>rowHtml(def,r,i)).join('')}</tbody>
+      </table>
+    </div>
+    <button type="button" class="mt-1 text-[12px] text-pri-600 hover:underline" onclick="addRow('${x.cur}')">+ 添加一行</button>
+    <div class="err" id="e_nf_${def.key}"></div>
+  </div>`;
+}
+function addRow(nodeKey){
+  const def=NODE_ROWS[nodeKey]; if(!def) return;
+  const tb=document.querySelector(`#rows_${def.key} tbody`); if(!tb) return;
+  if(tb.querySelectorAll('tr').length>=def.max){ toast('最多 '+def.max+' 行'); return; }
+  tb.insertAdjacentHTML('beforeend', rowHtml(def,{},0));
+  const el=tb.querySelector('tr:last-child input'); if(el) el.focus();
+}
+function delRow(btn){
+  const tr=btn.closest('tr'); if(!tr) return;
+  const tb=tr.parentElement, key=tb.parentElement.id.replace('rows_','');
+  tr.remove();
+  if(!tb.querySelector('tr')) tb.insertAdjacentHTML('beforeend', rowHtml(rowsDefByKey(key),{},0));
+}
+function nfVal(x,f){
+  const nd=(x.nodes[x.cur].nodeData||{})[f.k];
+  const v = nd!==undefined? nd : x.form[f.k];
+  return v===undefined||v===null? '' : v;
+}
+function nfHtml(x){
+  const def=NODE_FORM[x.cur]; if(!def) return '';
+  return `<div class="mb-3 rounded-lg border border-[#EEF0F3] bg-[#FAFBFC] p-3">
+    <div class="text-[12px] font-semibold text-[#41464D] mb-2">${esc(def.title)}</div>
+    ${rowsHtml(x)}
+    ${def.fields.map(f=>{
+      const v=nfVal(x,f);
+      let ctl;
+      if(f.t==='radio'){
+        ctl=`<div class="flex gap-4 pt-1 flex-wrap">${f.opts.map(([k,l])=>
+          `<label class="flex items-center gap-1.5 text-[13px]"><input type="radio" name="nf_${f.k}" value="${k}" ${v===k?'checked':''}> ${l}</label>`).join('')}</div>`;
+      } else if(f.t==='textarea'){
+        ctl=`<textarea id="nf_${f.k}" rows="2" class="inp">${esc(v)}</textarea>`;
+      } else if(f.t==='file'){
+        ctl=`<div class="flex gap-2">
+          <input id="nf_${f.k}" class="inp" value="${esc(v)}" placeholder="本节点附件：选择文件后带入文件名（交付物按附件留档，不计入 28 个表单字段）">
+          <label class="btn btn-line !h-9 shrink-0 cursor-pointer">选择<input type="file" accept="${ACCEPT_ATTR}" class="hidden" onchange="pickNodeFile(this,'${f.k}')"></label>
+        </div>`;
+      } else {
+        const ty=f.t==='number'?'number':(f.t==='date'?'date':'text');
+        ctl=`<input id="nf_${f.k}" type="${ty}" class="inp" value="${esc(v)}">`;
+      }
+      return `<div class="mb-2"><div class="flabel">${esc(f.label)}${(f.req||f.reqWhen)?' *':''}</div>${ctl}
+        <div class="err" id="e_nf_${f.k}"></div></div>`;
+    }).join('')}
+  </div>`;
+}
+/* 节点表单的文件位：原型只记录文件名（真实系统走附件上传 + file_id） */
+function pickNodeFile(input,key){
+  const el=document.getElementById('nf_'+key);
+  const fi=input.files && input.files[0];
+  if(fi && !extAllowed(fi)){ toast('该文件类型不在白名单内'); input.value=''; return; }
+  if(el && fi) el.value=fi.name;
+  input.value='';
+}
+function nfRead(x){
+  const def=NODE_FORM[x.cur];
+  const data={}, errs=[];
+  if(!def) return {data,errs};
+  def.fields.forEach(f=>{
+    const el=document.getElementById('nf_'+f.k);
+    const v = f.t==='radio'
+      ? ((document.querySelector(`input[name="nf_${f.k}"]:checked`)||{}).value||'')
+      : (el? el.value.trim() : '');
+    const need = f.req || (f.reqWhen? f.reqWhen(Object.assign({},x.form,data)) : false);
+    if(need && !v){ errs.push([f.k, f.msg || ('请填写'+f.label)]); return; }
+    if(v && f.t==='number'){
+      const num=Number(v);
+      if(!Number.isFinite(num) || num<=0) errs.push([f.k, f.label+'必须大于 0']);
+      else if(f.min!=null && num<f.min) errs.push([f.k, f.label+'不能小于 '+f.min]);
+      else if(f.max!=null && num>f.max) errs.push([f.k, f.label+'不能大于 '+f.max]);
+    }
+    if(v!=='') data[f.k] = f.t==='number'? Number(v) : v;
+  });
+  // 明细行（物料 / 费用）
+  const rd=NODE_ROWS[x.cur];
+  if(rd){
+    const tb=document.querySelector(`#rows_${rd.key} tbody`);
+    const rows=[];
+    if(tb){
+      Array.from(tb.querySelectorAll('tr')).forEach(tr=>{
+        const obj={}; let filled=false;
+        tr.querySelectorAll('input[data-col]').forEach(inp=>{
+          const c=rd.cols.find(c=>c.k===inp.dataset.col); if(!c) return;
+          const raw=(inp.value||'').trim();
+          if(raw!=='') filled=true;
+          obj[c.k] = c.t==='number' ? (raw===''?'':Number(raw)) : raw;
+        });
+        if(filled) rows.push(obj);
+      });
+    }
+    if(!rows.length) errs.push([rd.key,'请至少填写一行'+rd.title]);
+    else {
+      rows.forEach((r,i)=>{
+        rd.cols.filter(c=>c.t==='number').forEach(c=>{
+          const v=r[c.k];
+          if(v===''||!Number.isFinite(v)||v<=0) errs.push([rd.key,`第 ${i+1} 行「${c.label}」必须大于 0`]);
+        });
+        rd.cols.filter(c=>c.t!=='number').forEach(c=>{
+          if(!r[c.k]) errs.push([rd.key,`第 ${i+1} 行「${c.label}」不能为空`]);
+        });
+      });
+      if(rows.length>rd.max) errs.push([rd.key,'最多 '+rd.max+' 行']);
+    }
+    data[rd.key]=rows;
+  }
+  return {data,errs};
+}
+
+function askAgree(){
+  const x=curInst(), n=NODE_MAP[x.cur];
+  const isAp=n.t==='approval';
+  const next=nextAfter(x);
+  const node=x.nodes[x.cur];
+  const active=(node.assignees||[]).filter(isActive);
+  const needAll=(isAp && n.x.policy==='all') || (!isAp && active.length>1);
+  const doneN=active.filter(u=>(node.votes||{})[u]&&node.votes[u].v==='agree').length;
+  const pend=needAll? active.filter(u=>!((node.votes||{})[u]&&node.votes[u].v==='agree')) : [];
+  const willAdvance = !(needAll && pend.filter(u=>u!==ME.id).length);
+  const verb=isAp?'同意':'提交';
+  const body = `
+    <div class="text-[13px] text-[#41464D] mb-2">
+      ${isAp?`审批节点：<b>${esc(n.n)}</b>`:`办理节点：<b>${esc(n.n)}</b>`}
+      ${needAll?`<div class="mt-1 text-[12px] text-[#8F959E]">${isAp?'会签 · 全部同意':'多人办理 · 全部提交'}才推进；已${verb} ${doneN}/${active.length}</div>`:''}
+    </div>
+    ${willAdvance
+      ? (next?`<div class="mb-3 text-[12px] bg-[#EAF2FF] text-[#0F5FD6] rounded-lg px-3 py-2">本次提交后将推进到：${esc(next)}</div>`
+             :`<div class="mb-3 text-[12px] bg-[#E6F8F0] text-[#00875A] rounded-lg px-3 py-2">这是最后一个节点，提交后流程结束（已通过）</div>`)
+      : `<div class="mb-3 text-[12px] bg-[#FFF3E6] text-[#B25E00] rounded-lg px-3 py-2">${isAp?'会签尚未满票':'还有人未提交'}，本次提交<b>不会推进</b>，还需 ${esc(pend.filter(u=>u!==ME.id).map(u=>me(u).name).join('、'))} ${verb}</div>`}
+    ${nfHtml(x)}
+    <div class="flabel mb-1">${isAp?'审批意见（选填）':'办理说明（选填）'}</div>
+    <textarea id="op" class="inp" rows="2" placeholder="${isAp?'同意，风险可控…':'已完成，输出见附件…'}">${isAp?'同意':''}</textarea>`;
+  sheet(isAp?'同意审批':'提交办理', body, [
+    {t:'取消',f:'closeSheet'},
+    {t:isAp?'确认同意':'确认提交',f:'doAgree()',cls:'btn-pri'}
+  ]);
+}
+function nextAfter(x){
+  const order=execOrder(x.source); const i=order.indexOf(x.cur);
+  for(let j=i+1;j<order.length;j++){
+    const k=order[j];
+    if(x.nodes[k] && x.nodes[k].status!=='skipped' && !['condition','end'].includes(NODE_MAP[k].t)) return NODE_MAP[k].n;
+  }
+  return '';
+}
+function doAgree(){
+  const x=curInst(), k=x.cur, node=x.nodes[k], def=NODE_MAP[k];
+  const {data,errs}=nfRead(x);
+  if(errs.length){
+    errs.forEach(([fk,msg])=>{ const b=document.getElementById('e_nf_'+fk); if(b){ b.textContent=msg; b.classList.add('on'); } });
+    toast('请修正 '+errs.length+' 处字段');
+    return;
+  }
+  const op=(($('#op')||{}).value||'').trim();
+  const beforeForm=JSON.parse(JSON.stringify(x.form));
+  Object.assign(x.form, data);
+  node.nodeData=Object.assign(node.nodeData||{}, data);
+  logFieldChanges(x, beforeForm, data, k);
+  closeSheet();
+  node.votes=node.votes||{};
+  node.votes[ME.id]={v:'agree', at:now(), op:op};
+  if(op) node.opinion=op;
+  logAction(x, def.t==='approval'?'agree':'submit', op, {node:k});
+  const active=(node.assignees||[]).filter(isActive);
+  const needAll=(def.t==='approval' && def.x.policy==='all') || (def.t!=='approval' && active.length>1);
+  if(needAll){
+    const wait=active.filter(u=>!(node.votes[u]&&node.votes[u].v==='agree'));
+    if(wait.length){
+      toast('已'+(def.t==='approval'?'同意':'提交')+'；还需 '+wait.map(u=>me(u).name).join('、')+(def.t==='approval'?' 同意':' 提交')+'后才推进');
+      render(); return;
+    }
+  }
+  advance(x);
+}
+
+/* 模板 `reject.cc`（方案 §9.2）：拒绝时自动抄送，弹层不提供选人（T4）
+   ap1 → 商务/采购负责人；ap2 → 项目/品质负责人；ap3 → 项目/制造负责人 */
+const REJECT_CC = { ap1:['sunyf','zhaolei'], ap2:['wangjg','chenjp'], ap3:['wangjg','hulb'] };
+function askReject(){
+  const x=curInst(), def=NODE_MAP[x.cur];
+  const tip = def.k==='ap3'
+    ? '拒绝后按下方处置方式退回（说明会重做 或 可行性再评审），<b>不终止</b>；节点记为「已退回」，不写同意票。'
+    : (def.k==='ap2'
+      ? '客户不同意 → 退回「客户沟通」补充客户意见后重新判定，<b>不终止</b>；`cust_result` 记「不同意」，不写同意票。'
+      : '拒绝后流程<b>立即终止</b>，后续节点全部关闭，不可恢复；发起人可重新发起。');
+  const warn = def.k==='ap1' ? 'bg-[#FDECEE] text-[#C9353F]' : 'bg-[#FFF3E6] text-[#B25E00]';
+  const body=`
+    <div class="text-[13px] text-[#41464D]">审批节点：<b>${esc(def.n)}</b></div>
+    <div class="mt-2 mb-3 text-[12px] ${warn} rounded-lg px-3 py-2">${tip}</div>
+    ${def.k==='ap3'?`<div class="flabel mb-1">NG 处置方式</div>
+    <div class="flex gap-4 text-[13px] mb-3 flex-wrap">
+      <label class="flex items-center gap-1.5"><input type="radio" name="rj_mode" value="rework" checked> 退回「变更说明会」重做（默认）</label>
+      <label class="flex items-center gap-1.5"><input type="radio" name="rj_mode" value="review"> 退回「可行性与风险评估」再评审</label>
+    </div>`:''}
+    <div class="flabel mb-1">${def.k==='ap2'?'不同意说明（必填，至少 5 字）':'拒绝原因（必填，至少 5 字）'}</div>
+    <textarea id="op" class="inp" rows="3" placeholder="${def.k==='ap2'?'客户为什么不同意、下一步怎么谈…':'请说明不可行的具体原因…'}"></textarea>
+    <div class="mt-2 text-[11.5px] text-[#8F959E]">抄送由模板自动带出：${(REJECT_CC[def.k]||[]).map(u=>esc(me(u).name)).join('、')||'无'}，无需手选。</div>`;
+  sheet('拒绝审批', body, [
+    {t:'取消',f:'closeSheet'},
+    {t:'确认拒绝',f:'doReject()',cls:'btn-pri !bg-[#C9353F]'}
+  ]);
+}
+function doReject(){
+  const op=(($('#op')||{}).value||'').trim();
+  if(op.length<5){ toast('请填写拒绝原因（至少 5 字）'); return; }
+  const rjMode=(document.querySelector('input[name="rj_mode"]:checked')||{}).value||'rework';
+  const x=curInst(), k=x.cur, def=NODE_MAP[k], node=x.nodes[k];
+  closeSheet();
+  // 方案 T4：按模板 reject.cc 自动抄送，不弹窗选人
+  (REJECT_CC[k]||[]).forEach(u=>{
+    if(u===ME.id || (x.cc||[]).includes(u)) return;
+    x.cc=x.cc||[]; x.cc.push(u);
+    pushNotice({ userid:u, instance_id:x.no, group_key:'cc', kind:'cc',
+      title:'拒绝抄送 · 无需处理', body:x.no+' · '+x.title });
+  });
+  node.opinion=op; node.by=ME.id; node.at=now(); node.votes={};
+  if(def.k==='ap3' || def.k==='ap2'){
+    // ap3：说明会重做 / 再评审；ap2：退回客户沟通补充意见（v1.2：都不终止）
+    const tgt = def.k==='ap2' ? 'n_cust' : (rjMode==='review'?'n_risk':'n_brief');
+    const tgtName=NODE_MAP[tgt].n;
+    node.status='returned';
+    if(def.k==='ap2') x.form.cust_result='disagree';
+    logAction(x,'reject',op,{node:k,target:tgt,mode:def.k==='ap2'?'cust_again':rjMode});
+    const order=execOrder(x.source); const ti=order.indexOf(tgt), ci=order.indexOf(k);
+    order.slice(ti,ci).forEach(kk=>{ if(x.nodes[kk].status!=='skipped'){ x.nodes[kk].status='pending'; x.nodes[kk].votes={}; x.nodes[kk].opinion=''; } });
+    // 退回客户沟通时保留已填内容，便于在原基础上补充
+    if(def.k!=='ap2') x.nodes[tgt].nodeData={};
+    x.nodes[tgt].status='doing'; x.nodes[tgt].at=now(); x.nodes[tgt].votes={}; x.nodes[tgt].opinion=''; x.nodes[tgt].elapsedH=0; x.nodes[tgt].remindStage=0;
+    x.cur=tgt; x.curStage=NODE_MAP[tgt].s; x.rework=(x.rework||0)+1;
+    notifyNode(x,tgt,ME.id);
+    if(x.starter!==ME.id) pushNotice({ userid:x.starter, instance_id:x.no, group_key:'result', kind:'returned',
+      title:def.k==='ap2'?'客户不同意，已退回沟通':'量试被退回', body:x.no+' 已退回「'+tgtName+'」：'+op.slice(0,40) });
+    toast('已退回「'+tgtName+'」，流程继续（第 '+(x.rework)+' 次退回）');
+  } else {
+    node.status='rejected';
+    logAction(x,'reject',op,{node:k,terminate:true});
+    const order=execOrder(x.source); const i=order.indexOf(k);
+    order.slice(i+1).forEach(kk=>{ if(x.nodes[kk].status!=='skipped') x.nodes[kk].status='skipped'; });
+    x.status='rejected'; x.finishedAt=now(); x.cur='';
+    Array.from(new Set([x.starter].concat(x.cc||[]))).filter(u=>u!==ME.id).forEach(u=>{
+      pushNotice({ userid:u, instance_id:x.no, group_key:'result', kind:'rejected',
+        title:'审批被拒绝', body:x.no+' 被拒绝：'+op.slice(0,40) });
+    });
+    toast('已拒绝，流程终止');
+  }
+  render();
+}
+
+/* 退回目标：发起人 / 当前节点之前的最近处理节点（条件节点不可作为目标） */
+function returnTargets(x){
+  const order=execOrder(x.source), i=order.indexOf(x.cur);
+  const out=[];
+  if(i>0) out.push({k:'apply', t:'发起人（补充资料）'});
+  for(let j=i-1;j>=0;j--){
+    const k=order[j];
+    if(x.nodes[k].status==='skipped') continue;
+    if(['condition','start'].includes(NODE_MAP[k].t)) continue;
+    out.push({k, t:'上一节点：'+NODE_MAP[k].n});
+    break;
+  }
+  const bi=order.indexOf('n_brief');
+  if(bi>=0 && bi<i && x.nodes.n_brief.status!=='skipped') out.push({k:'n_brief', t:'召开变更说明会'});
+  const seen=new Set();
+  return out.filter(t=>!seen.has(t.k) && seen.add(t.k));
+}
+function askReturn(){
+  const x=curInst();
+  const targets=returnTargets(x);
+  if(!targets.length){ toast('当前节点没有可退回的目标'); return; }
+  const body=`
+    <div class="text-[12px] text-[#8F959E] mb-3">只能退回<b>当前节点之前</b>的节点；退回后目标节点重新处理，中间节点重置为待开始（操作历史保留）。</div>
+    <div class="flabel mb-1">退回至</div>
+    <select id="tgt" class="inp mb-3">
+      ${targets.map(t=>`<option value="${t.k}">${esc(t.t)}</option>`).join('')}
+    </select>
+    <div class="flabel mb-1">退回原因（必填）</div>
+    <textarea id="op" class="inp" rows="3" placeholder="请说明需要重做的内容…"></textarea>`;
+  sheet('退回', body, [{t:'取消',f:'closeSheet'},{t:'确认退回',f:'doReturn()',cls:'btn-pri'}]);
+}
+function doReturn(){
+  const op=(($('#op')||{}).value||'').trim();
+  if(op.length<3){ toast('请填写退回原因'); return; }
+  const x=curInst();
+  const targets=returnTargets(x);
+  const tgt=($('#tgt')||{}).value||'';
+  const target=(targets.find(t=>t.k===tgt)||targets[0]);
+  if(!target){ toast('退回目标无效'); return; }
+  const order=execOrder(x.source);
+  const ti=order.indexOf(target.k), ci=order.indexOf(x.cur);
+  if(ti<0 || ti>=ci){ toast('退回目标必须在当前节点之前'); return; }
+  closeSheet();
+  const from=x.cur;
+  const cur=x.nodes[from];
+  cur.status='returned'; cur.opinion=op; cur.by=ME.id; cur.at=now(); cur.votes={};
+  logAction(x,'return',op,{node:from,target:target.k});
+  const tn=x.nodes[target.k];
+  if(target.k==='apply'){
+    // 退回至发起人：只把「申请」重新打开，前序已完成节点保持 done；
+    // 发起人补充资料后重新提交，直接回到被退回的节点继续（方案 §5.4 定稿）
+    x.returnFrom=from;
+  } else {
+    order.slice(ti,ci).forEach(k=>{ if(x.nodes[k].status!=='skipped' && k!==from){ x.nodes[k].status='pending'; x.nodes[k].votes={}; x.nodes[k].opinion=''; x.nodes[k].nodeData={}; } });
+  }
+  tn.status='doing'; tn.at=now(); tn.votes={}; tn.opinion='';
+  x.cur=target.k; x.curStage=NODE_MAP[target.k].s; x.rework=(x.rework||0)+1;
+  if(target.k==='apply'){ toast('已退回至发起人，补充资料后重新提交将回到「'+NODE_MAP[from].n+'」'); }
+  else { notifyNode(x,target.k,ME.id); toast('已退回「'+NODE_MAP[target.k].n+'」'); }
+  render();
+}
+
+/* 可选节点：当前处理人标记不需要 */
+function askSkipSample(){
+  const x=curInst(), def=NODE_MAP[x.cur];
+  sheet('标记不需要', `<div class="text-[12.5px] leading-6 text-[#646A73] mb-3">
+      「${esc(def.n)}」是可选节点：标记不需要后记「不适用」并直接推进到下一节点，需填意见留痕。</div>
+    <div class="flabel mb-1">意见（必填）</div>
+    <textarea id="op" class="inp" rows="3" placeholder="如：客户书面确认无需送样"></textarea>`,
+  [{t:'取消',f:'closeSheet'},{t:'确认跳过',f:'doSkipSample()',cls:'btn-pri'}]);
+}
+function doSkipSample(){
+  const op=(($('#op')||{}).value||'').trim();
+  if(!op){ toast('请填写跳过原因'); return; }
+  const x=curInst(), k=x.cur, order=execOrder(x.source), i=order.indexOf(k), node=x.nodes[k];
+  closeSheet();
+  node.status='skipped'; node.opinion=op; node.by=ME.id; node.at=now(); node.votes={};
+  logAction(x,'skip',op,{node:k});
+  toast('已标记不需要，流程继续');
+  gotoNext(x,order,i);
+}
+
+function askAddSign(){
+  const opts=Object.keys(PEOPLE).filter(u=>isActive(u)&&u!==ME.id);
+  sheet('加签（知会）', `
+    <div class="text-[12px] leading-6 text-[#646A73] mb-3">加签人只作<b>知会</b>：加入本节点知会列表，<b>不参与计票、不阻塞推进</b>，也收不到待办。</div>
+    <div class="flabel mb-1">选择知会人</div>
+    <select id="who" class="inp mb-3">${opts.map(u=>`<option value="${u}">${esc(PEOPLE[u].name)} · ${esc(PEOPLE[u].dept)}</option>`).join('')}</select>
+    <div class="flabel mb-1">说明（必填）</div>
+    <textarea id="op" class="inp" rows="2" placeholder="如：涉及模具费用，知会工模同事"></textarea>`,
+  [{t:'取消',f:'closeSheet'},{t:'确认加签',f:'doAddSign()',cls:'btn-pri'}]);
+}
+function doAddSign(){
+  const who=($('#who')||{}).value; const op=(($('#op')||{}).value||'').trim();
+  if(!op){ toast('请填写加签说明'); return; }
+  const x=curInst(), node=x.nodes[x.cur];
+  if(!who){ toast('请选择知会人'); return; }
+  node.watchers=node.watchers||[];
+  if(!node.watchers.includes(who)) node.watchers.push(who);
+  logAction(x,'add_sign',op,{node:x.cur,to:[who]});
+  pushNotice({ userid:who, instance_id:x.no, group_key:'cc', kind:'cc',
+    title:'知会 · '+NODE_MAP[x.cur].n, body:x.no+' · '+op });
+  closeSheet(); render(); toast('已加签知会 '+me(who).name+'（不参与计票）');
+}
+
+function askTransfer(){
+  const x=curInst();
+  const opts=Object.keys(PEOPLE).filter(u=>isActive(u)&&u!==ME.id&&u!==x.starter);
+  sheet('转交', `
+    <div class="text-[12px] leading-6 text-[#646A73] mb-3">转交后本节点待办归对方，你退出该节点；<b>不能转给发起人</b>。</div>
+    <div class="flabel mb-1">转交给</div>
+    <select id="who" class="inp mb-3">${opts.map(u=>`<option value="${u}">${esc(PEOPLE[u].name)} · ${esc(PEOPLE[u].dept)}</option>`).join('')}</select>
+    <div class="flabel mb-1">说明（必填）</div>
+    <textarea id="op" class="inp" rows="2" placeholder="请说明转交原因…"></textarea>`,
+  [{t:'取消',f:'closeSheet'},{t:'确认转交',f:'doTransfer()',cls:'btn-pri'}]);
+}
+function doTransfer(){
+  const who=($('#who')||{}).value; const op=(($('#op')||{}).value||'').trim();
+  if(!who){ toast('没有可转交的在职成员'); return; }
+  if(!op){ toast('请填写转交说明'); return; }
+  const x=curInst();
+  if(who===x.starter){ toast('不能转交给发起人'); return; }
+  const node=x.nodes[x.cur];
+  node.assignees=(node.assignees||[]).filter(u=>u!==ME.id);
+  if(!node.assignees.includes(who)) node.assignees.push(who);
+  logAction(x,'transfer',op,{node:x.cur,to:[who]});
+  pushNotice({ userid:who, instance_id:x.no, group_key:'todo', kind:'todo',
+    title:'转交给你处理 · '+NODE_MAP[x.cur].n, body:x.no+' · '+op });
+  closeSheet(); render(); toast('已转交给 '+me(who).name);
+}
+
+function askRevoke(){
+  const x=curInst();
+  if(!canRevoke(x)){
+    sheet('不能撤销', `<div class="text-[13px] leading-6">当前节点<b>已有审批记录</b>（票或办理结果），按方案不能撤销；如确需终止，请联系管理员或重新发起。</div>`,
+      [{t:'知道了',f:'closeSheet',cls:'btn-pri'}]);
+    return;
+  }
+  sheet('撤销审批', `<div class="text-[13px] leading-6">撤销后本单变为「已撤销」，所有待办关闭，不可恢复。确定撤销 <b>${esc(x.no)}</b> 吗？</div>`,
+  [{t:'再想想',f:'closeSheet'},{t:'确认撤销',f:'doRevoke()',cls:'btn-pri !bg-[#C9353F]'}]);
+}
+/* ---------- 节点改派（方案 §5.9.1，v1.3）：发起页预改 + 详情页改派 ---------- */
+function participantNodes(){
+  // 来源入口由「变更来源」决定，客户对接人/判定由「客户对接人」决定，不在此区重复
+  const skip=['s_eco','s_ecr_int','s_ecr_sup','n_cust','ap2'];
+  return NODES.filter(n=>(n.t==='handle'||n.t==='approval') && !skip.includes(n.k));
+}
+function canReassign(x,k){
+  if(!x || x.status!=='doing') return false;
+  const st=x.nodes[k], n=NODE_MAP[k];
+  if(!st || !n) return false;
+  if(!['pending','doing','blocked','returned'].includes(st.status)) return false;
+  if(n.t!=='handle' && n.t!=='approval') return false;
+  if(ME.id===x.starter || isAdmin()) return true;
+  if((st.assignees||[]).includes(ME.id) || (st.watchers||[]).includes(ME.id)) return true;
+  return (x.actions||[]).some(a=>a.node===k && a.by===ME.id);
+}
+function personPicker(name, checked, locked){
+  return Object.keys(PEOPLE).filter(u=>!PEOPLE[u].admin && !PEOPLE[u].outsider && !PEOPLE[u].left).map(u=>{
+    const p=PEOPLE[u], voted=(locked||[]).includes(u);
+    return `<label class="flex items-center gap-2 px-2 py-1.5 rounded-lg hover:bg-[#F7F8FA]">
+      ${ava(u,22)}
+      <span class="flex-1 min-w-0"><span class="text-[12.5px] text-[#1F2329]">${esc(p.name)}</span>
+        <span class="text-[11px] text-[#8F959E] ml-1">${esc(p.dept)} · ${esc(p.title)}</span>
+        ${voted?'<span class="pill pill-returned ml-1">已投票</span>':''}</span>
+      <input type="checkbox" name="${name}" value="${u}" ${(checked||[]).includes(u)?'checked':''}>
+    </label>`;
+  }).join('');
+}
+function askPickPerson(k){
+  const n=NODE_MAP[k], cur=S.assignOverride[k]||n.u;
+  sheet('流程参与人 · '+n.n,
+    `<div class="text-[12px] text-[#8F959E]">仅本单生效，不改模板；提交后仍可在详情页改派。</div>
+     <div class="mt-2 max-h-64 overflow-auto border border-[#F0F1F3] rounded-lg p-1">${personPicker('pp',cur,[])}</div>`,
+    [{t:'取消',f:'closeSheet'},{t:'确定',f:`doPickPerson('${k}')`,cls:'btn-pri'}]);
+}
+function doPickPerson(k){
+  const ids=Array.from(document.querySelectorAll('input[name="pp"]:checked')).map(i=>i.value);
+  if(!ids.length){ toast('至少选择 1 人'); return; }
+  S.assignOverride[k]=ids;
+  closeSheet(); render(); toast('已调整：'+NODE_MAP[k].n);
+}
+function askReassign(k){
+  const x=curInst(); if(!x) return;
+  if(!canReassign(x,k)){ toast('无权改派该节点'); return; }
+  const n=NODE_MAP[k], st=x.nodes[k];
+  const voted=Object.keys(st.votes||{}).filter(u=>st.votes[u]&&st.votes[u].v==='agree');
+  sheet('改派 · '+n.n,
+    `<div class="text-[12px] text-[#8F959E]">当前：${(st.assignees||[]).map(u=>me(u).name).join('、')||'—'}${voted.length?'；已投票：'+voted.map(u=>me(u).name).join('、')+'（移除会清票，仅发起人/管理员）':''}</div>
+     <div class="mt-2 max-h-64 overflow-auto border border-[#F0F1F3] rounded-lg p-1">${personPicker('rp',st.assignees||[],voted)}</div>
+     <div class="flabel mt-3 mb-1">改派原因（必填，≥2 字）</div>
+     <textarea id="rp_reason" class="inp" rows="2" placeholder="如：该项目模具评估由品质部陈建平兼办"></textarea>`,
+    [{t:'取消',f:'closeSheet'},{t:'确认改派',f:`doReassign('${k}')`,cls:'btn-pri'}]);
+}
+function doReassign(k){
+  const x=curInst(); if(!x) return;
+  if(!canReassign(x,k)){ closeSheet(); toast('无权改派该节点'); return; }
+  const ids=Array.from(document.querySelectorAll('input[name="rp"]:checked')).map(i=>i.value);
+  const reason=(($('#rp_reason')||{}).value||'').trim();
+  if(!ids.length){ toast('至少保留 1 名处理人'); return; }
+  if(reason.length<2){ toast('请填写改派原因'); return; }
+  const st=x.nodes[k], old=(st.assignees||[]).slice();
+  const voted=Object.keys(st.votes||{}).filter(u=>st.votes[u]&&st.votes[u].v==='agree');
+  const removed=old.filter(u=>!ids.includes(u));
+  const removedVoted=removed.filter(u=>voted.includes(u));
+  if(removedVoted.length){
+    if(ME.id!==x.starter && !isAdmin()){ toast('只有发起人或管理员可以清掉已投票的人'); return; }
+    if(!confirm('将清空 '+removedVoted.map(u=>me(u).name).join('、')+' 的同意票，该节点需要重新审批。确定继续？')) return;
+  }
+  if(!removed.length && ids.length===old.length){ closeSheet(); toast('人员没有变化'); return; }
+  removedVoted.forEach(u=>{ delete st.votes[u]; });
+  st.assignees=ids;
+  if(st.status==='blocked'){ st.status='doing'; st.at=now(); st.elapsedH=0; st.remindStage=0; }
+  else if(removedVoted.length){ st.at=now(); st.elapsedH=0; st.remindStage=0; }
+  removed.forEach(u=>{ if(PEOPLE[u]) pushNotice({userid:u,instance_id:x.no,group_key:'result',kind:'reassigned',
+    title:'你已从该节点移除',body:x.no+' · '+NODE_MAP[k].n+'：'+reason}); });
+  ids.filter(u=>!old.includes(u)).forEach(u=>{ if(PEOPLE[u]) pushNotice({userid:u,instance_id:x.no,group_key:'todo',kind:'assigned',
+    title:'你被加入审批节点',body:x.no+' · '+NODE_MAP[k].n+'：'+reason,detail_url:'/ecn?no='+x.no}); });
+  if(ME.id!==x.starter && PEOPLE[x.starter]) pushNotice({userid:x.starter,instance_id:x.no,group_key:'result',kind:'reassigned',
+    title:'节点人员已调整',body:x.no+' · '+NODE_MAP[k].n+'：'+old.map(u=>me(u).name).join('、')+' → '+ids.map(u=>me(u).name).join('、')});
+  removedVoted.forEach(u=>{ if(PEOPLE[u]) pushNotice({userid:u,instance_id:x.no,group_key:'result',kind:'vote_cleared',
+    title:'你的审批票已被清空',body:x.no+' · '+NODE_MAP[k].n+'：'+reason}); });
+  // 双写（方案 §5.9.1）：结构化改派记录 + 时间轴动作
+  x.assignLog=x.assignLog||[];
+  x.assignLog.push({node:k,from:old,to:ids,reason,by:ME.id,at:now(),cleared_votes:removedVoted.slice()});
+  logAction(x,'assign',reason,{node:k,from:old,to:ids,cleared_votes:removedVoted});
+  // 改派后重新求值：票够立即推进（不制造同意票）
+  const advanced = (k===x.cur && st.status==='doing' && quorumMet(x,k));
+  closeSheet();
+  if(advanced) advance(x); else render();
+  toast(advanced
+    ? '已改派：'+ids.map(u=>me(u).name).join('、')+'；票数已满足，节点已推进'
+    : '已改派：'+ids.map(u=>me(u).name).join('、'));
+}
+
+/* 管理员终止（方案 §7）：撤销终态 + terminated 标记，需填原因 */
+function askTerminate(){
+  const x=curInst(); if(!x) return;
+  if(!isAdmin()){ toast('仅管理员可终止流程'); return; }
+  sheet('终止流程',
+    `<div class="text-[13px] leading-6">终止后本单立即关闭，当前与后续节点全部作废，<b>不可恢复</b>。</div>
+     <div class="text-[12px] text-[#8F959E] mt-1">与「撤销」的区别：终止由管理员发起，用于项目取消、重复建单等场景。</div>
+     <div class="flabel mt-3 mb-1">终止原因（必填，≥5 字）</div>
+     <textarea id="op" class="inp" rows="2" placeholder="如：客户取消项目，本单作废"></textarea>`,
+    [{t:'取消',f:'closeSheet'},{t:'确认终止',f:'doTerminate()',cls:'btn-pri !bg-[#C9353F]'}]);
+}
+function doTerminate(){
+  const x=curInst(); if(!x) return;
+  if(!isAdmin()){ closeSheet(); toast('仅管理员可终止流程'); return; }
+  const op=(($('#op')||{}).value||'').trim();
+  if(op.length<5){ toast('请填写终止原因（至少 5 字）'); return; }
+  const from=x.cur;
+  logAction(x,'terminate',op,{node:from});
+  x.status='revoked'; x.terminated=true; x.voided=true; x.cur=''; x.finishedAt=now();
+  const recips=new Set([x.starter].concat(x.cc||[]));
+  Object.keys(x.nodes).forEach(k=>{ if(x.nodes[k].status==='doing') (x.nodes[k].assignees||[]).forEach(u=>recips.add(u)); });
+  recips.forEach(u=>{ if(PEOPLE[u] && u!==ME.id) pushNotice({ userid:u, instance_id:x.no, group_key:'result', kind:'terminated',
+    title:'单据已被管理员终止', body:x.no+'：'+op }); });
+  closeSheet(); render(); toast('已终止流程');
+}
+function doRevoke(){
+  const x=curInst();
+  if(!canRevoke(x)){ closeSheet(); toast('已有审批记录，不能撤销'); return; }
+  x.status='revoked'; x.finishedAt=now(); x.cur=''; x.voided=true;
+  logAction(x,'revoke','');
+  Array.from(new Set([x.starter].concat(x.cc||[]))).filter(u=>u!==ME.id).forEach(u=>{
+    pushNotice({ userid:u, instance_id:x.no, group_key:'result', kind:'revoked',
+      title:'单据已撤销', body:x.no+' 已由发起人撤销，待办全部关闭' });
+  });
+  closeSheet(); render(); toast('已撤销');
+}
+
+function askRestart(){
+  sheet('重新发起', `<div class="text-[13px] leading-6">将复制本单的表单内容生成一张<b>新单</b>（新编号），原单保持「${STATUS_TXT[curInst().status]}」留痕。</div>`,
+  [{t:'取消',f:'closeSheet'},{t:'确认重新发起',f:'doRestart()',cls:'btn-pri'}]);
+}
+function doRestart(){
+  const o=curInst(); const no=nextNo();
+  const entry=entryOf(o.source);
+  // 新单从头走：apply 已完成，进入对应来源的接收节点
+  const x=newInst({ no, title:o.title, status:'doing', source:o.source, at:entry, starter:ME.id,
+    startedAt:now(), impact:o.form.impact, form:JSON.parse(JSON.stringify(o.form)) });
+  // 方向统一（T10）：新单 restart_of 指向原单；原单 restarted_as 指向新单，便于双向追溯
+  x.restartOf=o.no;
+  o.restartedAs=no;
+  // 沿用原单的发起参数：客户对接人 + 时限快照（方案 §5.6 / §5.9）
+  if(o.form && o.form.contact) ['n_cust','ap2'].forEach(k=>{ if(x.nodes[k]) x.nodes[k].assignees=[o.form.contact]; });
+  if(o.slaH) x.slaH=JSON.parse(JSON.stringify(o.slaH));
+  x.cur=entry; x.nodes[entry].status='doing'; x.nodes[entry].at=now(); x.curStage='s1';
+  notifyNode(x, entry, ME.id);
+  DB.unshift(x); closeSheet(); S.route='detail'; S.id=no; S.detailTab='form'; render(); toast('已重新发起：'+no);
+}
+
+/* ============================ 发起 ============================ */
+function currentDraft(){
+  return DRAFTS.find(d=>d.owner===ME.id && d.template_id==='ecn' && (!S.draftId || d.id===S.draftId))
+      || DRAFTS.find(d=>d.owner===ME.id && d.template_id==='ecn');
+}
+function createView(){
+  const d=currentDraft();
+  const f=(d&&d.form)||{};
+  return `
+  <div class="flex items-center gap-2 mb-3">
+    <button class="btn btn-line !h-8 !px-2.5" onclick="setTab('todo')">←</button>
+    <h1 class="text-[18px] font-semibold">发起变更</h1>
+    <span class="chip">模板 ECN v1.0.0</span>
+    <div class="flex-1"></div>
+    <span class="text-[12px] text-[#8F959E]">草稿不占编号、不建节点、不通知任何人</span>
+  </div>
+  ${d?`<div class="card px-4 py-2.5 mb-3 bg-[#F5F9FF] border-[#C9DEFF] flex items-center gap-3">
+    <span>📝</span>
+    <div class="text-[12.5px] text-[#0F5FD6] flex-1">已自动带出草稿（最后编辑 ${esc(d.updated_at)}），继续编辑会在 30 秒后静默暂存。</div>
+    <button class="text-[12px] text-[#C9353F] hover:underline shrink-0" onclick="askDeleteDraft('${d.id}')">删除草稿</button>
+  </div>`:''}
+  <div class="grid grid-cols-1 lg:grid-cols-[280px_1fr] gap-4">
+    <div class="card p-3">
+      <div class="text-[12px] font-semibold text-[#8F959E] mb-2">选择模板</div>
+      <div class="rounded-lg border-2 border-pri-500 bg-pri-50 p-3">
+        <div class="flex items-center gap-2">
+          <span class="w-8 h-8 rounded-lg bg-white text-pri-600 flex items-center justify-center">🔄</span>
+          <div class="min-w-0">
+            <div class="text-[13.5px] font-semibold truncate">工程变更申请（ECN）</div>
+            <div class="text-[11px] text-[#8F959E]">v1.0.0 · 3 阶段 / 36 节点</div>
+          </div>
+        </div>
+        <div class="mt-2 text-[11.5px] text-[#646A73] leading-5">从申请、可行性评估、客户确认、量试验证到正式切换的完整审批流。</div>
+      </div>
+      <button class="w-full mt-3 btn btn-line" onclick="go('graph')">查看流程图 →</button>
+    </div>
+    <div class="card">
+      <div class="px-4 py-3 border-b border-[#F0F1F3] flex items-center">
+        <span class="text-[14px] font-semibold">填写申请</span>
+        <span class="ml-2 text-[12px] text-[#8F959E]">带 * 为必填；字段级错误会红字提示并定位到第一个错误</span>
+      </div>
+      <div class="p-4">
+        <div class="text-[13px] font-semibold mb-3">申请信息</div>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+          ${inpRadio('f_source','变更来源 *',[['eco','客户 ECO'],['ecr_new','新品导入 ECR'],['ecr_improve','量产/内部改进 ECR'],['ecr_supplier','供应商 ECR']],f.source)}
+          ${inpText('f_ecn_no','变更单号 *','ECO / ECR 编号','text',f.ecn_no)}
+          ${inpText('f_partner','客户 / 供应商','客户 ECO 时必填','text',f.partner)}
+          ${inpSelect('f_contact','客户对接人 *','请选择对接客户的人（不必是商务）',Object.keys(PEOPLE).filter(u=>isActive(u)&&u!==ME.id).map(u=>[u,me(u).name+' · '+PEOPLE[u].dept]),f.contact)}
+          ${inpText('f_part_no','产品料号 *','受变更影响的料号','text',f.part_no)}
+          ${inpText('f_part_name','品名 / 规格','选填','text',f.part_name)}
+          ${inpText('f_expect','期望生效日期 *','2026-11-15','date',f.expect_date)}
+        </div>
+        <div class="mt-3">${inpCheck('f_kind','变更类别 *',[['design','设计'],['process','工艺'],['material','物料'],['doc','文件'],['software','软件']],f.change_kind)}</div>
+        <div class="mt-3">${inpCheck('f_impact','影响范围 *',[['mold','模具'],['fixture','夹治具'],['gauge','检具'],['doc','作业/检验文件'],['material','物料']],f.impact)}</div>
+
+        <div class="text-[13px] font-semibold mt-6 mb-3">变更内容</div>
+        ${inpArea('f_before','变更前 *','现状描述，建议附对比图',f.before)}
+        ${inpArea('f_after','变更后 *','突出与变更前的差异',f.after)}
+        ${inpArea('f_reason','变更原因 *','',f.reason)}
+        ${inpAttach('f_attach_before','变更前后对比资料（选填）',f.attach_before)}
+
+        <details class="mt-4 rounded-lg border border-[#E9EBEF] bg-[#FAFBFC] px-3 py-2">
+          <summary class="text-[13px] font-semibold cursor-pointer select-none">时限设置（可选，默认取模板值）</summary>
+          <div class="mt-3 flex items-center gap-2 flex-wrap text-[13px]">
+            <span>统一倍率</span>
+            <input id="f_sla_mult" type="number" min="0.5" max="3" step="0.5" placeholder="1" class="inp !h-8 !w-20">
+            <span class="text-[11.5px] text-[#8F959E]">一键套到全部节点；下面可逐节点改（留空=按倍率）</span>
+          </div>
+          <div class="mt-3 grid grid-cols-2 md:grid-cols-3 gap-x-3 gap-y-1.5 max-h-56 overflow-auto pr-1">
+            ${NODES.filter(n=>n.t==='handle'||n.t==='approval').map(n=>`<label class="flex items-center gap-1.5 text-[12px]">
+              <span class="truncate flex-1" title="${esc(n.n)}">${esc(n.n)}</span>
+              <input id="f_sla_${n.k}" type="number" min="0.5" max="720" step="1" placeholder="${slaOf(n.k)}" class="inp !h-7 !w-[64px] !text-[12px]">
+              <span class="text-[11px] text-[#B0B4B9]">h</span></label>`).join('')}
+          </div>
+          <div class="mt-2 text-[11px] text-[#8F959E]">提交后写入本单快照，之后改模板不影响在途单；提交后不可再改。</div>
+        </details>
+
+        <details class="mt-3 rounded-lg border border-[#E9EBEF] bg-[#FAFBFC] px-3 py-2">
+          <summary class="text-[13px] font-semibold cursor-pointer select-none">流程参与人（可选，默认按模板）</summary>
+          <div class="mt-2 text-[11px] text-[#8F959E]">节点常由非本部门的人办理：这里可预先调整，提交后仍可在详情页改派。仅本单生效，不改模板。</div>
+          <div class="mt-2 max-h-56 overflow-auto pr-1 space-y-1">
+            ${participantNodes().map(n=>{
+              const users=(S.assignOverride[n.k]||n.u);
+              return `<div class="flex items-center gap-2 text-[12px] py-0.5">
+                <span class="w-36 truncate text-[#41464D]" title="${esc(n.n)}">${esc(n.n)}</span>
+                <span class="flex-1 truncate text-[#8F959E]">${users.map(u=>me(u).name).join('、')}</span>
+                <button type="button" class="text-pri-600 text-[11.5px] hover:underline" onclick="askPickPerson('${n.k}')">调整</button>
+              </div>`;
+            }).join('')}
+          </div>
+        </details>
+
+        <div class="mt-4 text-[12px] text-[#8F959E] bg-[#FAFBFC] rounded-lg px-3 py-2">
+          提交后自动生成 ECN 编号，并根据「变更来源」进入对应入口；「影响范围」未勾选的评估节点会自动标记不适用。
+        </div>
+      </div>
+      <div class="px-4 py-3 border-t border-[#F0F1F3] flex items-center justify-end gap-2">
+        <span class="text-[11.5px] text-[#8F959E] mr-auto">编辑中每 30 秒静默暂存</span>
+        <button class="btn btn-line" onclick="setTab('todo')">取消</button>
+        <button class="btn btn-line" onclick="saveDraft(false)">存草稿</button>
+        <button class="btn btn-pri" onclick="doCreate()">提交</button>
+      </div>
+    </div>
+  </div>`;
+}
+function inpText(id,label,ph,type,value){ return `<div><div class="flabel">${label}</div>
+  <input id="${id}" type="${type||'text'}" class="inp" placeholder="${ph||''}" value="${esc(value||'')}">
+  <div class="err" id="e_${id}"></div></div>`; }
+function inpArea(id,label,ph,value){ return `<div class="mt-3"><div class="flabel">${label}</div>
+  <textarea id="${id}" rows="2" class="inp" placeholder="${ph||''}">${esc(value||'')}</textarea>
+  <div class="err" id="e_${id}"></div></div>`; }
+function inpRadio(id,label,opts,value){ return `<div><div class="flabel">${label}</div><div class="flex gap-3 pt-1.5 flex-wrap">${opts.map((o,i)=>
+  `<label class="flex items-center gap-1.5 text-[13px]"><input type="radio" name="${id}" value="${o[0]}" ${(value?o[0]===value:i===0)?'checked':''}> ${o[1]}</label>`).join('')}</div>
+  <div class="err" id="e_${id}"></div></div>`; }
+function inpCheck(id,label,opts,values){ const set=values||[]; return `<div><div class="flabel">${label}</div><div class="flex gap-x-4 gap-y-1.5 pt-1 flex-wrap">${opts.map(o=>
+  `<label class="flex items-center gap-1.5 text-[13px]"><input type="checkbox" name="${id}" value="${o[0]}" ${set.includes(o[0])?'checked':''}> ${o[1]}</label>`).join('')}</div>
+  <div class="err" id="e_${id}"></div></div>`; }
+function inpSelect(id,label,ph,opts,value){ return `<div><div class="flabel">${label}</div>
+  <select id="${id}" class="inp"><option value="">${esc(ph||'请选择')}</option>
+  ${opts.map(o=>`<option value="${o[0]}" ${value===o[0]?'selected':''}>${esc(o[1])}</option>`).join('')}</select>
+  <div class="err" id="e_${id}"></div></div>`; }
+/* 附件字段（模板 field.type=attachment，如 attach_before）：原型只记文件名，不落盘 */
+function attachListHtml(arr,id){
+  return (arr||[]).length
+    ? arr.map((n,i)=>`<div class="flex items-center gap-2 text-[12px] text-[#646A73] py-0.5">
+        <span class="truncate flex-1">📎 ${esc(n)}</span>
+        <button type="button" class="text-[11px] text-[#C9353F] hover:underline" onclick="removeAttachBefore('${id}',${i})">移除</button></div>`).join('')
+    : '<span class="text-[11.5px] text-[#B0B4B9]">未选择文件</span>';
+}
+function inpAttach(id,label,list){
+  const arr=list||[];
+  return `<div class="mt-3"><div class="flabel">${label}</div>
+  <input type="hidden" id="${id}" value='${esc(JSON.stringify(arr))}'>
+  <div class="flex items-center gap-2 flex-wrap">
+    <label class="btn btn-line !h-8 cursor-pointer">选择文件<input type="file" multiple accept="${ACCEPT_ATTR}" class="hidden" onchange="pickAttachBefore(this,'${id}')"></label>
+    <span class="text-[11.5px] text-[#8F959E]">图纸 / 照片 / 规格书，单个 ≤ 50MB，最多 10 个</span>
+  </div>
+  <div id="${id}_list" class="mt-1.5">${attachListHtml(arr,id)}</div>
+  <div class="err" id="e_${id}"></div></div>`;
+}
+function readAttach(id){
+  try { return JSON.parse((document.getElementById(id)||{}).value||'[]'); } catch(e){ return []; }
+}
+function pickAttachBefore(input,id){
+  const cur=readAttach(id), ok=[], bad=[], badExt=[];
+  Array.from(input.files||[]).forEach(f=>{
+    if(!extAllowed(f)){ badExt.push(f); return; }
+    (f.size>50*1024*1024?bad:ok).push(f);
+  });
+  const next=cur.concat(ok.map(f=>f.name+'（'+fmtSize(f.size)+'）')).slice(0,10);
+  const box=document.getElementById(id); if(box) box.value=JSON.stringify(next);
+  const list=document.getElementById(id+'_list'); if(list) list.innerHTML=attachListHtml(next,id);
+  input.value='';
+  if(badExt.length) toast(badExt.length+' 个文件类型不允许，已忽略');
+  else if(bad.length) toast(bad.length+' 个文件超过 50MB，已忽略');
+  else if(ok.length) toast('已选择 '+ok.length+' 个文件（原型不落盘）');
+}
+function removeAttachBefore(id,i){
+  const next=readAttach(id); next.splice(i,1);
+  const box=document.getElementById(id); if(box) box.value=JSON.stringify(next);
+  const list=document.getElementById(id+'_list'); if(list) list.innerHTML=attachListHtml(next,id);
+}
+function val(id){ const el=document.getElementById(id); return el? el.value.trim():''; }
+function checked(name){ return Array.from(document.querySelectorAll(`input[name="${name}"]:checked`)).map(e=>e.value); }
+let LOCAL_SEQ = 3, DSEQ = 1;
+function nextNo(){ const d=new Date(); const p=n=>String(n).padStart(2,'0'); LOCAL_SEQ++; return `ECN-${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}-${String(LOCAL_SEQ).padStart(3,'0')}`; }
+
+/* ---------- 字段级校验 ---------- */
+function clearErrs(){
+  document.querySelectorAll('#main .err').forEach(e=>{ e.classList.remove('on'); e.textContent=''; });
+  document.querySelectorAll('#main .inp').forEach(e=>e.classList.remove('bad'));
+}
+function setErr(id,msg){
+  const box=document.getElementById('e_'+id);
+  if(box){ box.textContent=msg; box.classList.add('on'); }
+  const el=document.getElementById(id);
+  if(el) el.classList.add('bad');
+}
+function scrollToField(id){
+  const el=document.getElementById(id) || document.querySelector(`input[name="${id}"]`);
+  if(el && el.scrollIntoView) el.scrollIntoView({block:'center',behavior:'smooth'});
+}
+
+/* ---------- 草稿 ---------- */
+function readCreateForm(){
+  const src=(document.querySelector('input[name="f_source"]:checked')||{}).value||'eco';
+  return { source:src, ecn_no:val('f_ecn_no'), partner:val('f_partner'), contact:val('f_contact'),
+    part_no:val('f_part_no'),
+    part_name:val('f_part_name'), expect_date:val('f_expect'),
+    change_kind:checked('f_kind'), impact:checked('f_impact'),
+    before:val('f_before'), after:val('f_after'), reason:val('f_reason'),
+    attach_before:readAttach('f_attach_before') };
+}
+function saveDraft(silent){
+  if(S.route!=='create') return;
+  const f=readCreateForm();
+  const empty=!f.ecn_no&&!f.part_no&&!f.before&&!f.after&&!f.reason&&!f.part_name;
+  if(empty && silent) return;
+  if(empty && !silent){ toast('还没有内容可保存'); return; }
+  let d=currentDraft();
+  if(!d){ d={ id:'drf-'+(++DSEQ), owner:ME.id, template_id:'ecn' }; DRAFTS.push(d); }
+  d.title=`${f.part_no||''} ${f.part_name||''}`.trim() || '未命名草稿';
+  d.form=f; d.updated_at=now();
+  S.draftId=d.id;
+  if(!silent){ render(); toast('草稿已保存（不占编号、不建节点）'); }
+  else { const n=$('#navDraft'); if(n) n.textContent = DRAFTS.filter(v=>v.owner===ME.id).length || ''; }
+}
+function resumeDraft(id){ S.draftId=id; S.route='create'; render(); window.scrollTo({top:0}); }
+function askDeleteDraft(id){
+  sheet('删除草稿', `<div class="text-[13px] leading-6">删除后不可恢复。确定删除这份草稿吗？</div>`,
+    [{t:'取消',f:'closeSheet'},{t:'确认删除',f:'doDeleteDraft(\''+id+'\')',cls:'btn-pri !bg-[#C9353F]'}]);
+}
+function doDeleteDraft(id){
+  const i=DRAFTS.findIndex(d=>d.id===id);
+  if(i>=0) DRAFTS.splice(i,1);
+  if(S.draftId===id) S.draftId='';
+  closeSheet(); render();
+  toast('草稿已删除');
+}
+let DRAFT_TIMER=null;
+function armDraftTimer(){
+  clearInterval(DRAFT_TIMER);
+  if(S.route==='create') DRAFT_TIMER=setInterval(()=>{ if(S.route==='create') saveDraft(true); }, 30000);
+}
+
+function doCreate(skipDup){
+  clearErrs();
+  const src=(document.querySelector('input[name="f_source"]:checked')||{}).value||'eco';
+  const kinds=checked('f_kind'), impact=checked('f_impact');
+  const bad=[];
+  [['f_ecn_no','请填写变更单号'],['f_part_no','请填写产品料号'],['f_expect','请选择期望生效日期'],
+   ['f_before','请填写变更前'],['f_after','请填写变更后'],['f_reason','请填写变更原因']]
+    .forEach(([id,msg])=>{ if(!val(id)) bad.push([id,msg]); });
+  if(src==='eco' && !val('f_partner')) bad.push(['f_partner','来源为客户 ECO 时，客户名称必填']);
+  if(!val('f_contact')) bad.push(['f_contact','请选择客户对接人（客户沟通与「客户是否同意」由他处理）']);
+  const en=val('f_ecn_no');
+  if(en && !/^[A-Za-z0-9][A-Za-z0-9\-_\/]{2,39}$/.test(en)) bad.push(['f_ecn_no','变更单号需 3~40 位，且只能包含字母、数字与 - _ /']);
+  const pn=val('f_part_no');
+  if(pn && !/^[A-Za-z0-9][A-Za-z0-9._-]{1,39}$/.test(pn)) bad.push(['f_part_no','料号需 2~40 位（字母/数字开头，可含 - _ .）']);
+  ['f_before','f_after','f_reason'].forEach(id=>{
+    const v=val(id);
+    if(v && v.length<5) bad.push([id,'请至少填写 5 个字，说明清楚']);
+  });
+  const dt=val('f_expect');
+  if(dt && dt < '2026-11-16') bad.push(['f_expect','期望生效日期不能早于今天（2026-11-16）']);
+  if(!kinds.length) bad.push(['f_kind','请至少选择一项变更类别']);
+  if(!impact.length) bad.push(['f_impact','请至少选择一项影响范围']);
+  if(bad.length){
+    bad.forEach(([id,msg])=>setErr(id,msg));
+    scrollToField(bad[0][0]);
+    toast(`有 ${bad.length} 处需要修正`);
+    return;
+  }
+  // 重复发起检查（方案 §4.2.5）：同料号 / 同变更单号已存在在途单 → 提示但不强制阻断
+  if(!skipDup){
+    const dup=DB.find(x=>x.status==='doing'
+      && ((val('f_part_no') && x.form.part_no===val('f_part_no')) || (val('f_ecn_no') && x.form.ecn_no===val('f_ecn_no'))));
+    if(dup){
+      sheet('重复发起提醒',
+        `<div class="text-[13px] leading-6">检测到同料号 / 同变更单号的在途单：
+          <div class="mt-2 rounded-lg bg-[#FFF3E6] px-3 py-2 text-[12px] text-[#B25E00]">
+            <b>${esc(dup.no)}</b> · 当前节点「${esc(dup.cur?NODE_MAP[dup.cur].n:'—')}」· 发起人 ${esc(me(dup.starter).name)}
+          </div>
+          <div class="mt-2 text-[12px] text-[#8F959E]">继续发起会产生两张并行单据，建议先在原单上补充信息。</div>
+        </div>`,
+        [{t:'先不发起',f:'closeSheet'},{t:'仍然发起',f:'doCreate(true)',cls:'btn-pri'}]);
+      return;
+    }
+  }
+  const no=nextNo();
+  const form={ source:src, ecn_no:val('f_ecn_no'), partner:val('f_partner'), contact:val('f_contact'),
+    part_no:val('f_part_no'),
+    part_name:val('f_part_name'), expect_date:val('f_expect'), change_kind:kinds, impact:impact,
+    before:val('f_before'), after:val('f_after'), reason:val('f_reason'),
+    attach_before:readAttach('f_attach_before'), feasible:'', level:'',
+    mat_table:[], cost_table:[] };
+  const entry=entryOf(src);
+  const x=newInst({ no, title:`ECN变更 · ${form.part_no} ${form.part_name||''}`.trim(), status:'doing',
+    source:src, at:entry, starter:ME.id, startedAt:now(), impact, form, assignees:S.assignOverride });
+  // 客户对接人：发起时指定，不写死商务岗（方案 §5.9 / 模板 starter_pick）
+  ['n_cust','ap2'].forEach(k=>{ if(x.nodes[k]) x.nodes[k].assignees=[form.contact]; });
+  x.nodes[entry].status='doing'; x.nodes[entry].at=now(); x.cur=entry; x.curStage='s1';
+  // 时限快照：统一倍率 + 逐节点覆盖（方案 §5.6 / 模板 sla_editable_by=starter）
+  const mult=Math.min(3, Math.max(0.5, parseFloat(val('f_sla_mult'))||1));
+  const slaH={};
+  Object.keys(x.nodes).forEach(k=>{
+    const d=NODE_MAP[k]; if(!d || (d.t!=='handle' && d.t!=='approval')) return;
+    const v=parseFloat(val('f_sla_'+k));
+    slaH[k]= v>0 ? Math.min(720, Math.round(v*2)/2) : Math.max(0.5, Math.round(slaOf(k)*mult*2)/2);
+  });
+  x.slaH=slaH;
+  x.nodes.apply.status='done'; x.nodes.apply.at=now(); x.nodes.apply.by=ME.id;
+  logAction(x,'submit','发起变更申请',{node:'apply'});
+  notifyNode(x,entry,ME.id);
+  DB.unshift(x);
+  const di=DRAFTS.findIndex(d=>d.owner===ME.id && d.template_id==='ecn');
+  if(di>=0) DRAFTS.splice(di,1);
+  S.draftId=''; S.sheet=null; S.assignOverride={};
+  S.route='detail'; S.id=no; S.detailTab='form'; render();
+  toast('已提交，编号 '+no);
+}
+
+/* ============================ 模板库 / 流程图 ============================ */
+function templatesView(){
+  return `
+  <div class="flex items-center gap-2 mb-3">
+    <h1 class="text-[18px] font-semibold">模板库</h1>
+    <span class="chip">1 个模板</span>
+  </div>
+  <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+    <div class="card p-4">
+      <div class="flex items-start gap-3">
+        <div class="w-10 h-10 rounded-xl bg-pri-50 text-pri-600 flex items-center justify-center text-[18px]">🔄</div>
+        <div class="min-w-0 flex-1">
+          <div class="flex items-center gap-2"><span class="text-[15px] font-semibold">工程变更申请（ECN）</span><span class="chip">v1.0.0</span></div>
+          <div class="mt-1 text-[12.5px] text-[#646A73] leading-5">从申请、可行性评估、客户确认、量试验证到正式切换的完整审批流。</div>
+        </div>
+      </div>
+      <div class="grid grid-cols-4 gap-2 mt-4 text-center">
+        ${[['3','阶段'],['8','泳道'],['36','节点'],['3','审批点']].map(([v,l])=>`
+          <div class="rounded-lg bg-[#FAFBFC] py-2"><div class="text-[16px] font-semibold mono">${v}</div><div class="text-[11px] text-[#8F959E]">${l}</div></div>`).join('')}
+      </div>
+      <div class="mt-3 flex gap-2">
+        <button class="btn btn-pri flex-1" onclick="go('create')">用这个模板发起</button>
+        <button class="btn btn-line" onclick="go('graph')">预览流程图</button>
+      </div>
+      <div class="mt-3 text-[11.5px] text-[#8F959E]">
+        来源：工程变更流程图-详细版本.xlsx ｜ 审批人：模板固定成员 ｜ 驳回：ap1 终止；ap2 退回客户沟通；ap3 退回说明会 / 再评审
+      </div>
+    </div>
+    <div class="card p-4 bg-[#FAFBFC] border-dashed">
+      <div class="text-[13px] font-semibold text-[#646A73]">后续模板（规划）</div>
+      <div class="mt-2 space-y-2 text-[12.5px] text-[#8F959E]">
+        <div class="rounded-lg bg-white border border-[#E9EBEF] px-3 py-2">8D 异常处理单</div>
+        <div class="rounded-lg bg-white border border-[#E9EBEF] px-3 py-2">新供应商导入申请</div>
+        <div class="rounded-lg bg-white border border-[#E9EBEF] px-3 py-2">样品承认书（PPAP）</div>
+      </div>
+      <div class="mt-3 text-[11.5px] text-[#8F959E]">加模板 = 丢一个 JSON，不改代码（二期做可视设计器）。</div>
+    </div>
+    <div class="card p-4 md:col-span-2">
+      <div class="flex items-center gap-2">
+        <div class="text-[13px] font-semibold">PDF 模板</div>
+        <span class="chip">${PDF_TPL.length} 个</span>
+        <div class="flex-1"></div>
+        ${isAdmin()?`<button class="btn btn-line !h-7 !px-2 !text-[12px]" onclick="askUploadPdfTpl()">上传模板</button>`:''}
+        <span class="text-[11.5px] text-[#8F959E]">停用只影响之后生成的单据</span>
+      </div>
+      <div class="mt-2 grid grid-cols-1 md:grid-cols-2 gap-2">
+        ${PDF_TPL.map(t=>`<div class="flex items-center gap-2 rounded-lg bg-[#FAFBFC] border border-[#EEF0F3] px-3 py-2 text-[12.5px]">
+          <span class="flex-1 truncate">${esc(t.name)}</span>
+          ${t.builtin?'<span class="chip">内置</span>':(isAdmin()
+            ? `<button class="text-[12px] text-[#C9353F] hover:underline" onclick="askDisablePdfTpl('${t.id}')">停用</button>`
+            : '<span class="chip">自定义</span>')}
+        </div>`).join('')}
+      </div>
+    </div>
+  </div>`;
+}
+function askDisablePdfTpl(id){
+  if(!isAdmin()){ toast('仅管理员可停用 PDF 模板'); return; }
+  const t=PDF_TPL.find(x=>x.id===id); if(!t) return;
+  sheet('停用 PDF 模板', `<div class="text-[13px] leading-6">停用 <b>${esc(t.name)}</b> 后，新生成 PDF 不能再选它；<b>已生成的 PDF 不受影响</b>。</div>`,
+    [{t:'取消',f:'closeSheet'},{t:'确认停用',f:"doDisablePdfTpl('"+id+"')",cls:'btn-pri !bg-[#C9353F]'}]);
+}
+function doDisablePdfTpl(id){
+  if(!isAdmin()){ closeSheet(); toast('仅管理员可停用 PDF 模板'); return; }
+  const i=PDF_TPL.findIndex(x=>x.id===id); if(i<0){ closeSheet(); return; }
+  PDF_TPL.splice(i,1); closeSheet(); render(); toast('已停用该 PDF 模板');
+}
+function graphPage(){
+  return `
+  <div class="flex items-center gap-2 mb-3">
+    <h1 class="text-[18px] font-semibold">流程图</h1>
+    <span class="chip">ECN v1.0.0</span>
+    <div class="flex-1"></div>
+    <button class="btn btn-line" onclick="go('create')">用模板发起</button>
+  </div>
+  <div class="card p-4">${graphBlock(null,false)}</div>`;
+}
+
+/* ============================ 渲染 ============================ */
+function render(){
+  DB.forEach(purgeTrash);
+  sweepSla();
+  const main=$('#main');
+  if(S.route==='detail') main.innerHTML=detailView();
+  else if(S.route==='create') main.innerHTML=createView();
+  else if(S.route==='templates') main.innerHTML=templatesView();
+  else if(S.route==='graph') main.innerHTML=graphPage();
+  else main.innerHTML=listView();
+
+  const todoN=DB.filter(isTodo).length;
+  $('#navTodo').textContent = todoN? todoN : '';
+  $('#mbTodo').textContent = todoN? '('+todoN+')' : '';
+  const draftN=DRAFTS.filter(d=>d.owner===ME.id).length;
+  const dEl=$('#navDraft'); if(dEl) dEl.textContent = draftN? draftN : '';
+  const ccN=DB.filter(x=>isCc(x)&&!isCcRead(x)).length;
+  const cEl=$('#navCc'); if(cEl) cEl.textContent = ccN? ccN : '';
+  const un=unreadNotices();
+  const bell=$('#bellDot');
+  if(bell){ bell.textContent = un>99?'99+':String(un); bell.classList.toggle('hidden', un===0); }
+  // 顶栏身份 + 演示视角切换
+  const p=PEOPLE[ME.id]||{name:ME.id, dept:'', color:'#8F959E'};
+  const nameEl=$('#meName'); if(nameEl) nameEl.textContent=p.name;
+  const deptEl=$('#meDept'); if(deptEl) deptEl.textContent=p.dept;
+  const avEl=$('#meAva');
+  if(avEl){ avEl.textContent=p.name.slice(0,1); avEl.style.background=p.color; avEl.style.color='#fff'; }
+  const sel=$('#whoAmI');
+  if(sel){
+    sel.innerHTML=Object.keys(PEOPLE).map(u=>{
+      const q=PEOPLE[u];
+      const tag=q.left?'（离职）':q.admin?'（管理员）':q.outsider?'（无关人）':'';
+      return `<option value="${u}" ${u===ME.id?'selected':''}>${q.name}${tag}</option>`;
+    }).join('');
+  }
+  const na=$('#navAll'); if(na) na.style.display=isAdmin()?'':'none';
+  if(S.tab==='all' && !isAdmin()) S.tab='todo';
+  /* 导航高亮：列表页看 tab，静态页（create/templates/graph）看 route，避免“点了没反应也没高亮” */
+  const navKey = S.route==='list' ? S.tab : S.route;
+  document.querySelectorAll('[data-nav]').forEach(el=>el.classList.toggle('on', el.dataset.nav===navKey));
+  document.querySelectorAll('[data-mtab]').forEach(el=>el.classList.toggle('on', el.dataset.mtab===navKey));
+  const q=$('#q'); if(q && q.value!==S.q) q.value=S.q;
+  armDraftTimer();
+  syncURL();
+}
+$('#q').addEventListener('input', e=>{ S.q=e.target.value; if(S.route!=='list'){ S.route='list'; } render(); });
+
+render();
+</script>
+</body>
+</html>

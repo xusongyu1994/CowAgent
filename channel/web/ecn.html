@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>工程变更审批 · ECN</title>
+<link rel="stylesheet" href="/assets/css/ecn.css?v={{CACHE_BUST}}">
+</head>
+<body>
+<script>
+  window.COW_WECOM_CONFIGURED = /*{{WECOM_CONFIGURED}}*/ false;
+  window.COW_WECOM_BROWSER = /*{{WECOM_BROWSER}}*/ false;
+  window.COW_WECOM_SSO = "{{WECOM_SSO}}";
+</script>
+
+<div id="boot" class="boot">
+  <div class="spinner"></div>
+  <p>正在加载 ECN 审批…</p>
+</div>
+
+<div id="login" class="login" hidden>
+  <div class="login-card">
+    <h1>工程变更审批</h1>
+    <p class="dim">ECN · 全流程线上审批</p>
+    <form id="loginForm">
+      <input id="loginPassword" type="password" placeholder="控制台访问密码" autocomplete="current-password">
+      <button class="btn btn-pri" type="submit">登录</button>
+      <p id="loginError" class="err" hidden></p>
+    </form>
+  </div>
+</div>
+
+<div id="error" class="boot" hidden>
+  <h2 id="errorTitle">页面打不开</h2>
+  <p id="errorText" class="dim"></p>
+  <button class="btn btn-line" onclick="location.reload()">重试</button>
+</div>
+
+<div id="app" hidden>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">ECN</span>
+      <div>
+        <strong>工程变更审批</strong>
+        <span id="templateMeta" class="dim"></span>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <button id="bell" class="icon-btn" title="通知">🔔<span id="bellCount" class="badge" hidden>0</span><span id="bellTodo" class="badge badge-todo" hidden>0</span></button>
+      <span id="meName" class="dim"></span>
+    </div>
+  </header>
+
+  <div id="banner" class="banner" hidden></div>
+
+  <main id="main">
+    <section id="listView">
+      <div class="toolbar">
+        <nav id="tabs" class="tabs"></nav>
+        <div class="filters">
+          <input id="q" class="inp" placeholder="搜索单号 / 料号 / 品名" autocomplete="off">
+          <select id="st" class="inp">
+            <option value="">全部状态</option>
+            <option value="doing">审批中</option>
+            <option value="approved">已通过</option>
+            <option value="rejected">已拒绝</option>
+            <option value="revoked">已撤销</option>
+          </select>
+          <select id="src" class="inp">
+            <option value="">全部来源</option>
+            <option value="eco">ECO</option>
+            <option value="ecr_new">ECR 新产品</option>
+            <option value="ecr_improve">ECR 改善</option>
+            <option value="ecr_supplier">供应商变更</option>
+          </select>
+          <input id="from" class="inp inp-date" type="date" title="创建日期起">
+          <input id="to" class="inp inp-date" type="date" title="创建日期止">
+          <button id="btnCcAll" class="btn btn-line" hidden>全部已阅</button>
+          <a id="btnTpl" class="btn btn-line" href="/ecn/templates">模板库</a>
+          <button id="btnNew" class="btn btn-pri">＋ 新建变更</button>
+        </div>
+      </div>
+      <div id="rows" class="rows"></div>
+      <div id="pager" class="pager" hidden></div>
+      <div id="empty" class="empty" hidden></div>
+    </section>
+
+    <section id="detailView" hidden></section>
+    <section id="createView" hidden></section>
+    <section id="tplView" hidden></section>
+  </main>
+</div>
+
+<div id="sheetWrap" class="sheet-wrap" hidden>
+  <div class="sheet-mask" onclick="Ecn.closeSheet()"></div>
+  <div class="sheet" role="dialog" aria-modal="true">
+    <header><strong id="sheetTitle"></strong><button class="icon-btn" onclick="Ecn.closeSheet()">✕</button></header>
+    <div id="sheetBody" class="sheet-body"></div>
+    <footer id="sheetFoot"></footer>
+  </div>
+</div>
+
+<div id="toast" class="toast" hidden></div>
+
+<script src="/assets/js/pages/ecn.js?v={{CACHE_BUST}}"></script>
+</body>
+</html>

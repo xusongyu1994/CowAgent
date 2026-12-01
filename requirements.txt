@@ -53,3 +53,6 @@ web.py>=0.76; python_version >= "3.10"
 
 # project excel parsing
 openpyxl
+
+# ECN PDF export（方案 E13：reportlab + 内置 STSong-Light 中文字体）
+reportlab

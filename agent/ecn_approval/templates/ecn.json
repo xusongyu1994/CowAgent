@@ -1,0 +1,1666 @@
+{
+  "schema_version": 2,
+  "id": "ecn",
+  "name": "工程变更申请（ECN）",
+  "version": "1.0.0",
+  "category": "研发 / 工程变更",
+  "icon": "🔄",
+  "summary": "工程变更从申请、可行性评估、客户确认、量试验证到正式切换的完整审批流",
+  "source": {
+    "file": "工程变更流程图-详细版本.xlsx",
+    "sheet": "ECN",
+    "note": "3 阶段 / 8 责任单位 / 36 节点（33 作业 + 3 审批）/ 3 个否决点"
+  },
+  "stages": [
+    {
+      "key": "s1",
+      "seq": 1,
+      "title": "变更可行性评估",
+      "rows": [
+        4,
+        14
+      ]
+    },
+    {
+      "key": "s2",
+      "seq": 2,
+      "title": "变更有效性验证",
+      "rows": [
+        15,
+        22
+      ]
+    },
+    {
+      "key": "s3",
+      "seq": 3,
+      "title": "变更执行",
+      "rows": [
+        23,
+        26
+      ]
+    }
+  ],
+  "lanes": [
+    {
+      "key": "biz",
+      "seq": 1,
+      "title": "商务业务"
+    },
+    {
+      "key": "design",
+      "seq": 2,
+      "title": "研发设计"
+    },
+    {
+      "key": "proj",
+      "seq": 3,
+      "title": "项目"
+    },
+    {
+      "key": "qa",
+      "seq": 4,
+      "title": "质量"
+    },
+    {
+      "key": "purchase",
+      "seq": 5,
+      "title": "商务采购"
+    },
+    {
+      "key": "mfg",
+      "seq": 6,
+      "title": "制造（含打样单位）"
+    },
+    {
+      "key": "tool",
+      "seq": 7,
+      "title": "工模（含委外供应商）"
+    },
+    {
+      "key": "pmc",
+      "seq": 8,
+      "title": "PMC（含仓库）"
+    }
+  ],
+  "members": {
+    "proj_lead": {
+      "userid": "wangjg",
+      "name": "王建国",
+      "title": "项目"
+    },
+    "design_lead": {
+      "userid": "liuxd",
+      "name": "刘旭东",
+      "title": "设计"
+    },
+    "quality_lead": {
+      "userid": "chenjp",
+      "name": "陈建平",
+      "title": "品质"
+    },
+    "purchase_lead": {
+      "userid": "zhaolei",
+      "name": "赵磊",
+      "title": "采购"
+    },
+    "biz_lead": {
+      "userid": "sunyf",
+      "name": "孙一帆",
+      "title": "商务"
+    },
+    "pmc_lead": {
+      "userid": "zhoumin",
+      "name": "周敏",
+      "title": "PMC"
+    },
+    "mfg_lead": {
+      "userid": "hulb",
+      "name": "胡立波",
+      "title": "制造"
+    },
+    "tool_lead": {
+      "userid": "dengwei",
+      "name": "邓伟",
+      "title": "工模"
+    }
+  },
+  "form": {
+    "groups": [
+      {
+        "key": "g_base",
+        "title": "申请信息",
+        "fields": [
+          {
+            "key": "source",
+            "label": "变更来源",
+            "type": "radio",
+            "required": true,
+            "options": [
+              {
+                "value": "eco",
+                "label": "客户要求变更（ECO）"
+              },
+              {
+                "value": "ecr_new",
+                "label": "新产品/料导入变更（ECR）"
+              },
+              {
+                "value": "ecr_improve",
+                "label": "量产段 / 内部改进变更（ECR）"
+              },
+              {
+                "value": "ecr_supplier",
+                "label": "供应商提出变更（ECR）"
+              }
+            ],
+            "help": "4 类来源对应 3 个入口：客户 ECO 走商务（s_eco）；新品导入与量产改良共用内部 ECR 入口（s_ecr_int，项目经理承接）；供应商 ECR 走采购（s_ecr_sup）"
+          },
+          {
+            "key": "ecn_no",
+            "label": "变更单号",
+            "type": "text",
+            "required": true,
+            "placeholder": "ECO / ECR 编号，由来源方提供"
+          },
+          {
+            "key": "partner",
+            "label": "客户 / 供应商",
+            "type": "text",
+            "required": false,
+            "placeholder": "选填"
+          },
+          {
+            "key": "part_no",
+            "label": "产品料号",
+            "type": "text",
+            "required": true,
+            "placeholder": "受变更影响的料号"
+          },
+          {
+            "key": "part_name",
+            "label": "品名 / 规格",
+            "type": "text",
+            "required": false
+          },
+          {
+            "key": "change_kind",
+            "label": "变更类别",
+            "type": "multiselect",
+            "required": true,
+            "options": [
+              {
+                "value": "design",
+                "label": "设计"
+              },
+              {
+                "value": "process",
+                "label": "工艺"
+              },
+              {
+                "value": "material",
+                "label": "物料"
+              },
+              {
+                "value": "doc",
+                "label": "文件"
+              },
+              {
+                "value": "software",
+                "label": "软件 / 固件"
+              }
+            ]
+          },
+          {
+            "key": "expect_date",
+            "label": "期望生效日期",
+            "type": "date",
+            "required": true
+          }
+        ]
+      },
+      {
+        "key": "g_content",
+        "title": "变更内容",
+        "fields": [
+          {
+            "key": "before",
+            "label": "变更前",
+            "type": "textarea",
+            "required": true,
+            "rows": 3,
+            "placeholder": "现状描述，建议附对比图"
+          },
+          {
+            "key": "after",
+            "label": "变更后",
+            "type": "textarea",
+            "required": true,
+            "rows": 3,
+            "placeholder": "变更后描述，突出与变更前的差异"
+          },
+          {
+            "key": "reason",
+            "label": "变更原因",
+            "type": "textarea",
+            "required": true,
+            "rows": 2
+          },
+          {
+            "key": "impact",
+            "label": "影响范围",
+            "type": "checkbox",
+            "required": true,
+            "options": [
+              {
+                "value": "mold",
+                "label": "模具"
+              },
+              {
+                "value": "fixture",
+                "label": "夹治具"
+              },
+              {
+                "value": "gauge",
+                "label": "检具"
+              },
+              {
+                "value": "doc",
+                "label": "作业 / 检验文件"
+              },
+              {
+                "value": "material",
+                "label": "物料（在库 / 在制 / 在途）"
+              },
+              {
+                "value": "software",
+                "label": "软件 / 固件"
+              }
+            ],
+            "help": "勾选后，对应的并行评估节点会自动带出；未勾选的评估节点将标记「不适用」跳过"
+          },
+          {
+            "key": "attach_before",
+            "label": "变更前后对比资料",
+            "type": "attachment",
+            "required": false,
+            "help": "图纸 / 照片 / 规格书，单个 ≤ 50MB"
+          }
+        ]
+      },
+      {
+        "key": "g_eval",
+        "title": "可行性评估",
+        "fields": [
+          {
+            "key": "feasible",
+            "label": "评估结论",
+            "type": "radio",
+            "required": true,
+            "options": [
+              {
+                "value": "yes",
+                "label": "可行"
+              },
+              {
+                "value": "no",
+                "label": "不可行"
+              }
+            ],
+            "edit_at": [
+              "ap1"
+            ]
+          },
+          {
+            "key": "risk_level",
+            "label": "风险等级",
+            "type": "select",
+            "required": true,
+            "options": [
+              {
+                "value": "low",
+                "label": "低"
+              },
+              {
+                "value": "mid",
+                "label": "中"
+              },
+              {
+                "value": "high",
+                "label": "高"
+              }
+            ],
+            "edit_at": [
+              "ap1"
+            ]
+          },
+          {
+            "key": "risk_action",
+            "label": "风险控制对策",
+            "type": "textarea",
+            "required": false,
+            "rows": 2,
+            "edit_at": [
+              "ap1"
+            ],
+            "help": "高风险时必须填写；适宜时以 PFMEA 作为风险识别工具"
+          },
+          {
+            "key": "fmea",
+            "label": "PFMEA / 风险分析",
+            "type": "attachment",
+            "required": false,
+            "edit_at": [
+              "ap1"
+            ]
+          },
+          {
+            "key": "mat_table",
+            "label": "受影响物料",
+            "type": "table",
+            "required": true,
+            "edit_at": [
+              "n_mat"
+            ],
+            "columns": [
+              {
+                "key": "kind",
+                "label": "类别",
+                "type": "text"
+              },
+              {
+                "key": "part_no",
+                "label": "料号",
+                "type": "text"
+              },
+              {
+                "key": "qty",
+                "label": "数量",
+                "type": "number"
+              },
+              {
+                "key": "stock",
+                "label": "在库",
+                "type": "number"
+              },
+              {
+                "key": "wip",
+                "label": "在制",
+                "type": "number"
+              },
+              {
+                "key": "transit",
+                "label": "在途",
+                "type": "number"
+              },
+              {
+                "key": "disposal",
+                "label": "处置方式",
+                "type": "select",
+                "options": [
+                  "沿用",
+                  "返工",
+                  "报废",
+                  "退回供应商"
+                ]
+              }
+            ]
+          },
+          {
+            "key": "cost_table",
+            "label": "费用评估",
+            "type": "table",
+            "required": true,
+            "edit_at": [
+              "n_cost"
+            ],
+            "columns": [
+              {
+                "key": "item",
+                "label": "费用项",
+                "type": "text"
+              },
+              {
+                "key": "amount",
+                "label": "金额",
+                "type": "money"
+              },
+              {
+                "key": "bearer",
+                "label": "承担方",
+                "type": "select",
+                "options": [
+                  "客户",
+                  "供应商",
+                  "公司内部"
+                ]
+              }
+            ]
+          },
+          {
+            "key": "level",
+            "label": "变更等级",
+            "type": "radio",
+            "required": true,
+            "edit_at": [
+              "n_level"
+            ],
+            "options": [
+              {
+                "value": "natural",
+                "label": "自然切换：旧版用完再切，切新版后不得回退"
+              },
+              {
+                "value": "immediate",
+                "label": "立即切换：生效日起用新版，已生产/在途不返工"
+              },
+              {
+                "value": "recall",
+                "label": "召回与返工：在售/在途/库存/在制按新版返工"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "key": "g_verify",
+        "title": "验证结论",
+        "fields": [
+          {
+            "key": "trial_qty",
+            "label": "量试数量",
+            "type": "number",
+            "required": true,
+            "edit_at": [
+              "n_trial"
+            ]
+          },
+          {
+            "key": "trial_result",
+            "label": "量试结论",
+            "type": "radio",
+            "required": true,
+            "edit_at": [
+              "ap3"
+            ],
+            "options": [
+              {
+                "value": "pass",
+                "label": "合格，可导入"
+              },
+              {
+                "value": "ng",
+                "label": "NG，需再评审后重新量试"
+              }
+            ],
+            "help": "判 NG 时流程退回「变更说明会」，不终止"
+          },
+          {
+            "key": "trial_report",
+            "label": "量试报告 / 检验记录",
+            "type": "attachment",
+            "required": false,
+            "edit_at": [
+              "n_check",
+              "ap3"
+            ]
+          },
+          {
+            "key": "cust_result",
+            "label": "客户确认结果",
+            "type": "radio",
+            "required": false,
+            "edit_at": [
+              "ap2"
+            ],
+            "options": [
+              {
+                "value": "agree",
+                "label": "同意变更"
+              },
+              {
+                "value": "disagree",
+                "label": "不同意（终止）"
+              },
+              {
+                "value": "na",
+                "label": "无需客户确认"
+              }
+            ]
+          },
+          {
+            "key": "cust_reply",
+            "label": "客户回执 / PCN 回复",
+            "type": "attachment",
+            "required": false,
+            "edit_at": [
+              "n_cust",
+              "ap2"
+            ]
+          }
+        ]
+      },
+      {
+        "key": "g_exec",
+        "title": "执行与结案",
+        "fields": [
+          {
+            "key": "switch_date",
+            "label": "变更切换时间",
+            "type": "date",
+            "required": true,
+            "edit_at": [
+              "n_pmc_mat"
+            ]
+          },
+          {
+            "key": "first_wo",
+            "label": "首批工令",
+            "type": "text",
+            "required": true,
+            "edit_at": [
+              "n_pmc_mat",
+              "n_switch"
+            ]
+          },
+          {
+            "key": "trace_info",
+            "label": "追溯信息（首批栈板号等）",
+            "type": "text",
+            "required": true,
+            "edit_at": [
+              "n_qc"
+            ]
+          },
+          {
+            "key": "close_note",
+            "label": "结案说明",
+            "type": "textarea",
+            "required": true,
+            "rows": 2,
+            "edit_at": [
+              "n_close"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "nodes": [
+    {
+      "key": "apply",
+      "type": "start",
+      "title": "发起工程变更申请",
+      "stage": "s1",
+      "lane": "proj",
+      "row": 4,
+      "assignee": {
+        "type": "starter"
+      },
+      "instr": "变更来源由谁承接：客户 ECO → 商务；供应商 ECR → 采购；内部 ECR → 项目 / 责任部门。填写变更前后对比与影响范围。",
+      "outputs": [
+        "《工程变更申请单》"
+      ]
+    },
+    {
+      "key": "sw_source",
+      "type": "condition",
+      "title": "按变更来源分流",
+      "stage": "s1",
+      "lane": "proj",
+      "row": 4,
+      "branches": [
+        {
+          "when": "source == 'eco'",
+          "to": "s_eco",
+          "label": "客户 ECO"
+        },
+        {
+          "when": "source == 'ecr_new'",
+          "to": "s_ecr_int",
+          "label": "新品导入 ECR"
+        },
+        {
+          "when": "source == 'ecr_improve'",
+          "to": "s_ecr_int",
+          "label": "量产/内部改进 ECR"
+        },
+        {
+          "when": "source == 'ecr_supplier'",
+          "to": "s_ecr_sup",
+          "label": "供应商 ECR"
+        }
+      ]
+    },
+    {
+      "key": "s_eco",
+      "type": "handle",
+      "title": "接收客户变更指令 ECO",
+      "stage": "s1",
+      "lane": "biz",
+      "row": 5,
+      "assignee": {
+        "type": "user",
+        "users": [
+          "biz_lead"
+        ]
+      },
+      "sla_hours": 8,
+      "instr": "承接客户变更指令，核对 ECO 单号、变更前后内容与期望日期，内部传递。",
+      "outputs": [
+        "ECO 原件",
+        "客户变更要求确认"
+      ]
+    },
+    {
+      "key": "s_ecr_int",
+      "type": "handle",
+      "title": "接收内部变更需求 ECR",
+      "stage": "s1",
+      "lane": "proj",
+      "row": 5,
+      "assignee": {
+        "type": "user",
+        "users": [
+          "proj_lead"
+        ]
+      },
+      "sla_hours": 8,
+      "instr": "承接内部（量产段 / 新产品导入 / 内部改进）变更申请，登记提出部门与需求背景。",
+      "outputs": [
+        "ECR 申请记录"
+      ]
+    },
+    {
+      "key": "s_ecr_sup",
+      "type": "handle",
+      "title": "接收供应商变更请求 ECR",
+      "stage": "s1",
+      "lane": "purchase",
+      "row": 5,
+      "assignee": {
+        "type": "user",
+        "users": [
+          "purchase_lead"
+        ]
+      },
+      "sla_hours": 8,
+      "instr": "承接供应商主动提出的变更（材料 / 工艺 / 产地等），核对供应商 ECR 与影响范围。",
+      "outputs": [
+        "供应商 ECR",
+        "来料影响初判"
+      ]
+    },
+    {
+      "key": "n_group",
+      "type": "handle",
+      "title": "组建评估小组 · 编制 ECN 编号",
+      "stage": "s1",
+      "lane": "proj",
+      "row": 6,
+      "assignee": {
+        "type": "user",
+        "users": [
+          "proj_lead"
+        ]
+      },
+      "sla_hours": 8,
+      "instr": "按变更复杂程度与影响范围确定参与评审单位，组建跨部门评估小组；编制管制编号以保证可追溯。",
+      "outputs": [
+        "评估小组名单",
+        "ECN 管制编号"
+      ],
+      "cc": [
+        "design_lead",
+        "quality_lead",
+        "purchase_lead"
+      ],
+      "fields": {
+        "ecn_no": {
+          "mode": "editable",
+          "required": true
+        }
+      }
+    },
+    {
+      "key": "n_apply_doc",
+      "type": "handle",
+      "title": "书面提出变更评估需求",
+      "stage": "s1",
+      "lane": "proj",
+      "row": 7,
+      "assignee": {
+        "type": "user",
+        "users": [
+          "proj_lead"
+        ]
+      },
+      "sla_hours": 8,
+      "instr": "以书面形式详细记录变更申请内容（突出变更前后对比），通过 ERP / 会议 / 书面会签分发周知至评审单位。",
+      "outputs": [
+        "《工程变更评估表》"
+      ],
+      "cc": [
+        "biz_lead",
+        "purchase_lead"
+      ],
+      "requires": [
+        "attachment"
+      ]
+    },
+    {
+      "key": "n_risk",
+      "type": "handle",
+      "title": "变更可行性与风险评估",
+      "stage": "s1",
+      "lane": "design",
+      "row": 8,
+      "assignee": {
+        "type": "user",
+        "users": [
+          "design_lead"
+        ]
+      },
+      "sla_hours": 24,
+      "instr": "工艺主导，协同质量、设计、制造、采购、商务 PMC 进行风险识别，适宜时使用 PFMEA。",
+      "outputs": [
+        "风险清单 / PFMEA"
+      ],
+      "requires": [
+        "attachment"
+      ]
+    },
+    {
+      "key": "ap1",
+      "type": "approval",
+      "title": "变更是否可行且风险可控？",
+      "stage": "s1",
+      "lane": "proj",
+      "row": 9,
+      "assignee": {
+        "type": "user",
+        "users": [
+          "proj_lead",
+          "design_lead",
+          "quality_lead"
+        ]
+      },
+      "policy": "all",
+      "policy_label": "会签（三人全部同意）",
+      "sla_hours": 24,
+      "instr": "基于可行性评审与风险分析作出结论；高风险仍需导入时，必须给出风险控制对策并随变更落地。",
+      "outputs": [
+        "可行性结论",
+        "风险对策"
+      ],
+      "reject": {
+        "action": "terminate",
+        "reason_required": true,
+        "cc": [
+          "biz_lead",
+          "purchase_lead"
+        ]
+      }
+    },
+    {
+      "key": "n_mat",
+      "type": "handle",
+      "title": "受影响物料统计与处置检讨",
+      "stage": "s1",
+      "lane": "pmc",
+      "row": 10,
+      "assignee": {
+        "type": "user",
+        "users": [
+          "pmc_lead"
+        ]
+      },
+      "sla_hours": 24,
+      "instr": "统计所有在库、在制、在途的物料 / 半成品 / 成品；检讨处置方式，作为正式切换时的处理依据。",
+      "outputs": [
+        "受影响物料清单",
+        "处置方式建议"
+      ],
+      "requires": [
+        "form:mat_table"
+      ]
+    },
+    {
+      "key": "n_mold",
+      "type": "handle",
+      "title": "受影响模具评估",
+      "stage": "s1",
+      "lane": "design",
+      "row": 11,
+      "assignee": {
+        "type": "user",
+        "users": [
+          "design_lead"
+        ]
+      },
+      "sla_hours": 16,
+      "instr": "评审核具是否受变更影响；受影响时提出修改意见与工期。",
+      "outputs": [
+        "模具修改意见"
+      ],
+      "skip_when": "impact 不含 mold"
+    },
+    {
+      "key": "n_fix",
+      "type": "handle",
+      "title": "受影响夹治具评估",
+      "stage": "s1",
+      "lane": "proj",
+      "row": 11,
+      "assignee": {
+        "type": "user",
+        "users": [
+          "proj_lead"
+        ]
+      },
+      "sla_hours": 16,
+      "instr": "评审夹治具是否受变更影响；受影响时提出修改意见。",
+      "outputs": [
+        "夹治具修改意见"
+      ],
+      "skip_when": "impact 不含 fixture"
+    },
+    {
+      "key": "n_gauge",
+      "type": "handle",
+      "title": "受影响检具评估",
+      "stage": "s1",
+      "lane": "qa",
+      "row": 11,
+      "assignee": {
+        "type": "user",
+        "users": [
+          "quality_lead"
+        ]
+      },
+      "sla_hours": 16,
+      "instr": "评审检具是否受变更影响；受影响时提出修改意见。",
+      "outputs": [
+        "检具修改意见"
+      ],
+      "skip_when": "impact 不含 gauge"
+    },
+    {
+      "key": "n_doc",
+      "type": "handle",
+      "title": "受影响文件评估",
+      "stage": "s1",
+      "lane": "proj",
+      "row": 12,
+      "assignee": {
+        "type": "user",
+        "users": [
+          "proj_lead",
+          "quality_lead"
+        ]
+      },
+      "sla_hours": 16,
+      "instr": "评审蓝图、BOM、PFMEA、QCP、SOP、SIP 等文件是否受影响；受影响时提出修订。",
+      "outputs": [
+        "文件修订清单"
+      ]
+    },
+    {
+      "key": "n_cost",
+      "type": "handle",
+      "title": "费用评估",
+      "stage": "s1",
+      "lane": "proj",
+      "row": 13,
+      "assignee": {
+        "type": "user",
+        "users": [
+          "proj_lead"
+        ]
+      },
+      "sla_hours": 16,
+      "instr": "涉及修模、返工、报废等硬性费用时评估金额，作为与客户 / 供应商磋商及费用转嫁的依据。",
+      "outputs": [
+        "费用明细",
+        "费用承担方建议"
+      ],
+      "requires": [
+        "form:cost_table"
+      ]
+    },
+    {
+      "key": "n_level",
+      "type": "handle",
+      "title": "确定变更等级",
+      "stage": "s1",
+      "lane": "proj",
+      "row": 14,
+      "assignee": {
+        "type": "user",
+        "users": [
+          "proj_lead"
+        ]
+      },
+      "sla_hours": 8,
+      "instr": "遵客户要求或内部评审结论确定等级：自然切换 / 立即切换 / 召回与返工。等级决定后续物料处置与切换方式。",
+      "outputs": [
+        "变更等级结论"
+      ],
+      "requires": [
+        "form:level"
+      ],
+      "cc": [
+        "pmc_lead",
+        "mfg_lead"
+      ]
+    },
+    {
+      "key": "n_cust",
+      "type": "handle",
+      "title": "客户沟通（内容 / 费用 / 等级）",
+      "stage": "s2",
+      "lane": "biz",
+      "row": 15,
+      "assignee": {
+        "type": "starter_pick",
+        "label": "客户对接人"
+      },
+      "sla_hours": 48,
+      "instr": "变更可能影响最终产品符合性时，与客户充分沟通；必要时取得客户书面授权后方可实施。对接人不必是商务，可在发起时指定。",
+      "outputs": [
+        "《PCN 产品变更申请单》",
+        "客户回执"
+      ],
+      "deliverables": [
+        {
+          "key": "pcn_file",
+          "label": "《PCN 产品变更申请单》"
+        }
+      ]
+    },
+    {
+      "key": "ap2",
+      "type": "approval",
+      "title": "客户是否同意变更？",
+      "stage": "s2",
+      "lane": "biz",
+      "row": 15,
+      "assignee": {
+        "type": "starter_pick",
+        "label": "客户对接人"
+      },
+      "policy": "any",
+      "policy_label": "或签（客户对接人判定）",
+      "sla_hours": 24,
+      "instr": "以客户回执为准。客户不同意 → 退回「客户沟通」补充意见后重判；无需客户确认的（纯内部 / 文件类）直接同意。",
+      "outputs": [
+        "客户回执 / PCN 回复"
+      ],
+      "reject": {
+        "action": "return_to",
+        "target": "n_cust",
+        "reason_required": true,
+        "cc": [
+          "proj_lead",
+          "quality_lead"
+        ]
+      }
+    },
+    {
+      "key": "n_brief",
+      "type": "handle",
+      "title": "召开变更说明会 · 量试需求说明",
+      "stage": "s2",
+      "lane": "proj",
+      "row": 16,
+      "assignee": {
+        "type": "user",
+        "users": [
+          "proj_lead"
+        ]
+      },
+      "sla_hours": 24,
+      "instr": "量试前召开说明会，明确量试目的、数量、判定标准与各单位的准备工作；纯文件类变更可不量试（在表单注明）。",
+      "outputs": [
+        "量试说明《会议记录》"
+      ],
+      "deliverables": [
+        {
+          "key": "brief_file",
+          "label": "量试说明《会议记录》"
+        }
+      ],
+      "cc": [
+        "design_lead",
+        "quality_lead",
+        "mfg_lead",
+        "pmc_lead",
+        "purchase_lead"
+      ]
+    },
+    {
+      "key": "n_upd_mold",
+      "type": "handle",
+      "title": "受影响模具更新",
+      "stage": "s2",
+      "lane": "design",
+      "row": 17,
+      "assignee": {
+        "type": "user",
+        "users": [
+          "design_lead",
+          "tool_lead"
+        ]
+      },
+      "sla_hours": 72,
+      "instr": "量试前完成模具修改、试模与验收，输出更新后的模具状态。",
+      "outputs": [
+        "更新后的模具",
+        "试模报告"
+      ],
+      "skip_when": "impact 不含 mold"
+    },
+    {
+      "key": "n_upd_fix",
+      "type": "handle",
+      "title": "夹治具与作业指导文件更新",
+      "stage": "s2",
+      "lane": "proj",
+      "row": 17,
+      "assignee": {
+        "type": "user",
+        "users": [
+          "proj_lead"
+        ]
+      },
+      "sla_hours": 72,
+      "instr": "量试前完成夹治具更新与 SOP 等作业文件发布。",
+      "outputs": [
+        "更新后的夹治具",
+        "作业文件"
+      ],
+      "skip_when": "impact 不含 fixture 且 impact 不含 doc"
+    },
+    {
+      "key": "n_upd_gauge",
+      "type": "handle",
+      "title": "检具与检验指导文件更新",
+      "stage": "s2",
+      "lane": "qa",
+      "row": 17,
+      "assignee": {
+        "type": "user",
+        "users": [
+          "quality_lead"
+        ]
+      },
+      "sla_hours": 72,
+      "instr": "量试前完成检具更新与 SIP 等检验文件发布。",
+      "outputs": [
+        "更新后的检具",
+        "检验指导文件"
+      ],
+      "skip_when": "impact 不含 gauge 且 impact 不含 doc"
+    },
+    {
+      "key": "n_upd_sup",
+      "type": "handle",
+      "title": "供应商变更跟踪与量试物料采购",
+      "stage": "s2",
+      "lane": "purchase",
+      "row": 17,
+      "assignee": {
+        "type": "user",
+        "users": [
+          "purchase_lead"
+        ]
+      },
+      "sla_hours": 72,
+      "instr": "跟踪供应商处变更执行，完成受影响物料的量试采购并确认到料。",
+      "outputs": [
+        "供应商变更确认",
+        "量试物料到料记录"
+      ],
+      "deliverables": [
+        {
+          "key": "sup_old_result",
+          "label": "旧版物料处置结果"
+        }
+      ],
+      "skip_when": "impact 不含 material"
+    },
+    {
+      "key": "n_follow",
+      "type": "handle",
+      "title": "跟进更改事项完成",
+      "stage": "s2",
+      "lane": "proj",
+      "row": 18,
+      "assignee": {
+        "type": "user",
+        "users": [
+          "proj_lead"
+        ]
+      },
+      "sla_hours": 16,
+      "instr": "逐一跟进受变更影响的软硬件更新执行状况，确保量试前全部完成（必要时输出追踪表）。",
+      "outputs": [
+        "更改事项追踪表"
+      ],
+      "requires": [
+        "attachment"
+      ]
+    },
+    {
+      "key": "n_wo",
+      "type": "handle",
+      "title": "排配量试生产工令",
+      "stage": "s2",
+      "lane": "pmc",
+      "row": 19,
+      "assignee": {
+        "type": "user",
+        "users": [
+          "pmc_lead"
+        ]
+      },
+      "sla_hours": 8,
+      "instr": "按量试数量排配工令，明确生产日期与物料齐套状况。",
+      "outputs": [
+        "量试生产工令"
+      ],
+      "deliverables": [
+        {
+          "key": "trial_wo",
+          "label": "量试生产工令"
+        }
+      ]
+    },
+    {
+      "key": "n_trial",
+      "type": "handle",
+      "title": "执行量试生产",
+      "stage": "s2",
+      "lane": "mfg",
+      "row": 20,
+      "assignee": {
+        "type": "user",
+        "users": [
+          "mfg_lead"
+        ]
+      },
+      "sla_hours": 48,
+      "instr": "按工令执行量试生产；生产前通知项目与品质责任工程师到场跟进。",
+      "outputs": [
+        "量试生产记录"
+      ],
+      "requires": [
+        "form:trial_qty"
+      ]
+    },
+    {
+      "key": "n_check",
+      "type": "handle",
+      "title": "变更实施检查 · 量试品质追踪",
+      "stage": "s2",
+      "lane": "qa",
+      "row": 21,
+      "assignee": {
+        "type": "user",
+        "users": [
+          "quality_lead"
+        ]
+      },
+      "sla_hours": 24,
+      "instr": "对变更实施内容进行稽查，追踪验证量试产品品质，确定影响程度并出具量试报告。",
+      "outputs": [
+        "制程检验记录",
+        "量试报告"
+      ],
+      "requires": [
+        "attachment"
+      ]
+    },
+    {
+      "key": "ap3",
+      "type": "approval",
+      "title": "量试是否合格？",
+      "stage": "s2",
+      "lane": "qa",
+      "row": 21,
+      "assignee": {
+        "type": "user",
+        "users": [
+          "quality_lead"
+        ]
+      },
+      "policy": "any",
+      "policy_label": "或签（品质主管判定）",
+      "sla_hours": 24,
+      "instr": "基于量试结果判定是否可正式导入。判 NG 时必须说明原因与再评审要求。",
+      "outputs": [
+        "量试结论"
+      ],
+      "reject": {
+        "action": "return_to",
+        "target": "n_brief",
+        "targets": [
+          "n_brief",
+          "n_risk"
+        ],
+        "reason_required": true,
+        "cc": [
+          "proj_lead",
+          "mfg_lead"
+        ]
+      }
+    },
+    {
+      "key": "n_sample",
+      "type": "handle",
+      "title": "送样客户确认",
+      "stage": "s2",
+      "lane": "biz",
+      "row": 22,
+      "assignee": {
+        "type": "user",
+        "users": [
+          "biz_lead"
+        ]
+      },
+      "sla_hours": 72,
+      "instr": "必要时将量试结果与样品提交客户确认，取得客户承认后方可发布 ECN。",
+      "outputs": [
+        "客户确认结果"
+      ],
+      "optional": true
+    },
+    {
+      "key": "n_ecn",
+      "type": "handle",
+      "title": "发布正式工程变更通知 ECN",
+      "stage": "s3",
+      "lane": "proj",
+      "row": 23,
+      "assignee": {
+        "type": "user",
+        "users": [
+          "proj_lead"
+        ]
+      },
+      "sla_hours": 8,
+      "instr": "量试验证可行且客户承认后，由项目发布正式 ECN（含编号）至相关部门，指示正式切入。",
+      "outputs": [
+        "《ECN》正式通知"
+      ],
+      "deliverables": [
+        {
+          "key": "ecn_file",
+          "label": "《ECN》文件"
+        },
+        {
+          "key": "ecn_date",
+          "label": "ECN 发布日期"
+        }
+      ],
+      "requires": [
+        "attachment"
+      ],
+      "cc": [
+        "biz_lead",
+        "design_lead",
+        "quality_lead",
+        "purchase_lead",
+        "mfg_lead",
+        "tool_lead",
+        "pmc_lead"
+      ]
+    },
+    {
+      "key": "n_sup_mat",
+      "type": "handle",
+      "title": "供应商处物料处理与新料采购",
+      "stage": "s3",
+      "lane": "purchase",
+      "row": 24,
+      "assignee": {
+        "type": "user",
+        "users": [
+          "purchase_lead"
+        ]
+      },
+      "sla_hours": 48,
+      "instr": "协助处理供应商处旧版物料（退换 / 报废 / 用完为止），并按新版本采购。",
+      "outputs": [
+        "旧版物料处置结果",
+        "新料采购订单"
+      ],
+      "deliverables": [
+        {
+          "key": "sup_old_result",
+          "label": "旧版物料处置结果"
+        }
+      ],
+      "skip_when": "impact 不含 material"
+    },
+    {
+      "key": "n_pmc_mat",
+      "type": "handle",
+      "title": "物料处理与切换时间确定",
+      "stage": "s3",
+      "lane": "pmc",
+      "row": 24,
+      "assignee": {
+        "type": "user",
+        "users": [
+          "pmc_lead"
+        ]
+      },
+      "sla_hours": 24,
+      "instr": "按变更等级主导受影响物料处理；先期预估切换时间、后期给出准确切换时间，并排配首批切换工令。",
+      "outputs": [
+        "物料处置结果",
+        "切换工令",
+        "切换时间"
+      ],
+      "deliverables": [
+        {
+          "key": "old_mat_result",
+          "label": "物料处置结果"
+        },
+        {
+          "key": "switch_result",
+          "label": "切换工令"
+        }
+      ],
+      "requires": [
+        "form:switch_date"
+      ]
+    },
+    {
+      "key": "n_switch",
+      "type": "handle",
+      "title": "在线执行切换",
+      "stage": "s3",
+      "lane": "mfg",
+      "row": 25,
+      "assignee": {
+        "type": "user",
+        "users": [
+          "mfg_lead"
+        ]
+      },
+      "sla_hours": 24,
+      "instr": "按 PMC 排配的工令执行切换；切换时知会品质部进行追踪验证。",
+      "outputs": [
+        "切换实施记录",
+        "首批工令"
+      ],
+      "deliverables": [
+        {
+          "key": "first_wo",
+          "label": "首批工令"
+        }
+      ]
+    },
+    {
+      "key": "n_qc",
+      "type": "handle",
+      "title": "切换品质管理与追溯记录",
+      "stage": "s3",
+      "lane": "qa",
+      "row": 26,
+      "assignee": {
+        "type": "user",
+        "users": [
+          "quality_lead"
+        ]
+      },
+      "sla_hours": 24,
+      "instr": "随线追踪验证切换执行，记录可追溯信息（首批工令、首批栈板号等）。",
+      "outputs": [
+        "制程检验记录",
+        "追溯信息"
+      ],
+      "requires": [
+        "form:trace_info"
+      ]
+    },
+    {
+      "key": "n_close",
+      "type": "handle",
+      "title": "变更执行追踪至结案",
+      "stage": "s3",
+      "lane": "proj",
+      "row": 26,
+      "assignee": {
+        "type": "user",
+        "users": [
+          "proj_lead"
+        ]
+      },
+      "sla_hours": 72,
+      "instr": "完整追踪至变更被彻底有效实施、且客户接收无投诉，填写结案说明。",
+      "outputs": [
+        "《工程变更追踪表》"
+      ],
+      "requires": [
+        "form:close_note"
+      ],
+      "cc": [
+        "biz_lead",
+        "quality_lead",
+        "pmc_lead"
+      ]
+    },
+    {
+      "key": "end",
+      "type": "end",
+      "title": "流程结束",
+      "stage": "s3",
+      "lane": "proj",
+      "row": 26
+    }
+  ],
+  "edges": [
+    {
+      "from": "apply",
+      "to": "sw_source"
+    },
+    {
+      "from": "sw_source",
+      "to": "s_eco",
+      "label": "客户 ECO",
+      "when": "source == 'eco'"
+    },
+    {
+      "from": "sw_source",
+      "to": "s_ecr_int",
+      "label": "内部 ECR",
+      "when": "source == 'ecr_internal'"
+    },
+    {
+      "from": "sw_source",
+      "to": "s_ecr_sup",
+      "label": "供应商 ECR",
+      "when": "source == 'ecr_supplier'"
+    },
+    {
+      "from": "s_eco",
+      "to": "n_group"
+    },
+    {
+      "from": "s_ecr_int",
+      "to": "n_group"
+    },
+    {
+      "from": "s_ecr_sup",
+      "to": "n_group"
+    },
+    {
+      "from": "n_group",
+      "to": "n_apply_doc"
+    },
+    {
+      "from": "n_apply_doc",
+      "to": "n_risk"
+    },
+    {
+      "from": "n_risk",
+      "to": "ap1"
+    },
+    {
+      "from": "ap1",
+      "to": "n_mat",
+      "label": "同意"
+    },
+    {
+      "from": "n_mat",
+      "to": "n_mold"
+    },
+    {
+      "from": "n_mat",
+      "to": "n_fix"
+    },
+    {
+      "from": "n_mat",
+      "to": "n_gauge"
+    },
+    {
+      "from": "n_mold",
+      "to": "n_doc"
+    },
+    {
+      "from": "n_fix",
+      "to": "n_doc"
+    },
+    {
+      "from": "n_gauge",
+      "to": "n_doc"
+    },
+    {
+      "from": "n_doc",
+      "to": "n_cost"
+    },
+    {
+      "from": "n_cost",
+      "to": "n_level"
+    },
+    {
+      "from": "n_level",
+      "to": "n_cust"
+    },
+    {
+      "from": "n_cust",
+      "to": "ap2"
+    },
+    {
+      "from": "ap2",
+      "to": "n_brief",
+      "label": "同意"
+    },
+    {
+      "from": "ap2",
+      "to": "n_cust",
+      "label": "客户不同意",
+      "on": "reject"
+    },
+    {
+      "from": "n_brief",
+      "to": "n_upd_mold"
+    },
+    {
+      "from": "n_brief",
+      "to": "n_upd_fix"
+    },
+    {
+      "from": "n_brief",
+      "to": "n_upd_gauge"
+    },
+    {
+      "from": "n_brief",
+      "to": "n_upd_sup"
+    },
+    {
+      "from": "n_upd_mold",
+      "to": "n_follow"
+    },
+    {
+      "from": "n_upd_fix",
+      "to": "n_follow"
+    },
+    {
+      "from": "n_upd_gauge",
+      "to": "n_follow"
+    },
+    {
+      "from": "n_upd_sup",
+      "to": "n_follow"
+    },
+    {
+      "from": "n_follow",
+      "to": "n_wo"
+    },
+    {
+      "from": "n_wo",
+      "to": "n_trial"
+    },
+    {
+      "from": "n_trial",
+      "to": "n_check"
+    },
+    {
+      "from": "n_check",
+      "to": "ap3"
+    },
+    {
+      "from": "ap3",
+      "to": "n_sample",
+      "label": "同意"
+    },
+    {
+      "from": "ap3",
+      "to": "n_brief",
+      "label": "NG 退回",
+      "on": "reject"
+    },
+    {
+      "from": "n_sample",
+      "to": "n_ecn"
+    },
+    {
+      "from": "n_ecn",
+      "to": "n_sup_mat"
+    },
+    {
+      "from": "n_sup_mat",
+      "to": "n_pmc_mat"
+    },
+    {
+      "from": "n_pmc_mat",
+      "to": "n_switch"
+    },
+    {
+      "from": "n_switch",
+      "to": "n_qc"
+    },
+    {
+      "from": "n_qc",
+      "to": "n_close"
+    },
+    {
+      "from": "n_close",
+      "to": "end"
+    }
+  ],
+  "start": {
+    "node": "apply",
+    "source_field": "source",
+    "title_template": "ECN变更 · {{part_no}}",
+    "number_rule": "ECN-{YYYYMMDD}-{seq:03d}",
+    "sla_editable_by": "starter",
+    "sla_edit_mode": "multiplier_and_per_node",
+    "starter_pick_fields": [
+      "customer_contact"
+    ]
+  }
+}

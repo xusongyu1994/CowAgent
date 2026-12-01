@@ -66,5 +66,10 @@
   "mcp_tool_retrieval_threshold": 20,
   "mcp_tool_retrieval_top_k": 10,
   "wecom_public_base": "",
-  "wecom_open_pages": {"kanban": "金蝶看板", "analysis": "数据分析", "collab": "线上协作流程"}
+  "wecom_open_pages": {
+    "kanban": "金蝶看板",
+    "analysis": "数据分析",
+    "collab": "线上协作流程",
+    "ecn": "工程变更审批"
+  }
 }
