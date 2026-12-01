@@ -2449,10 +2449,10 @@ class AgentStreamExecutor:
             if not is_permissions_enabled():
                 return False
 
-            # memory_search：用户没有任何知识库权限时拦截
-            if tool_name == 'memory_search':
-                allowed, _ = check_knowledge_permission(user_id)
-                return not allowed
+            # memory_search 不在这里整轮拦截：它同时检索长期记忆和知识库，
+            # 整体拒绝会让未授权用户连正常对话都用不了（企微里表现为机器人
+            # 只会回「您没有访问知识库的权限」）。知识库片段改为在
+            # MemorySearchTool 结果层按文件夹过滤，记忆检索照常可用。
 
             # 文件系统工具（ls, read, write, edit, cat, cp, mv, grep, send, memory_get, vision 等）访问 knowledge/ 路径时按文件夹检查
             if tool_name in ('ls', 'read', 'write', 'edit', 'cat', 'cp', 'mv', 'grep', 'send', 'memory_get', 'vision'):

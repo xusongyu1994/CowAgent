@@ -85,6 +85,10 @@ class MemorySearchTool(BaseTool):
                 min_score=min_score,
                 include_shared=True
             ))
+
+            # 知识库文件夹权限在结果层过滤：未授权用户仍可检索自己的记忆，
+            # 只是看不到 knowledge/<未授权文件夹>/... 的片段。
+            results = self._filter_knowledge_results(results)
             
             if not results:
                 # Return clear message that no memories exist yet
@@ -114,6 +118,52 @@ class MemorySearchTool(BaseTool):
             
         except Exception as e:
             return ToolResult.fail(f"Error searching memory: {str(e)}")
+
+    def _current_user_id(self) -> Optional[str]:
+        """当前用户 ID：优先用初始化时传入的，其次取 Agent 运行时注入的上下文。"""
+        if self.user_id:
+            return self.user_id
+        agent = getattr(self, "context", None)
+        return getattr(agent, "current_user_id", None)
+
+    def _filter_knowledge_results(self, results):
+        """按当前用户的知识库文件夹权限过滤 knowledge/ 命中。
+
+        权限未启用、管理员（['*']）或识别不到用户时不过滤，与工具执行前
+        的校验口径保持一致；未授权用户只失去知识库片段，记忆检索不受影响。
+        """
+        try:
+            from common.permission_checker import (
+                get_user_accessible_folders,
+                is_permissions_enabled,
+            )
+
+            if not is_permissions_enabled():
+                return results
+
+            user_id = self._current_user_id()
+            if not user_id:
+                return results
+
+            folders = get_user_accessible_folders(user_id)
+            if folders == ['*']:
+                return results
+
+            allowed = set(folders)
+            kept = []
+            for result in results:
+                path = str(getattr(result, "path", "") or "").replace("\\", "/")
+                if path.startswith("knowledge/"):
+                    parts = path.split("/", 2)
+                    folder = parts[1] if len(parts) > 1 else ""
+                    if folder not in allowed:
+                        continue
+                kept.append(result)
+            return kept
+        except Exception as e:
+            from common.log import logger
+            logger.error(f"[MemorySearch] 知识库权限过滤失败: {e}")
+            return results
 
     def _knowledge_root_hint(self, results) -> Optional[str]:
         """Where the "knowledge/..." paths below actually live, when that is not

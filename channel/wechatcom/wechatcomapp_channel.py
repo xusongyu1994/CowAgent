@@ -3,6 +3,7 @@ import io
 import os
 import time
 import uuid
+import zipfile
 from urllib.parse import urlparse
 
 import web
@@ -31,6 +32,40 @@ MAX_UTF8_LEN = 2048
 # not stop a server that keeps trickling bytes.
 _MAX_REMOTE_IMAGE_SECONDS = 60
 _MAX_REMOTE_FILE_SECONDS = 300
+
+# 企业微信「上传临时素材」的硬性大小上限，超限即返回 40006 invalid file size。
+# 这不是本地限制，调大没有用，只能在发送前把文件压到上限以内。
+_WECOM_MEDIA_LIMITS = {
+    "image": 10 * 1024 * 1024,
+    "voice": 2 * 1024 * 1024,
+    "video": 10 * 1024 * 1024,
+    "file": 20 * 1024 * 1024,
+}
+
+# 这些格式本身已压缩，再打一次 zip 基本压不动，直接判定超限，省掉几十秒白等。
+_PRECOMPRESSED_EXTS = {
+    ".zip", ".rar", ".7z", ".gz", ".bz2", ".xz", ".tar",
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".bmp",
+    ".mp4", ".mov", ".avi", ".mkv", ".flv", ".wmv",
+    ".mp3", ".m4a", ".aac", ".wav", ".amr", ".flac",
+    ".docx", ".xlsx", ".pptx", ".pdf",
+}
+
+
+def _human_size(num: float) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if num < 1024 or unit == "GB":
+            return "{:.0f}B".format(num) if unit == "B" else "{:.1f}{}".format(num, unit)
+        num /= 1024.0
+
+
+def _zip_for_wecom(path: str) -> str:
+    """把超限文件压成 zip 放到 tmp 目录，返回 zip 路径。"""
+    zip_path = _media_tmp_path("wechatcom_zip", ".zip")
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        zf.write(path, arcname=os.path.basename(path))
+    return zip_path
+
 
 
 def _media_tmp_path(prefix: str, ext: str = "") -> str:
@@ -262,6 +297,94 @@ class WechatComAppChannel(ChatChannel):
             return ""
         return path
 
+    def _notify(self, receiver: str, text: str):
+        """Tell the user something went wrong instead of failing silently."""
+        try:
+            self.client.message.send_text(self.agent_id, receiver, text)
+        except Exception as e:
+            logger.error("[wechatcom] failed to send notice: {}".format(type(e).__name__))
+
+    def _fit_media_limit(self, path: str, name: str, media_type: str, receiver: str):
+        """把文件压到企业微信上限以内。
+
+        返回 (实际发送的本地路径, 实际发送的文件名)；无法发送时返回 (None, None)，
+        并已经把原因告诉用户。企业微信的超限报错是 40006 invalid file size，
+        上传前拦下来比让接口报错更容易解释。
+        """
+        limit = _WECOM_MEDIA_LIMITS.get(media_type, 20 * 1024 * 1024)
+        try:
+            size = os.path.getsize(path)
+        except OSError as e:
+            logger.error("[wechatcom] stat file failed: {} ({})".format(path, type(e).__name__))
+            self._notify(receiver, _t(
+                "[文件发送失败：{name} 读取失败]".format(name=name),
+                "[File send failed: cannot read {name}]".format(name=name)))
+            return None, None
+
+        if size <= 0:
+            logger.error("[wechatcom] empty file, skip upload: {}".format(path))
+            self._notify(receiver, _t(
+                "[文件发送失败：{name} 是空文件（0 字节）]".format(name=name),
+                "[File send failed: {name} is empty]".format(name=name)))
+            return None, None
+
+        if size <= limit:
+            return path, name
+
+        ext = os.path.splitext(path)[1].lower()
+        if ext in _PRECOMPRESSED_EXTS:
+            logger.warning("[wechatcom] {} is {} > limit {}, not compressible".format(
+                name, _human_size(size), _human_size(limit)))
+            self._notify(receiver, _t(
+                "[{name} 有 {size}，超过企业微信单个文件 {limit} 的上限，发不出去。"
+                "可以改发网盘链接、拆分成多个小文件，或让同事直接从共享盘自取。]".format(
+                    name=name, size=_human_size(size), limit=_human_size(limit)),
+                "[{name} is {size}, above WeCom's {limit} per-file limit. "
+                "Share a link or split the file instead.]".format(
+                    name=name, size=_human_size(size), limit=_human_size(limit))))
+            return None, None
+
+        zip_path = ""
+        try:
+            zip_path = _zip_for_wecom(path)
+            zipped = os.path.getsize(zip_path)
+        except Exception as e:
+            logger.error("[wechatcom] compress failed: {} ({})".format(name, type(e).__name__))
+            self._notify(receiver, _t(
+                "[{name} 有 {size}，超过企业微信 {limit} 上限，自动压缩也失败了，发不出去。]".format(
+                    name=name, size=_human_size(size), limit=_human_size(limit)),
+                "[{name} is {size}, above the {limit} limit and compression failed.]".format(
+                    name=name, size=_human_size(size), limit=_human_size(limit))))
+            return None, None
+
+        if zipped > limit:
+            logger.warning("[wechatcom] {} -> zip {} still > limit {}".format(
+                name, _human_size(zipped), _human_size(limit)))
+            try:
+                os.remove(zip_path)
+            except OSError:
+                pass
+            self._notify(receiver, _t(
+                "[{name} 有 {size}，压缩后仍有 {zipped}，超过企业微信 {limit} 上限，发不出去。]".format(
+                    name=name, size=_human_size(size), zipped=_human_size(zipped),
+                    limit=_human_size(limit)),
+                "[{name} is {size}; compressed it is still {zipped}, above {limit}.]".format(
+                    name=name, size=_human_size(size), zipped=_human_size(zipped),
+                    limit=_human_size(limit))))
+            return None, None
+
+        zip_name = os.path.splitext(name)[0] + ".zip"
+        logger.info("[wechatcom] file {} ({} ) exceeds {} limit, sent as {} ({})".format(
+            name, _human_size(size), _human_size(limit), zip_name, _human_size(zipped)))
+        self._notify(receiver, _t(
+            "[{name} 有 {size}，超过企业微信 {limit} 上限，已自动压成 {zip_name}（{zipped}）发送。]".format(
+                name=name, size=_human_size(size), limit=_human_size(limit),
+                zip_name=zip_name, zipped=_human_size(zipped)),
+            "[{name} is {size}, above the {limit} limit; sent as {zip_name} ({zipped}).]".format(
+                name=name, size=_human_size(size), limit=_human_size(limit),
+                zip_name=zip_name, zipped=_human_size(zipped))))
+        return zip_path, zip_name
+
     def _send_file(self, reply: Reply, receiver: str):
         """Upload a file or video reply and hand WeCom the media id."""
         path = self._resolve_media_path(reply.content)
@@ -276,17 +399,39 @@ class WechatComAppChannel(ChatChannel):
         # The bridge stamps the document's real name on the reply; a cloud
         # URL's last segment is a random hash and would rename the user's file.
         name = getattr(reply, "file_name", "") or os.path.basename(path)
+        send_path, send_name = self._fit_media_limit(path, name, media_type, receiver)
+        if not send_path:
+            return
+        send_size = os.path.getsize(send_path)
         try:
-            with open(path, "rb") as f:
-                response = self.client.media.upload(media_type, (name, f.read()))
+            with open(send_path, "rb") as f:
+                response = self.client.media.upload(media_type, (send_name, f.read()))
         except WeChatClientException as e:
-            logger.error("[wechatcom] upload {} failed: {}".format(media_type, e))
+            logger.error("[wechatcom] upload {} failed: {} (name={}, size={})".format(
+                media_type, e, send_name, _human_size(send_size)))
+            self._notify(receiver, _t(
+                "[{name} 上传到企业微信失败：{err}]".format(name=send_name, err=e),
+                "[Uploading {name} to WeCom failed: {err}]".format(name=send_name, err=e)))
+            return
+        finally:
+            if send_path != path:
+                try:
+                    os.remove(send_path)
+                except OSError:
+                    pass
+        media_id = (response or {}).get("media_id") if isinstance(response, dict) else None
+        if not media_id:
+            logger.error("[wechatcom] upload {} returned no media_id: {}".format(media_type, response))
+            self._notify(receiver, _t(
+                "[{name} 上传到企业微信后没拿到素材 ID，发送失败。]".format(name=send_name),
+                "[{name} uploaded but WeCom returned no media id.]".format(name=send_name)))
             return
         if is_video:
-            self.client.message.send_video(self.agent_id, receiver, response["media_id"])
+            self.client.message.send_video(self.agent_id, receiver, media_id)
         else:
-            self.client.message.send_file(self.agent_id, receiver, response["media_id"])
-        logger.info("[wechatcom] send{}={}, receiver={}".format(media_type.capitalize(), path, receiver))
+            self.client.message.send_file(self.agent_id, receiver, media_id)
+        logger.info("[wechatcom] send{}={}, receiver={}".format(media_type.capitalize(), send_path, receiver))
+
 
 
 class Query:

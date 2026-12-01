@@ -84,3 +84,8 @@ docker/agent-mail-data/
 # Local CodeBuddy workspace (plan archives, memory, caches): per-developer
 # agent state, kept on disk but never committed.
 .codebuddy/
+
+# Local scratch files from debugging / screenshots (browser profiles, temp
+# scripts, captures). Never part of the app.
+.tmp_*
+*.tmp

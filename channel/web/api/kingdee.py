@@ -57,13 +57,13 @@ _WECOM_SESSION_EXPIRE = 86400  # 24 hours
 _WECOM_AUTH_COOKIE = "cow_wecom_auth"
 
 # 独立页面的 OAuth target → 落地路径（其余 target 走 chat.html 的视图锚点）。
-_STANDALONE_TARGETS = {"analysis": "/analysis", "collab": "/collab"}
+_STANDALONE_TARGETS = {"analysis": "/analysis", "collab": "/collab", "ecn": "/ecn"}
 
 # 与"落地路径"是两件事，所以分开写：哪些 target **不看金蝶权限**。
 # 协作面向所有已认证企微用户（协作方案 §5.2 决策 15），且它的「菜单直带 code」
 # 入口本来就不校验金蝶 —— 两个入口口径必须一致，否则同一个同事走菜单进得来、
 # 走 OAuth 跳转却被"权限不足"挡住。/analysis 依旧要金蝶表单权限，不受影响。
-_KINGDEE_FREE_TARGETS = {"collab"}
+_KINGDEE_FREE_TARGETS = {"collab", "ecn"}
 
 
 def _get_wecom_open_pages() -> dict:
@@ -88,22 +88,44 @@ def _get_wecom_corp_config() -> dict:
     }
 
 
-def _generate_wecom_state(target_page: str) -> str:
-    """生成 OAuth state（防 CSRF）。"""
+def _safe_next(raw: str) -> str:
+    """Only /ecn deep links survive: no scheme, no host, no backslashes.
+
+    方案 §10.3：`next` 存进 state（不放 redirect_uri），且必须白名单校验，
+    否则 OAuth 回调就是一个开放重定向。
+    """
+    raw = (raw or "").strip()
+    if not raw.startswith("/ecn") or len(raw) > 300:
+        return ""
+    if "//" in raw or "\\" in raw or "@" in raw:
+        return ""
+    return raw
+
+
+def _generate_wecom_state(target_page: str, next_url: str = "") -> str:
+    """生成 OAuth state（防 CSRF），可选携带落地深链。"""
     state = uuid.uuid4().hex
-    _WECOM_OAUTH_STATES[state] = {"target": target_page, "created": time.time()}
+    _WECOM_OAUTH_STATES[state] = {
+        "target": target_page, "next": _safe_next(next_url), "created": time.time(),
+    }
     _clean_stale_wecom_states()
     return state
 
 
-def _validate_wecom_state(state: str):
-    """校验并消费 OAuth state，返回 target page 或 None。"""
+def _validate_wecom_state_data(state: str):
+    """校验并消费 state，返回 ``{"target", "next"}`` 或 None。"""
     data = _WECOM_OAUTH_STATES.pop(state, None)
     if not data:
         return None
     if time.time() - data["created"] > 300:  # 5 分钟过期
         return None
-    return data["target"]
+    return {"target": data.get("target") or "", "next": data.get("next") or ""}
+
+
+def _validate_wecom_state(state: str):
+    """兼容旧调用：只返回 target page。"""
+    data = _validate_wecom_state_data(state)
+    return data["target"] if data else None
 
 
 def _get_wecom_session_key() -> str:
@@ -261,8 +283,9 @@ class WecomOAuthStartHandler:
     → 回调到 /auth/wecom/callback
     """
     def GET(self):
-        params = web.input(target='kanban-conversion')
+        params = web.input(target='kanban-conversion', next='')
         target = params.target or 'kanban-conversion'
+        next_url = _safe_next(params.next)
         
         # 检查是否已有有效会话
         userid, authed, kingdee_allowed = _check_wecom_auth()
@@ -275,7 +298,7 @@ class WecomOAuthStartHandler:
                 # 客户端从哪个源来的就回哪个源。**不要**写死 wecom_public_base 的端口 ——
                 # 真机实测客户端的 origin 可能不带端口（经路由器反代），
                 # 跳到另一个端口的那一跳它不跟随。
-                raise web.seeother(standalone or f'/chat#{target}')
+                raise web.seeother(next_url or standalone or f'/chat#{target}')
             else:
                 web.header('Content-Type', 'text/html; charset=utf-8')
                 return _wecom_error_page(
@@ -300,7 +323,7 @@ class WecomOAuthStartHandler:
             )
         redirect_uri = f"{public_base}/auth/wecom/callback"
 
-        state = _generate_wecom_state(target)
+        state = _generate_wecom_state(target, next_url)
 
         import urllib.parse
         encoded_redirect = urllib.parse.quote(redirect_uri)
@@ -336,9 +359,10 @@ class WecomOAuthCallbackHandler:
             return _wecom_error_page("参数缺失", "回调缺少 code 或 state 参数。")
         
         # 校验 state（防 CSRF）
-        target = _validate_wecom_state(params.state)
-        if target is None:
+        state_data = _validate_wecom_state_data(params.state)
+        if state_data is None:
             return _wecom_error_page("会话过期", "授权请求已过期，请从企微菜单重新进入。")
+        target = state_data["target"]
         
         # 通过 code 换取 UserID
         userid, errmsg = _wecom_get_userid_by_code(params.code)
@@ -353,6 +377,8 @@ class WecomOAuthCallbackHandler:
         # 否则同一个同事走菜单进得来、走 OAuth 跳转却被金蝶权限挡住。
         # 其余 target（含 /analysis）保持原有金蝶门槛不变。
         standalone = _STANDALONE_TARGETS.get(target)
+        # 深链优先：/ecn?no=… 原样落回，否则回独立页首页
+        landing = state_data.get("next") or standalone or f'/chat#{target}'
         if target in _KINGDEE_FREE_TARGETS:
             session_id = _create_wecom_session(userid)
             is_https = conf().get("wecom_public_base", "").startswith("https://")
@@ -360,8 +386,8 @@ class WecomOAuthCallbackHandler:
                           expires=_WECOM_SESSION_EXPIRE,
                           path="/", httponly=True, samesite="Lax", secure=is_https)
             logger.info(f"[WecomOAuth] Session created for {userid} (no Kingdee gate), "
-                        f"redirecting to {standalone or f'/chat#{target}'}")
-            return _js_redirect_page(standalone or f'/chat#{target}')
+                        f"redirecting to {landing}")
+            return _js_redirect_page(landing)
         
         # 检查金蝶权限
         from common.permission_checker import check_kingdee_permission, has_kingdee_form_access
@@ -395,7 +421,7 @@ class WecomOAuthCallbackHandler:
         logger.info(f"[WecomOAuth] Session created for {userid}, redirecting to target={target}")
         # 客户端 JS 重定向替代 302，切断 PNA 追溯链
         # 独立页面（/analysis 等）走 standalone，其余 target 走 chat.html 视图锚点
-        return _js_redirect_page(standalone or f'/chat#{target}')
+        return _js_redirect_page(landing)
 
 
 class WecomAuthCheckHandler:

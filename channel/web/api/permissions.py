@@ -404,16 +404,49 @@ class PermissionsFoldersHandler:
             return json.dumps({"status": "error", "message": str(e)})
 
     def _get_knowledge_folders(self):
+        """列出知识库一级文件夹。
+
+        目录解析与运行时保持一致：优先用 state_dir.knowledge_dir()（它是知识库
+        路径的唯一入口，能处理"Agent 无自有 knowledge/、读共享副本"的情况），
+        再回退到 agent_workspace/knowledge。只认 agent_workspace 会在共享知识库
+        部署下返回空列表，导致权限页的"按文件夹查看"无内容可选。
+        """
+        candidates = []
+        try:
+            from common import state_dir
+            candidates.append(str(state_dir.knowledge_dir()))
+        except Exception:
+            pass
+
         from common.utils import expand_path
         ws_root = expand_path(conf().get("agent_workspace", "~/cow"))
-        knowledge_dir = os.path.join(ws_root, "knowledge")
-        folders = []
-        if os.path.exists(knowledge_dir):
-            for item in os.listdir(knowledge_dir):
-                item_path = os.path.join(knowledge_dir, item)
-                if os.path.isdir(item_path):
-                    folders.append(item)
-        return sorted(folders)
+        candidates.append(os.path.join(ws_root, "knowledge"))
+
+        for knowledge_dir in candidates:
+            if not os.path.isdir(knowledge_dir):
+                continue
+            folders = [
+                item for item in os.listdir(knowledge_dir)
+                if os.path.isdir(os.path.join(knowledge_dir, item))
+            ]
+            if folders:
+                return sorted(folders)
+
+        # 知识库目录不存在（如尚未同步到本机）时，回退到配置里已授权的文件夹名，
+        # 否则页面"按文件夹查看"会空白，管理员连已有权限都改不了。
+        try:
+            config_path = self._get_config_path()
+            if os.path.exists(config_path):
+                with open(config_path, 'r', encoding='utf-8') as f:
+                    config = json.load(f)
+                return sorted((config.get('folder_permissions') or {}).keys())
+        except Exception as e:
+            logger.warning(f"[PermissionsFoldersHandler] 读取已配置文件夹失败: {e}")
+        return []
+
+    def _get_config_path(self):
+        project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+        return os.path.join(project_root, "tmp", "permission_config.json")
 
 
 class PermissionsSyncUsersHandler:
@@ -832,7 +865,13 @@ class PermissionsAuditLogHandler:
             params = web.input(permission_type='', search='', limit='500')
             permission_type = params.permission_type.strip()
             search = params.search.strip()
-            limit = int(params.limit)
+            # 不传/传非法 limit 时回退默认值：手敲 URL 或第三方调用不该 500
+            try:
+                limit = int(params.limit)
+            except (TypeError, ValueError):
+                limit = 500
+            if limit <= 0:
+                limit = 500
 
             config = self._load_config()
             audit_log = config.get('audit_log', [])

@@ -370,7 +370,9 @@ class ChatChannel(Channel):
                         except Exception as e:
                             logger.error(f"[chat_channel] Failed to send additional file {file_info}: {e}")
                     
-                    logger.info(f"[chat_channel] All files sent successfully")
+                    # 渠道内部的发送失败（如企微 20MB 上限）不会抛到这里，日志只能说
+                    # 「这一批处理完了」，不能声称全部发送成功。
+                    logger.info(f"[chat_channel] File batch finished ({len(reply.file_list) + 1} file(s) attempted)")
                     return
                 
                 # 如果是文本回复，尝试提取并发送图片
@@ -485,15 +487,26 @@ class ChatChannel(Channel):
 
     def _check_permissions(self, context: Context) -> Optional[Reply]:
         """
-        检查用户是否有权使用知识库或金蝶。
-        
+        入口粗筛：只在用户明确要求使用金蝶时提前拒绝。
+
+        知识库不在这里做整轮拦截，原因有三：
+        1. 入口只能拿到自然语言，无法判断用户是否真的要读 knowledge/ 下的文件；
+        2. 早先用「知识/产品线/PDF/选型/技术参数/说明书」这类泛词判断，
+           普通提问（如「客户问的技术参数」）会被整轮替换成
+           「您没有访问知识库的权限」，在企微里表现为机器人只会回这一句；
+        3. 真正的访问控制在工具执行前按 knowledge/<文件夹> 精确校验
+           （agent/protocol/agent_stream.py::_check_knowledge_tool_permission），
+           memory_search 也改为在结果层过滤知识库片段，记忆检索不受影响。
+
+        金蝶同理把关键词收窄到「金蝶」，避免「客户/库存/物料」等日常用词
+        把正常对话误判成金蝶查询。
+
         Returns:
             Reply: 如果没有权限，返回权限拒绝消息；否则返回 None
         """
         try:
             from common.permission_checker import (
                 is_permissions_enabled,
-                check_knowledge_permission,
                 check_kingdee_permission
             )
             from bridge.reply import Reply, ReplyType
@@ -502,24 +515,19 @@ class ChatChannel(Channel):
             if not is_permissions_enabled():
                 return None
             
-            userid = context.get("msg").from_user_id if context.get("msg") else None
+            cmsg = context.get("msg")
+            userid = getattr(cmsg, "from_user_id", None) if cmsg else None
             if not userid:
                 return None
             
-            content = context.content.lower() if context.content else ""
+            content = (context.content or "").lower()
             
-            # 检查是否是知识库查询
-            if any(keyword in content for keyword in ["知识库", "knowledge", "知识", "查询知识",
-                                                       "产品线", "规格书", "PDF", "说明书",
-                                                       "产品资料", "技术参数", "选型"]):
-                allowed, message = check_knowledge_permission(userid)
-                if not allowed:
-                    return Reply(ReplyType.TEXT, message)
-            
-            # 检查是否是金蝶查询
-            if any(keyword in content for keyword in ["金蝶", "kingdee", "销售订单", "客户", "物料", "库存"]):
+            # 只在明确提到金蝶时提前拦截；具体表单权限仍由工具层校验
+            if any(keyword in content for keyword in ["金蝶", "kingdee"]):
                 allowed, scope, message = check_kingdee_permission(userid)
                 if not allowed:
+                    from common.log import logger
+                    logger.info(f"[chat_channel] 金蝶入口拦截 user={userid}")
                     return Reply(ReplyType.TEXT, message)
             
         except Exception as e:

@@ -759,15 +759,31 @@ def _build_user_identity_section(user_identity: Dict[str, str], language: str) -
 
     # 权限信息
     has_permission_info = False
-    if user_identity.get("knowledge_folders"):
-        folders = user_identity["knowledge_folders"]
-        folders_str = "、".join(folders)
+    knowledge_folders = user_identity.get("knowledge_folders")
+    if knowledge_folders:
+        folders_str = "、".join(knowledge_folders)
         if is_en:
             lines.append(f"**Knowledge base access**: authorized folders - {folders_str}")
         else:
             lines.append(f"**知识库权限**: 可访问的文件夹 - {folders_str}")
         has_permission_info = True
-    if user_identity.get("kingdee_enabled"):
+    elif knowledge_folders == []:
+        # 权限已启用但该用户不在任何文件夹授权名单内。明说一句，避免模型
+        # 反复检索知识库后被工具拦截，把整轮对话变成一句「无权限」。
+        if is_en:
+            lines.append(
+                "**Knowledge base access**: no folder authorized - do NOT search or read "
+                "knowledge base files; answer from general knowledge and, when the user "
+                "needs document content, suggest asking the admin for access"
+            )
+        else:
+            lines.append(
+                "**知识库权限**: 未授权任何文件夹 - 不要检索或读取知识库文件；"
+                "若用户需要文档内容，请提示联系管理员开通"
+            )
+        has_permission_info = True
+    kingdee_enabled = user_identity.get("kingdee_enabled")
+    if kingdee_enabled:
         kforms = user_identity.get("kingdee_forms")
         kscope = user_identity.get("kingdee_scope") or ""
         if kforms is None:
@@ -796,6 +812,13 @@ def _build_user_identity_section(user_identity: Dict[str, str], language: str) -
             else:
                 lines.append("**金蝶权限**: 已开通但尚未配置可查表单 - 请提示用户联系管理员配置表单权限")
             has_permission_info = True
+    elif kingdee_enabled is False:
+        # 权限已启用但该用户未开通金蝶：明确说清楚，避免模型反复试查询
+        if is_en:
+            lines.append("**Kingdee access**: not enabled - do NOT query Kingdee; tell the user to ask the admin for access")
+        else:
+            lines.append("**金蝶权限**: 未开通 - 不要查询金蝶；如用户需要，请提示联系管理员开通")
+        has_permission_info = True
     if user_identity.get("knowledge_folders") is None and user_identity.get("kingdee_enabled") is None:
         if is_en:
             lines.append("**Permissions**: default - no special access")

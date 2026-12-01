@@ -333,13 +333,17 @@ class Agent:
                         get_kingdee_permission_brief,
                     )
                     if is_permissions_enabled():
-                        # 知识库权限
+                        # 知识库权限：['*'] 表示不限制（管理员），无需注入；
+                        # 空列表表示"明确未授权任何文件夹"，必须注入让模型知道，
+                        # 否则它会反复检索知识库、被工具拦截后只会回一句无权限。
                         accessible = get_user_accessible_folders(self.current_user_id)
-                        if accessible and accessible != ['*']:
+                        if accessible != ['*']:
                             user_identity["knowledge_folders"] = accessible
                         # 金蝶权限：注入"可查哪些表单 + 数据范围"，让模型按权限选择表单，
                         # 避免凭空猜测"无 XX 权限"或拿其它表单的数据顶替（如销售订单冒充出库）。
                         kd_allowed, kd_scope, _ = check_kingdee_permission(self.current_user_id)
+                        if not kd_allowed:
+                            user_identity["kingdee_enabled"] = False
                         if kd_allowed:
                             user_identity["kingdee_enabled"] = True
                             kd_brief = get_kingdee_permission_brief(self.current_user_id)

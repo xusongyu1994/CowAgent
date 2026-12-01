@@ -162,7 +162,7 @@ def _is_admin_user(userid: str) -> bool:
     判断用户是否为 web 管理员（session_ 开头的用户）。
     web 管理员拥有所有权限。
     """
-    return userid.startswith(WEB_ADMIN_SESSION_PREFIX)
+    return (userid or '').startswith(WEB_ADMIN_SESSION_PREFIX)
 
 
 def _get_config_path() -> str:
@@ -188,6 +188,47 @@ def _load_config() -> Dict:
             logger.error(f"[PermissionChecker] 权限配置文件解析失败(fail-closed): {e}")
             return {'_config_error': True}
     return {}
+
+
+def _norm_userid(userid: str) -> str:
+    """规范化 userid 用于比较。
+
+    企微 UserID 在企业内唯一且不区分大小写，而配置可能来自不同渠道
+    （API 同步 / 手工维护 / 本地缓存），大小写或首尾空格不一致会让
+    `in` 判断静默失败，表现为"明明授权了却一直提示没有权限"。
+    """
+    return (userid or '').strip().casefold()
+
+
+def _get_folder_permissions(config: Dict) -> Dict[str, List[str]]:
+    """取知识库文件夹授权表（folder -> 允许的 userid 列表）。
+
+    以顶层 ``folder_permissions`` 为准（权限管理页写的是这一份）；为空时
+    回退旧的 ``knowledge_permissions.folder_permissions`` 结构，避免按旧文档
+    手工写配置后权限检查读不到、所有人被判无权限。
+    """
+    folder_permissions = config.get('folder_permissions')
+    if isinstance(folder_permissions, dict) and folder_permissions:
+        return folder_permissions
+    legacy = config.get('knowledge_permissions')
+    if isinstance(legacy, dict):
+        legacy_folders = legacy.get('folder_permissions')
+        if isinstance(legacy_folders, dict) and legacy_folders:
+            return legacy_folders
+    return folder_permissions if isinstance(folder_permissions, dict) else {}
+
+
+def _folder_allows(folder_permissions: Dict[str, List[str]], userid: str,
+                   folder: str = None) -> bool:
+    """判断用户是否在授权表内（folder 为空表示"任意文件夹"）。"""
+    target = _norm_userid(userid)
+    if folder:
+        allowed_users = folder_permissions.get(folder, []) or []
+        return target in {_norm_userid(u) for u in allowed_users}
+    for allowed_users in folder_permissions.values():
+        if target in {_norm_userid(u) for u in (allowed_users or [])}:
+            return True
+    return False
 
 
 def is_permissions_enabled() -> bool:
@@ -227,7 +268,7 @@ def check_knowledge_permission(userid: str, folder: str = None) -> tuple[bool, s
         return True, ""
 
     config = _load_config()
-    folder_permissions = config.get('folder_permissions', {})
+    folder_permissions = _get_folder_permissions(config)
     
     if not folder_permissions:
         # 权限已启用但未配置任何文件夹权限，所有用户均无权限
@@ -235,16 +276,14 @@ def check_knowledge_permission(userid: str, folder: str = None) -> tuple[bool, s
     
     if folder:
         # 检查特定文件夹的权限
-        allowed_users = folder_permissions.get(folder, [])
-        if userid in allowed_users:
+        if _folder_allows(folder_permissions, userid, folder):
             return True, ""
         else:
             return False, f"您没有权限访问知识库文件夹「{folder}」"
     else:
         # 检查是否有任何文件夹的访问权限
-        for allowed_users in folder_permissions.values():
-            if userid in allowed_users:
-                return True, ""
+        if _folder_allows(folder_permissions, userid):
+            return True, ""
         
         return False, "您没有访问知识库的权限"
 
@@ -370,6 +409,49 @@ def get_user_subordinates(userid: str, config: Dict = None) -> List[str]:
     return result
 
 
+def _saler_field_for_form(form_id: str) -> str:
+    """返回表单的「业务员」字段名（未知表单默认 FSalerId）。"""
+    norm_fid = _norm_form_id(form_id)
+    for fid, field in SALER_FIELD_BY_FORM.items():
+        if _norm_form_id(fid) == norm_fid:
+            return field
+    return 'FSalerId'
+
+
+def _clean_filter(text: str) -> str:
+    """清理移除条件后残留的 AND 连接符（如 `A AND  AND B` / 行首行尾的 AND）。
+
+    只处理连接符本身，不压缩引号内的空白，避免改坏字符串字面量。
+    """
+    prev = None
+    while prev != text:
+        prev = text
+        text = re.sub(r'(?i)\bAND\s+AND\b', 'AND', text)
+        text = re.sub(r'(?i)^\s*AND\b\s*', '', text)
+        text = re.sub(r'(?i)\s*\bAND\s*$', '', text)
+        text = text.strip()
+    return text
+
+
+def _strip_saler_conditions(filter_string: str, cond: str, saler_field: str) -> str:
+    """移除过滤串中已有的业务员条件，使注入可重复执行（幂等）。
+
+    模型重试查询时会把上一轮注入过的 filter_string 原样带回来，若直接追加
+    就会出现 `FSalerId.FName IN ('李泊') AND ...` 重复几十次的长条件。
+    """
+    text = filter_string or ''
+    if not text:
+        return ''
+    if cond:
+        text = text.replace(cond, ' ')
+    if saler_field:
+        text = re.sub(
+            rf"{re.escape(saler_field)}\.FName\s+IN\s*\([^()]*\)",
+            ' ', text, flags=re.IGNORECASE,
+        )
+    return _clean_filter(text)
+
+
 def _saler_condition(userid: str, form_id: str, scope: str, config: Dict) -> Optional[str]:
     """
     构造金蝶业务员过滤条件（<业务员字段>.FName IN (...)）。
@@ -386,14 +468,7 @@ def _saler_condition(userid: str, form_id: str, scope: str, config: Dict) -> Opt
         return None
 
     # 根据表单选择正确的业务员字段名（默认 FSalerId）
-    norm_fid = _norm_form_id(form_id)
-    saler_field = None
-    for fid, field in SALER_FIELD_BY_FORM.items():
-        if _norm_form_id(fid) == norm_fid:
-            saler_field = field
-            break
-    if not saler_field:
-        saler_field = 'FSalerId'
+    saler_field = _saler_field_for_form(form_id)
 
     # 收集本人及下属的中文名
     names: Set[str] = set()
@@ -444,14 +519,18 @@ def build_kingdee_form_filter(userid: str, form_id: str, filter_string: str) -> 
     if form_access is not None and norm_fid not in form_access:
         return None
 
-    # 有表单权限后，若为销售类表单且 scope 非 all，追加业务员过滤
+    # 有表单权限后，若为销售类表单且 scope 非 all，追加业务员过滤。
+    # 注入必须是幂等的：模型重试时会把上一轮注入过的条件原样带回，
+    # 直接追加会滚成几十个重复的 `FSalerId.FName IN (...)`。
     scope = get_kingdee_scope(userid)
     if scope != 'all' and norm_fid in {_norm_form_id(f) for f in SALE_SCOPED_FORMS}:
         config = _load_config()
         cond = _saler_condition(userid, form_id, scope, config)
         if cond:
-            parts = [p for p in [filter_string, cond] if p]
-            return " AND ".join(parts)
+            existing = _strip_saler_conditions(
+                filter_string, cond, _saler_field_for_form(form_id)
+            )
+            return f"{existing} AND {cond}" if existing else cond
 
     return filter_string if filter_string else "1=1"
 
@@ -547,14 +626,14 @@ def get_user_accessible_folders(userid: str) -> List[str]:
     # web 管理员（session_ 开头的用户）拥有所有文件夹权限
     if _is_admin_user(userid):
         config = _load_config()
-        return list(config.get('folder_permissions', {}).keys()) or ['*']
+        return list(_get_folder_permissions(config).keys()) or ['*']
 
     config = _load_config()
-    folder_permissions = config.get('folder_permissions', {})
+    folder_permissions = _get_folder_permissions(config)
     
     accessible_folders = []
-    for folder, allowed_users in folder_permissions.items():
-        if userid in allowed_users:
+    for folder in folder_permissions:
+        if _folder_allows(folder_permissions, userid, folder):
             accessible_folders.append(folder)
     
     return accessible_folders
