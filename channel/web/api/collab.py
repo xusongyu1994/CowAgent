@@ -125,6 +125,24 @@ def _fail(exc: Exception):
 class _Handler:
     """Shared JSON plumbing. Subclasses implement ``GET``/``POST``."""
 
+    # 只读守卫开关：标记已读只推进"自己的阅读进度"，不产生业务写入，
+    # 归档态也要放行，否则页面会永远顶着未读红点。
+    write_guard = True
+
+    def block_if_readonly(self) -> None:
+        """E14：旧协作流程默认归档只读，写入口一律拒绝。
+
+        关闭方式：``config.json`` 里把 ``collab_readonly`` 设为 false（存量环境
+        迁移期）。页面横幅与这里同源，不会出现「按钮能点、点完报错」的分裂。
+        """
+        if not self.write_guard:
+            return
+        from config import conf
+
+        if bool(conf().get("collab_readonly", True)):
+            raise CollabError(
+                "历史协作流程已归档（只读）；新的工程变更审批请前往 /ecn", 403)
+
     def ok(self, **payload) -> str:
         return _json({"status": "success", **payload})
 
@@ -145,7 +163,11 @@ class _Handler:
         the POST methods call this *before* ``self.run``, so a raw error here would
         escape the handler as a 500 instead of the JSON the client expects
         (``web.HTTPError`` is what web.py turns into a response).
+
+        The write guard sits here because every JSON POST goes through this
+        method; the multipart upload and the DELETE handlers call it explicitly.
         """
+        self.block_if_readonly()
         raw = web.data()
         if not raw:
             return {}
@@ -254,6 +276,8 @@ class CollabPageHandler:
         base = str(conf().get("wecom_public_base") or "").rstrip("/")
         sso = f"{base}/auth/wecom/start?target=collab" if base else ""
         html = html.replace("{{WECOM_SSO}}", sso)
+        html = html.replace("/*{{COLLAB_READONLY}}*/ true",
+                            "true" if bool(conf().get("collab_readonly", True)) else "false")
         web.header("Content-Type", "text/html; charset=utf-8")
         return html
 
@@ -293,6 +317,10 @@ class CollabMeHandler(_Handler):
                        read_only=bool(state.get("read_only")),
                        warning=state.get("warning") or "",
                        root=state.get("root") or "",
+                       # E14：旧协作流程已归档，菜单只留 /ecn；这里让页面自己
+                       # 决定要不要挂"只读"横幅，与后端 guard 同一个开关。
+                       archived=True,
+                       readonly=bool(conf().get("collab_readonly", True)),
                        config={
                            "enabled": bool(conf().get("collab_enabled", True)),
                            "notify": bool(conf().get("collab_notify", True)),
@@ -512,6 +540,7 @@ class CollabInviteHandler(_Handler):
 
     def DELETE(self):
         _require_auth()
+        self.block_if_readonly()
         data = web.input(flow="", node="", userid="")
         return self.run(self._remove, data)
 
@@ -629,6 +658,7 @@ class CollabMessagesHandler(_Handler):
 
     def DELETE(self):
         _require_auth()
+        self.block_if_readonly()
         data = web.input(flow="", node="", message="")
         return self.run(self._delete, data)
 
@@ -706,6 +736,7 @@ class CollabFilesHandler(_Handler):
 
     def POST(self):
         _require_auth()
+        self.block_if_readonly()
         params = _multipart_lists(MAX_UPLOAD_PARTS)
         return self.run(self._upload, params)
 
@@ -820,6 +851,8 @@ class CollabEventsHandler(_Handler):
 
 
 class CollabReadHandler(_Handler):
+    write_guard = False                 # 只改"我的阅读进度"，归档态也允许
+
     def POST(self):
         _require_auth()
         data = self.body()

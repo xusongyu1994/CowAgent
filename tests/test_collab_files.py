@@ -99,10 +99,21 @@ def test_streaming_upload_also_respects_the_disk_reserve(env, monkeypatch):
 
 def test_an_unreadable_volume_does_not_block_uploads(env, monkeypatch):
     """读不到磁盘信息 ≠ 磁盘满了：跳过这道闸门，别把用户挡在门外."""
-    monkeypatch.setattr(files, "disk_total_bytes", lambda: 0)
-    monkeypatch.setattr(files, "disk_free_bytes", lambda: 0)
+    monkeypatch.setattr(files, "disk_total_bytes", lambda: None)
+    monkeypatch.setattr(files, "disk_free_bytes", lambda: None)
 
     assert upload(env, "x.pdf", b"hello")["size"] == 5
+
+
+def test_a_full_volume_refuses_even_the_first_chunk(env, monkeypatch):
+    """确认为 0 余量（≠ 读不到）时连第一块都拒，别把"满了"当成"没闸门"."""
+    monkeypatch.setattr(files, "disk_total_bytes", lambda: 1000 * MB)
+    monkeypatch.setattr(files, "disk_free_bytes", lambda: 0)
+
+    with pytest.raises(QuotaExceeded) as exc:
+        upload(env, "x.pdf", b"hello", declared_size=0)
+    assert "余量" in str(exc.value)
+    assert disk_files(env) == [] and store.list_files([env["ids"]["flow"]]) == []
 
 
 # --- extensions and preview --------------------------------------------------
@@ -220,6 +231,20 @@ def test_empty_upload_is_rejected(env):
     with pytest.raises(Invalid):
         upload(env, "空.pdf", b"")
     assert disk_files(env) == []
+
+
+def test_a_failed_row_insert_removes_the_bytes_it_just_renamed(env, monkeypatch):
+    """行写在 rename 之后：库失败时既不能留"有行无文件"，也不能留裸文件."""
+    def boom(**kwargs):
+        raise RuntimeError("db is down")
+
+    monkeypatch.setattr(files.store, "add_file_with_name", boom)
+
+    with pytest.raises(RuntimeError):
+        upload(env, "x.pdf", b"x")
+
+    assert disk_files(env) == []                            # 已 rename 的文件被回收
+    assert store.list_files([env["ids"]["flow"]]) == []     # 没有半截行
 
 
 def test_unknown_kind_is_rejected(env):

@@ -4,8 +4,8 @@ The database rows live in :mod:`agent.collab.store`; this module owns what
 touches the disk. Three properties matter more than features here:
 
 - **A file is never half-visible.** Bytes land in ``{stored_name}.part`` and are
-  renamed into place after the row is written, so a crash leaves either nothing
-  or a complete file (§5.4).
+  renamed into place *before* the row is written, so a failure leaves either
+  nothing or a complete file — never a row pointing at absent bytes (§5.4).
 - **The stored name is the id, the shown name is the user's.** ``{file_id}{ext}``
   on disk can never collide; ``报价单(2).xlsx`` is only ever a display value, which
   is what lets two people upload the same name and both keep it (§5.4).
@@ -240,22 +240,28 @@ def flow_usage_bytes(flow_id: str, include_trash: bool = True) -> int:
     return int(row["total"]) if row else 0
 
 
-def disk_free_bytes() -> int:
-    """Free space on the collaboration volume (0 when it cannot be read)."""
+def disk_free_bytes() -> Optional[int]:
+    """Free space on the collaboration volume (``None`` when it cannot be read).
+
+    ``None`` and ``0`` are deliberately different answers: an unreadable volume
+    must not lock users out, while a volume with no room left must refuse the
+    first byte. Collapsing both into ``0`` would turn "disk is full" into "no
+    guard at all" (§10#38).
+    """
     try:
         return shutil.disk_usage(str(root())).free
     except OSError as exc:                           # pragma: no cover - odd mounts
         logger.warning("collab: cannot read free space of %s: %s", root(), exc)
-        return 0
+        return None
 
 
-def disk_total_bytes() -> int:
-    """Capacity of the collaboration volume (0 when it cannot be read)."""
+def disk_total_bytes() -> Optional[int]:
+    """Capacity of the collaboration volume (``None`` when it cannot be read)."""
     try:
         return shutil.disk_usage(str(root())).total
     except OSError as exc:                           # pragma: no cover - odd mounts
         logger.warning("collab: cannot read capacity of %s: %s", root(), exc)
-        return 0
+        return None
 
 
 def min_free_percent() -> int:
@@ -263,14 +269,18 @@ def min_free_percent() -> int:
     return max(0, min(90, _conf_int("collab_min_free_percent", 10)))
 
 
-def disk_reserve_bytes(incoming: int = 0) -> int:
+def disk_reserve_bytes(incoming: int = 0, total: Optional[int] = None) -> int:
     """How much room must remain after an upload of ``incoming`` bytes.
 
     Two rules, whichever bites first: a working margin (filling the volume
     breaks the database too), and the documented percentage of the whole volume
-    — a big disk is exactly where "64MB left" is not enough notice.
+    — a big disk is exactly where "64MB left" is not enough notice. ``total``
+    lets a caller that already read ``disk_usage`` pass the capacity in instead
+    of paying for a second syscall; unknown capacity keeps only the margin.
     """
-    share = disk_total_bytes() * min_free_percent() // 100
+    if total is None:
+        total = disk_total_bytes()
+    share = int(total or 0) * min_free_percent() // 100
     return max(int(incoming or 0) + 64 * MB, share)
 
 
@@ -293,9 +303,9 @@ def check_upload(flow_id: str, filename: str, incoming: int) -> int:
             f"（含回收站，回收站文件到期自动清理）")
     free = disk_free_bytes()
     reserve = disk_reserve_bytes(size)
-    if free and free < reserve:
+    if free is not None and free < reserve:
         raise QuotaExceeded(
-            f"协作盘剩余空间不足（仅剩 {_human_size(free)}，"
+            f"协作盘余量不足（剩余 {_human_size(free)}，"
             f"需保留 {_human_size(reserve)}：{min_free_percent()}% 余量 + 本次文件）")
     return ext
 
@@ -323,8 +333,7 @@ def save_upload(
     because that header is client-supplied and truncating a 900MB upload after
     the fact would waste exactly the disk the cap exists to protect.
     """
-    check_upload(flow_id, filename, declared_size)
-    ext = ext_of(filename)
+    ext = check_upload(flow_id, filename, declared_size)
     file_id = store.new_id(store.FILE_PREFIX)
     final = abs_path({"rel_path": store.file_rel_path(flow_id, node_id, kind, file_id, ext)})
     final.parent.mkdir(parents=True, exist_ok=True)
@@ -339,10 +348,13 @@ def save_upload(
     room = max(0, flow_quota_bytes() - flow_usage_bytes(flow_id))
     # 磁盘余量也要**边写边管**：分块上传没有声明大小时，预检（check_upload）
     # 拿不到 size，只看预检会让"写满整块盘"从缝里钻过去。
-    # ``None``（读不到容量）与 ``0``（确实没余量）必须分开：前者跳过这道闸门，
+    # ``None``（读不到磁盘）与 ``0``（确实没余量）必须分开：前者跳过这道闸门，
     # 后者连第一块都拒 —— 读不到磁盘信息不等于磁盘满了。
+    # reserve 只算一次，报错文案与判定用同一组数字。
     free_now = disk_free_bytes()
-    disk_room = None if not free_now else max(0, free_now - disk_reserve_bytes())
+    reserve = disk_reserve_bytes(total=disk_total_bytes())
+    disk_room = None if free_now is None else max(0, free_now - reserve)
+    placed = False
     try:
         with open(part, "wb") as fh:
             for chunk in chunks:
@@ -353,8 +365,8 @@ def save_upload(
                     raise FileTooLarge(f"单个文件不能超过 {cap // MB}MB")
                 if disk_room is not None and written > disk_room:
                     raise QuotaExceeded(
-                        "协作盘空间不足："
-                        f"仅剩 {_human_size(disk_room + disk_reserve_bytes())} 可用余量")
+                        f"协作盘余量不足（剩余 {_human_size(free_now)}，"
+                        f"需保留 {_human_size(reserve)}）")
                 if written > room:
                     raise QuotaExceeded(
                         f"本流程空间不足（仅剩 {_human_size(room)}，"
@@ -362,18 +374,24 @@ def save_upload(
                 fh.write(chunk)
         if written == 0:
             raise Invalid("上传内容为空")
-        row = store.add_file_with_name(
+        # Bytes first, row second: an orphan file left by a hard crash can be
+        # cleaned up by hand, while a row pointing at nothing would break both
+        # download and export (§5.5, same reasoning as the purge path).
+        os.replace(part, final)          # atomic: the file appears complete
+        placed = True
+        return store.add_file_with_name(
             flow_id=flow_id, node_id=node_id, kind=kind, orig_name=filename,
             ext=ext, size=written, userid=userid, name_of_user=name_of_user,
             message_id=message_id, node_title=node_title,
             mime=content_type(filename), file_id=file_id, path=path,
         )
-        os.replace(part, final)          # atomic: the file appears complete
-        return row
     except BaseException:
-        # Nothing half-written survives a failure, including the row (the store
-        # call is inside the same try, so a conflict cannot leave bytes behind).
+        # Nothing half-written survives a failure: the ``.part`` is dropped and,
+        # once the rename happened, the file it produced is dropped too. The row
+        # is written last, so a DB failure can never leave a row without bytes.
         _unlink(part)
+        if placed:
+            _unlink(final)
         raise
 
 

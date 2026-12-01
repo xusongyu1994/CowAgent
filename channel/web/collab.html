@@ -17,9 +17,20 @@
     window.COW_WECOM_BROWSER = /*{{WECOM_BROWSER}}*/ false;
     window.COW_WECOM_SSO = "{{WECOM_SSO}}";
     window.COW_ASSET_STAMP = "{{CACHE_BUST}}";
+    /* E14：旧协作流程已归档；只读开关与后端 block_if_readonly 同源 */
+    window.COW_COLLAB_READONLY = /*{{COLLAB_READONLY}}*/ true;
   </script>
 </head>
 <body>
+  <!-- E14 归档横幅：入口不混淆 —— 新单一律走 /ecn，旧单只留查阅 -->
+  <div id="legacyBanner" class="legacy-banner" role="status">
+    <div class="legacy-banner-inner">
+      <b id="legacyBannerTitle">历史协作流程（已归档）</b>
+      <span id="legacyBannerText">新的工程变更请走 ECN 审批，旧流程仅供查阅。</span>
+      <a class="legacy-banner-link" href="/ecn">前往 ECN 审批 →</a>
+    </div>
+  </div>
+
   <div id="app" class="collab-app" hidden></div>
 
   <div id="boot" class="boot">

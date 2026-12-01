@@ -112,7 +112,8 @@ def test_start_still_blocks_a_chat_view_without_kingdee(env, monkeypatch):
 def test_callback_redirects_to_collab_without_the_kingdee_gate(env, monkeypatch):
     env["inputs"] = {"code": "CODE", "state": "STATE"}
     _no_kingdee_at_all(monkeypatch)
-    monkeypatch.setattr(kingdee, "_validate_wecom_state", lambda state: "collab")
+    monkeypatch.setattr(kingdee, "_validate_wecom_state_data",
+                        lambda state: {"target": "collab", "next": ""})
     monkeypatch.setattr(kingdee, "_wecom_get_userid_by_code", lambda code: ("XuSongYu", ""))
 
     html = kingdee.WecomOAuthCallbackHandler().GET()
@@ -125,7 +126,8 @@ def test_callback_redirects_to_collab_without_the_kingdee_gate(env, monkeypatch)
 def test_callback_still_requires_kingdee_for_analysis(env, monkeypatch):
     """回归：/analysis 的金蝶门槛不能被这次改动放松."""
     env["inputs"] = {"code": "CODE", "state": "STATE"}
-    monkeypatch.setattr(kingdee, "_validate_wecom_state", lambda state: "analysis")
+    monkeypatch.setattr(kingdee, "_validate_wecom_state_data",
+                        lambda state: {"target": "analysis", "next": ""})
     monkeypatch.setattr(kingdee, "_wecom_get_userid_by_code", lambda code: ("XuSongYu", ""))
     monkeypatch.setattr("common.permission_checker.check_kingdee_permission",
                         lambda userid: (False, "", "no"))
@@ -139,7 +141,8 @@ def test_callback_still_requires_kingdee_for_analysis(env, monkeypatch):
 
 def test_callback_analysis_lands_on_the_analysis_page(env, monkeypatch):
     env["inputs"] = {"code": "CODE", "state": "STATE"}
-    monkeypatch.setattr(kingdee, "_validate_wecom_state", lambda state: "analysis")
+    monkeypatch.setattr(kingdee, "_validate_wecom_state_data",
+                        lambda state: {"target": "analysis", "next": ""})
     monkeypatch.setattr(kingdee, "_wecom_get_userid_by_code", lambda code: ("XuSongYu", ""))
     _permissive_kingdee(monkeypatch)
 
@@ -152,7 +155,8 @@ def test_callback_analysis_lands_on_the_analysis_page(env, monkeypatch):
 def test_chat_views_keep_their_anchor(env, monkeypatch):
     """其余 target 仍走 chat.html 的视图锚点."""
     env["inputs"] = {"code": "CODE", "state": "STATE"}
-    monkeypatch.setattr(kingdee, "_validate_wecom_state", lambda state: "kanban-conversion")
+    monkeypatch.setattr(kingdee, "_validate_wecom_state_data",
+                        lambda state: {"target": "kanban-conversion", "next": ""})
     monkeypatch.setattr(kingdee, "_wecom_get_userid_by_code", lambda code: ("XuSongYu", ""))
     _permissive_kingdee(monkeypatch)
 
@@ -164,13 +168,15 @@ def test_chat_views_keep_their_anchor(env, monkeypatch):
 # --- 配置与跳转参数 ----------------------------------------------------------
 
 
-def test_standalone_targets_are_the_two_independent_pages():
-    assert kingdee._STANDALONE_TARGETS == {"analysis": "/analysis", "collab": "/collab"}
+def test_standalone_targets_are_the_independent_pages():
+    assert kingdee._STANDALONE_TARGETS == {
+        "analysis": "/analysis", "collab": "/collab", "ecn": "/ecn",
+    }
 
 
-def test_only_collab_is_kingdee_free():
+def test_only_independent_non_kingdee_pages_are_free():
     """落地路径与权限门槛是两件事：把 analysis 加进这里会放松金蝶权限。"""
-    assert kingdee._KINGDEE_FREE_TARGETS == {"collab"}
+    assert kingdee._KINGDEE_FREE_TARGETS == {"collab", "ecn"}
     assert "analysis" not in kingdee._KINGDEE_FREE_TARGETS
 
 

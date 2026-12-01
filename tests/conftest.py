@@ -132,6 +132,10 @@ def workspace_out_of_the_way():
             real_load()
             config_module.conf()["agent_workspace"] = workspace
             config_module.conf()["collab_files_root"] = collab_root
+            # E14 ships legacy /collab read-only by default (production intent).
+            # The collaboration suite exercises the write paths, so the default
+            # is turned off here; the E14 tests switch it back on explicitly.
+            config_module.conf()["collab_readonly"] = False
 
         # Applied now for tests that never load, and re-applied after any that
         # do, since loading replaces the value with the real one.
@@ -141,6 +145,7 @@ def workspace_out_of_the_way():
         # so a test touching that module would write into the developer's real
         # collaboration space -- database, lock file and all.
         config_module.conf()["collab_files_root"] = collab_root
+        config_module.conf()["collab_readonly"] = False
         config_module.load_config = load_then_redirect
 
         # Collection imports every test module before this runs, and a module

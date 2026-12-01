@@ -93,7 +93,20 @@
 
   // --- 取数 -------------------------------------------------------------------
 
-  function loadMe() { return request('/api/collab/me').then(function (d) { S.me = d; }); }
+  function loadMe() {
+    return request('/api/collab/me').then(function (d) {
+      S.me = d;
+      // E14：归档只读态由后端开关决定；横幅文案与 body class 同源，
+      // 不做"按钮能点、点完 403"的分裂。
+      if (d && d.readonly) {
+        document.body.classList.add('collab-readonly');
+        var title = document.getElementById('legacyBannerTitle');
+        var text = document.getElementById('legacyBannerText');
+        if (title) title.textContent = '历史协作流程（已归档，只读）';
+        if (text) text.textContent = '旧单可查不可改；新的工程变更请走 ECN 审批。';
+      }
+    });
+  }
   // 选人器的候选名单：企微通讯录（后端读姓名映射缓存）+ 当前流程成员 + 自己
   function loadDirectory() {
     var q = S.flow ? '?flow=' + encodeURIComponent(S.flow.flow.id) : '';
