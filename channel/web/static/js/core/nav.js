@@ -20,6 +20,8 @@ const VIEW_META = {
     overdue:  { group: 'nav_manage',  page: 'menu_overdue' },
     projects: { group: 'nav_manage',  page: 'menu_projects' },
     permissions: { group: 'nav_manage', page: 'menu_permissions' },
+    // One background task, opened from the board.
+    task:     { group: 'nav_manage',  page: 'task_page_crumb', nav: 'tasks' },
     logs:     { group: 'nav_monitor', page: 'menu_logs' },
     // An artifact or link the user put in the menu; menu.js names it in the breadcrumb.
     custom:   { group: 'nav_chat',    page: 'menu_chat' },
@@ -49,6 +51,7 @@ function _switchToView(viewId) {
     const leavingAgents = currentView === 'agents' && viewId !== 'agents';
     currentView = viewId;
     menuSyncActive();
+    if (viewId === 'chat' && typeof clearViewingUnread === 'function') clearViewingUnread();
     // The Agent detail is a fixed drawer, so it would otherwise hang over
     // whatever view you navigate to. It only belongs to the Agent Team page.
     if (viewId !== 'agents') closeAgentDetail();
@@ -141,6 +144,7 @@ function syncSidebarTips() {
             item.removeAttribute('data-tip-float');
         }
     });
+    if (typeof renderInstanceSwitcher === 'function') renderInstanceSwitcher();
     const toggle = document.getElementById('sidebar-collapse-btn');
     if (toggle) {
         toggle.setAttribute('data-tooltip', t(collapsed ? 'sidebar_expand' : 'sidebar_collapse'));
@@ -210,6 +214,7 @@ function navigateTo(viewId, tab) {
 
     // Stop log stream when leaving logs view
     if (currentView === 'logs' && viewId !== 'logs') stopLogStream();
+    if (currentView === 'task' && viewId !== 'task' && typeof leaveTaskPage === 'function') leaveTaskPage();
 
     _switchToView(viewId);
     // The address bar follows the view, so a reload lands back here.
@@ -237,7 +242,11 @@ function navigateTo(viewId, tab) {
     // it with.
     else if (viewId === 'knowledge') { loadKnowledgeView(); if (tab) switchKnowledgeTab(tab); }
     else if (viewId === 'channels') loadChannelsView();
-    else if (viewId === 'tasks') { switchTasksTab(tab || 'tasks'); loadTasksView(); }
+    else if (viewId === 'tasks') {
+        // With background tasks on, the board is where the menu lands.
+        switchTasksTab(tab || routeDefaultTab('tasks'));
+        loadTasksView();
+    }
     else if (viewId === 'permissions') {
         // Initialize permissions view - load default tab data
         if (typeof switchPermissionsTab === 'function') {
@@ -250,6 +259,7 @@ function navigateTo(viewId, tab) {
     else if (viewId === 'logs') startLogStream();
     else if (viewId === 'artifacts') loadArtifactsView();
     else if (viewId === 'custom') menuShowPage(tab);
+    else if (viewId === 'task') showTaskPage(parseInt(tab, 10));
     return true;
 }
 

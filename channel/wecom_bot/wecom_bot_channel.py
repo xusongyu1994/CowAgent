@@ -16,6 +16,7 @@ import re
 import threading
 import time
 import uuid
+from typing import List, Optional
 from urllib.parse import urlparse
 
 import requests
@@ -30,30 +31,28 @@ from channel.wecom_bot.wecom_bot_message import WecomBotMessage
 from common import state_dir
 from common.expired_dict import ExpiredDict
 from common.log import logger
-from common.media_download import MAX_FILE_BYTES, MAX_IMAGE_BYTES, download_to_file
+from common.media_download import MAX_FILE_BYTES, MAX_IMAGE_BYTES, download_to_file, remove_download
 from common.singleton import singleton
 from common.ws_client_compat import websocket_app_run_forever
 from config import conf
 
 WECOM_WS_URL = "wss://openws.work.weixin.qq.com"
 HEARTBEAT_INTERVAL = 30
+# Reconnect backoff: 5s, 10s, 20s ... capped. A persistent outage should not
+# turn into a 5s reconnect loop that logs a failure every time.
+WS_RECONNECT_BASE_SECONDS = 5
+WS_RECONNECT_MAX_SECONDS = 180
+# A connection that survived this long counts as recovered: the next drop
+# starts a fresh failure streak instead of continuing an old backoff.
+WS_RECONNECT_STABLE_SECONDS = 60
 MEDIA_CHUNK_SIZE = 512 * 1024  # 512KB per chunk (before base64 encoding)
 # Fixed URL path for the callback (webhook) HTTP server. The bot's
 # receive-message URL must point at this path, e.g. http://host:9892/wecombot
 CALLBACK_PATH = "/wecombot"
 
-
-def _media_tmp_path(prefix: str, ext: str = "") -> str:
-    """Path for transient media this channel downloads or synthesizes.
-
-    Transient media belongs in the agent's managed tmp dir -- the convention
-    every other channel follows through ``common.state_dir.tmp_dir()``. A bare
-    ``/tmp/...`` is not portable: on Windows it resolves against the *current
-    drive*, so the same process writes to a different disk depending on where it
-    was launched, and it sits outside the workspace the app manages (and cleans).
-    ``tmp_dir()`` also creates the directory, which ``/tmp`` does not guarantee.
-    """
-    return os.path.join(str(state_dir.tmp_dir()), f"{prefix}_{uuid.uuid4().hex[:8]}{ext}")
+# Wall-clock budget for one downloaded reply; the socket timeout alone never
+# stops a server that keeps trickling bytes.
+_MAX_REMOTE_MEDIA_SECONDS = 60
 
 
 def _image_ext(content_type: str) -> str:
@@ -66,13 +65,29 @@ def _image_ext(content_type: str) -> str:
     return ".png"
 
 
-def _download_remote_media(url: str, prefix: str, ext, max_bytes: int, read_timeout: int):
+def _download_remote_media(
+    url: str,
+    prefix: str,
+    ext,
+    max_bytes: int,
+    read_timeout: int,
+    max_seconds: int = _MAX_REMOTE_MEDIA_SECONDS,
+):
     """Download one reply into managed tmp storage; returns (path, size, content_type).
 
     ``ext=None`` means an image whose extension comes from the Content-Type.
+    ``max_seconds`` caps the whole transfer, since ``send()`` runs on the shared
+    reply thread and a stalled download would block every later message.
     """
-    path = _media_tmp_path(prefix)
-    size, content_type = download_to_file(url, path, max_bytes, timeout=(5, read_timeout), guarded=True)
+    path = state_dir.tmp_file(prefix)
+    size, content_type = download_to_file(
+        url,
+        path,
+        max_bytes,
+        timeout=(5, read_timeout),
+        max_seconds=max_seconds,
+        guarded=True,
+    )
     if not size:
         os.remove(path)
         raise ValueError("remote media is empty")
@@ -223,8 +238,25 @@ class WecomBotChannel(ChatChannel):
     # ------------------------------------------------------------------
 
     def _start_ws(self):
+        """Run the long connection until stop() is called.
+
+        Reconnecting from inside on_close nests one run per reconnect: this
+        method joins the thread it starts, so a reconnect issued from the dying
+        socket's own callback leaves that thread parked in the new thread's
+        join forever, one per disconnect. Reconnect from a loop in the single
+        worker thread instead, and back off like the weixin/dingtalk long-poll
+        loops so a persistent outage does not reconnect (and log) every 5s.
+        """
+        # Consecutive failures and when the current connection came up; both
+        # are only touched by the worker thread and its callbacks.
+        state = {"failures": 0, "opened_at": None}
+
         def _on_open(ws):
-            logger.info("[WecomBot] WebSocket connected, sending subscribe...")
+            state["opened_at"] = time.time()
+            if state["failures"]:
+                logger.info(f"[WecomBot] WebSocket reconnected after {state['failures']} failed attempt(s)")
+            else:
+                logger.info("[WecomBot] WebSocket connected, sending subscribe...")
             self._send_subscribe()
 
         def _on_message(ws, raw):
@@ -235,32 +267,59 @@ class WecomBotChannel(ChatChannel):
                 logger.error(f"[WecomBot] Failed to handle ws message: {e}", exc_info=True)
 
         def _on_error(ws, error):
-            logger.error(f"[WecomBot] WebSocket error: {error}")
+            # The reconnect loop reports the failure; per-attempt errors are
+            # not worth an ERROR line each, otherwise a flapping link floods.
+            logger.warning(f"[WecomBot] WebSocket error: {error}")
 
         def _on_close(ws, close_status_code, close_msg):
             logger.warning(f"[WecomBot] WebSocket closed: status={close_status_code}, msg={close_msg}")
             self._connected = False
-            if not self._stop_event.is_set():
-                logger.info("[WecomBot] Will reconnect in 5s...")
-                time.sleep(5)
-                if not self._stop_event.is_set():
-                    self._start_ws()
+            # No reconnect here: run_forever owns that and logs it.
 
-        self._ws = websocket.WebSocketApp(
-            WECOM_WS_URL,
-            on_open=_on_open,
-            on_message=_on_message,
-            on_error=_on_error,
-            on_close=_on_close,
-        )
+        def _reconnect_delay(failures: int) -> float:
+            return min(
+                WS_RECONNECT_MAX_SECONDS,
+                WS_RECONNECT_BASE_SECONDS * (2 ** (failures - 1)),
+            )
 
         def run_forever():
-            try:
-                websocket_app_run_forever(self._ws, ping_interval=0, reconnect=0)
-            except (SystemExit, KeyboardInterrupt):
-                logger.info("[WecomBot] WebSocket thread interrupted")
-            except Exception as e:
-                logger.error(f"[WecomBot] WebSocket run_forever error: {e}")
+            while not self._stop_event.is_set():
+                self._ws = websocket.WebSocketApp(
+                    WECOM_WS_URL,
+                    on_open=_on_open,
+                    on_message=_on_message,
+                    on_error=_on_error,
+                    on_close=_on_close,
+                )
+                try:
+                    websocket_app_run_forever(self._ws, ping_interval=0, reconnect=0)
+                except (SystemExit, KeyboardInterrupt):
+                    logger.info("[WecomBot] WebSocket thread interrupted")
+                    return
+                except Exception as e:
+                    logger.error(f"[WecomBot] WebSocket run_forever error: {e}")
+                if self._stop_event.is_set():
+                    return
+
+                opened_for = 0.0
+                if state["opened_at"] is not None:
+                    opened_for = time.time() - state["opened_at"]
+                    state["opened_at"] = None
+                if opened_for >= WS_RECONNECT_STABLE_SECONDS:
+                    # It was a working connection, not a failing one.
+                    state["failures"] = 0
+
+                state["failures"] += 1
+                delay = _reconnect_delay(state["failures"])
+                if state["failures"] == 1:
+                    logger.error(f"[WecomBot] WebSocket lost, reconnecting in {delay}s")
+                else:
+                    logger.warning(
+                        f"[WecomBot] WebSocket still down, retrying in {delay}s "
+                        f"(attempt {state['failures']})"
+                    )
+                # Wait on the event so stop() interrupts a long backoff.
+                self._stop_event.wait(delay)
 
         self._ws_thread = threading.Thread(target=run_forever, daemon=True)
         self._ws_thread.start()
@@ -337,6 +396,23 @@ class WecomBotChannel(ChatChannel):
             }
         return stream_id
 
+    def _claim_message_id(self, msg_id: str) -> bool:
+        """Reserve *msg_id* for one turn; True when this is its first delivery.
+
+        WeCom redelivers a callback when the reply is slow, so both inbound paths
+        (webhook and the long connection) must filter repeats. A payload without
+        a msgid has nothing to key on: recording "" as seen would then filter
+        every later id-less message for the whole TTL, which reads as a channel
+        that suddenly went deaf.
+        """
+        if not msg_id:
+            return True
+        with self._callback_lock:
+            if self.received_msgs.get(msg_id):
+                return False
+            self.received_msgs[msg_id] = True
+        return True
+
     def _callback_handle_message(self, data: dict) -> dict:
         """Handle a freshly-received user message in callback mode.
 
@@ -345,12 +421,10 @@ class WecomBotChannel(ChatChannel):
         agent's streamed answer. Returns ``None`` when there's nothing to reply
         (e.g. an image/file silently cached for the next query).
         """
-        msg_id = data.get("msgid", "")
-        if msg_id and self.received_msgs.get(msg_id):
-            logger.debug(f"[WecomBot] Duplicate msg filtered: {msg_id}")
+        message_id = data.get("msgid", "")
+        if not self._claim_message_id(message_id):
+            logger.debug(f"[WecomBot] Duplicate msg filtered: {message_id}")
             return None
-        if msg_id:
-            self.received_msgs[msg_id] = True
 
         chattype = data.get("chattype", "single")
         is_group = chattype == "group"
@@ -555,10 +629,9 @@ class WecomBotChannel(ChatChannel):
         req_id = data.get("headers", {}).get("req_id", "")
         msg_id = body.get("msgid", "")
 
-        if self.received_msgs.get(msg_id):
+        if not self._claim_message_id(msg_id):
             logger.debug(f"[WecomBot] Duplicate msg filtered: {msg_id}")
             return
-        self.received_msgs[msg_id] = True
 
         chattype = body.get("chattype", "single")
         is_group = chattype == "group"
@@ -1048,7 +1121,8 @@ class WecomBotChannel(ChatChannel):
                 if hasattr(reply, "text_content") and reply.text_content:
                     self._send_text(reply.text_content, receiver, is_group, req_id)
                     time.sleep(0.3)
-                self._send_file(reply.content, receiver, is_group, req_id)
+                self._send_file(reply.content, receiver, is_group, req_id,
+                                file_name=getattr(reply, "file_name", ""))
             elif reply.type == ReplyType.VIDEO or reply.type == ReplyType.VIDEO_URL:
                 self._send_file(reply.content, receiver, is_group, req_id, media_type="video")
             elif reply.type == ReplyType.VOICE:
@@ -1114,35 +1188,52 @@ class WecomBotChannel(ChatChannel):
         if local_path.startswith("file://"):
             local_path = local_path[7:]
 
-        if local_path.startswith(("http://", "https://")):
-            try:
-                tmp_path, size, ct = _download_remote_media(
-                    local_path, "wecom_img", None, MAX_IMAGE_BYTES, 30
-                )
-                logger.info(f"[WecomBot] Image downloaded: size={size}, "
-                            f"content-type={ct}, path={tmp_path}")
-                local_path = tmp_path
-            except Exception as e:
-                logger.error(f"[WecomBot] Failed to download image for sending: {e}")
-                self._send_text("[Image send failed]", receiver, is_group, req_id)
+        # Only files downloaded or derived here; a local file the agent produced must survive.
+        temp_files: List[str] = []
+        try:
+            if local_path.startswith(("http://", "https://")):
+                try:
+                    tmp_path, size, ct = _download_remote_media(
+                        local_path, "wecom_img", None, MAX_IMAGE_BYTES, 30
+                    )
+                    logger.info(f"[WecomBot] Image downloaded: size={size}, "
+                                f"content-type={ct}, path={tmp_path}")
+                    temp_files.append(tmp_path)
+                    local_path = tmp_path
+                except Exception as e:
+                    logger.error(f"[WecomBot] Failed to download image for sending: {e}")
+                    self._send_text("[Image send failed]", receiver, is_group, req_id)
+                    return
+
+            if not os.path.exists(local_path):
+                logger.error(f"[WecomBot] Image file not found: {local_path}")
                 return
 
-        if not os.path.exists(local_path):
-            logger.error(f"[WecomBot] Image file not found: {local_path}")
-            return
-
-        max_image_size = 2 * 1024 * 1024  # 2MB limit for image upload
-        local_path = self._ensure_image_format(local_path)
-        if not local_path:
-            self._send_text("[Image format conversion failed]", receiver, is_group, req_id)
-            return
-
-        if os.path.getsize(local_path) > max_image_size:
-            local_path = self._compress_image(local_path, max_image_size)
-            if not local_path:
-                self._send_text("[Image too large]", receiver, is_group, req_id)
+            max_image_size = 2 * 1024 * 1024  # 2MB limit for image upload
+            converted = self._ensure_image_format(local_path)
+            if not converted:
+                self._send_text("[Image format conversion failed]", receiver, is_group, req_id)
                 return
+            if converted != local_path:
+                temp_files.append(converted)
+                local_path = converted
 
+            if os.path.getsize(local_path) > max_image_size:
+                compressed = self._compress_image(local_path, max_image_size)
+                if not compressed:
+                    self._send_text("[Image too large]", receiver, is_group, req_id)
+                    return
+                if compressed != local_path:
+                    temp_files.append(compressed)
+                    local_path = compressed
+
+            self._upload_and_reply_image(local_path, receiver, is_group, req_id)
+        finally:
+            for path in temp_files:
+                remove_download(path)
+
+    def _upload_and_reply_image(self, local_path, receiver, is_group, req_id=None):
+        """Upload one prepared image and send it."""
         file_size = os.path.getsize(local_path)
         logger.info(f"[WecomBot] Uploading image: path={local_path}, size={file_size} bytes")
         media_id = self._upload_media(local_path, "image")
@@ -1176,7 +1267,7 @@ class WecomBotChannel(ChatChannel):
     def _ensure_image_format(file_path: str) -> str:
         """Ensure image is JPG or PNG (the only formats wecom supports). Convert if needed."""
         try:
-            from PIL import Image
+            from PIL import Image, ImageOps
             img = Image.open(file_path)
             fmt = (img.format or "").upper()
             if fmt in ("JPEG", "PNG"):
@@ -1188,17 +1279,25 @@ class WecomBotChannel(ChatChannel):
                     return file_path
                 # Extension doesn't match — rename/copy with correct extension
                 correct_ext = ".jpg" if fmt == "JPEG" else ".png"
-                out_path = _media_tmp_path("wecom_fmt", correct_ext)
+                out_path = state_dir.tmp_file("wecom_fmt", correct_ext)
+                # Bake the EXIF orientation into the pixels before
+                # re-saving: a bare re-save drops the tag, leaving a
+                # portrait photo sideways in every viewer.
+                img = ImageOps.exif_transpose(img)
                 img.save(out_path, fmt)
                 logger.info(f"[WecomBot] Image renamed: {file_path} -> {out_path} ({fmt})")
                 return out_path
 
             # Unsupported format (WebP, GIF, BMP, etc.) — convert to PNG
+            # Bake the EXIF orientation into the pixels before
+            # converting: a bare re-save drops the tag, leaving a
+            # portrait photo sideways in every viewer.
+            img = ImageOps.exif_transpose(img)
             if img.mode == "RGBA":
-                out_path = _media_tmp_path("wecom_fmt", ".png")
+                out_path = state_dir.tmp_file("wecom_fmt", ".png")
                 img.save(out_path, "PNG")
             else:
-                out_path = _media_tmp_path("wecom_fmt", ".jpg")
+                out_path = state_dir.tmp_file("wecom_fmt", ".jpg")
                 img.convert("RGB").save(out_path, "JPEG", quality=90)
             logger.info(f"[WecomBot] Image converted from {fmt} -> {out_path}")
             return out_path
@@ -1211,12 +1310,15 @@ class WecomBotChannel(ChatChannel):
     def _compress_image(file_path: str, max_bytes: int) -> str:
         """Compress image to fit within max_bytes. Returns new path or empty string."""
         try:
-            from PIL import Image
-            img = Image.open(file_path)
+            from PIL import Image, ImageOps
+            # Bake the EXIF orientation into the pixels before
+            # re-encoding: a bare re-save drops the tag, leaving a
+            # portrait photo sideways in every viewer.
+            img = ImageOps.exif_transpose(Image.open(file_path))
             if img.mode == "RGBA":
                 img = img.convert("RGB")
 
-            out_path = _media_tmp_path("wecom_compressed", ".jpg")
+            out_path = state_dir.tmp_file("wecom_compressed", ".jpg")
             quality = 85
             while quality >= 30:
                 img.save(out_path, "JPEG", quality=quality, optimize=True)
@@ -1243,28 +1345,39 @@ class WecomBotChannel(ChatChannel):
             return ""
 
     def _send_file(self, file_path: str, receiver: str, is_group: bool,
-                   req_id: str = None, media_type: str = "file"):
+                   req_id: str = None, media_type: str = "file", file_name: str = ""):
         """Send file/video reply by uploading media first."""
         local_path = file_path
         if local_path.startswith("file://"):
             local_path = local_path[7:]
 
-        if local_path.startswith(("http://", "https://")):
-            try:
-                ext = os.path.splitext(urlparse(local_path).path)[1] or ".bin"
-                tmp_path, _, _ = _download_remote_media(
-                    local_path, "wecom_file", ext, MAX_FILE_BYTES, 60
-                )
-                local_path = tmp_path
-            except Exception as e:
-                logger.error(f"[WecomBot] Failed to download file for sending: {e}")
+        # Only a download is temporary; a local path belongs to the caller.
+        downloaded: Optional[str] = None
+        try:
+            if local_path.startswith(("http://", "https://")):
+                try:
+                    ext = os.path.splitext(urlparse(local_path).path)[1] or ".bin"
+                    tmp_path, _, _ = _download_remote_media(
+                        local_path, "wecom_file", ext, MAX_FILE_BYTES, 60
+                    )
+                    downloaded = tmp_path
+                    local_path = tmp_path
+                except Exception as e:
+                    logger.error(f"[WecomBot] Failed to download file for sending: {e}")
+                    return
+
+            if not os.path.exists(local_path):
+                logger.error(f"[WecomBot] File not found: {local_path}")
                 return
 
-        if not os.path.exists(local_path):
-            logger.error(f"[WecomBot] File not found: {local_path}")
-            return
+            self._upload_and_reply_file(local_path, receiver, is_group, req_id, media_type, file_name)
+        finally:
+            remove_download(downloaded)
 
-        media_id = self._upload_media(local_path, media_type)
+    def _upload_and_reply_file(self, local_path, receiver, is_group, req_id=None,
+                               media_type: str = "file", file_name: str = ""):
+        """Upload one prepared file and send it."""
+        media_id = self._upload_media(local_path, media_type, file_name)
         if not media_id:
             logger.error(f"[WecomBot] Failed to upload {media_type}")
             return
@@ -1296,31 +1409,44 @@ class WecomBotChannel(ChatChannel):
         if local_path.startswith("file://"):
             local_path = local_path[7:]
 
-        if local_path.startswith(("http://", "https://")):
-            try:
-                ext = os.path.splitext(urlparse(local_path).path)[1] or ".mp3"
-                tmp_path, _, _ = _download_remote_media(
-                    local_path, "wecom_voice", ext, MAX_FILE_BYTES, 60
-                )
-                local_path = tmp_path
-            except Exception as e:
-                logger.error(f"[WecomBot] Failed to download voice for sending: {e}")
+        # The download and the amr conversion; a local voice file is kept.
+        temp_files: List[str] = []
+        try:
+            if local_path.startswith(("http://", "https://")):
+                try:
+                    ext = os.path.splitext(urlparse(local_path).path)[1] or ".mp3"
+                    tmp_path, _, _ = _download_remote_media(
+                        local_path, "wecom_voice", ext, MAX_FILE_BYTES, 60
+                    )
+                    temp_files.append(tmp_path)
+                    local_path = tmp_path
+                except Exception as e:
+                    logger.error(f"[WecomBot] Failed to download voice for sending: {e}")
+                    return
+
+            if not os.path.exists(local_path):
+                logger.error(f"[WecomBot] Voice file not found: {local_path}")
                 return
 
-        if not os.path.exists(local_path):
-            logger.error(f"[WecomBot] Voice file not found: {local_path}")
-            return
+            amr_path = local_path
+            if not local_path.lower().endswith(".amr"):
+                try:
+                    from voice.audio_convert import any_to_amr
+                    amr_path = os.path.splitext(local_path)[0] + ".amr"
+                    any_to_amr(local_path, amr_path)
+                    if amr_path != local_path:
+                        temp_files.append(amr_path)
+                except Exception as e:
+                    logger.error(f"[WecomBot] Failed to convert voice to amr: {e}")
+                    return
 
-        amr_path = local_path
-        if not local_path.lower().endswith(".amr"):
-            try:
-                from voice.audio_convert import any_to_amr
-                amr_path = os.path.splitext(local_path)[0] + ".amr"
-                any_to_amr(local_path, amr_path)
-            except Exception as e:
-                logger.error(f"[WecomBot] Failed to convert voice to amr: {e}")
-                return
+            self._upload_and_reply_voice(amr_path, receiver, is_group, req_id)
+        finally:
+            for path in temp_files:
+                remove_download(path)
 
+    def _upload_and_reply_voice(self, amr_path, receiver, is_group, req_id=None):
+        """Upload one prepared voice file and send it."""
         media_id = self._upload_media(amr_path, "voice")
         if not media_id:
             logger.error("[WecomBot] Failed to upload voice media")
@@ -1364,9 +1490,10 @@ class WecomBotChannel(ChatChannel):
     # Media upload (chunked)
     # ------------------------------------------------------------------
 
-    def _upload_media(self, file_path: str, media_type: str = "file") -> str:
+    def _upload_media(self, file_path: str, media_type: str = "file", file_name: str = "") -> str:
         """
         Upload a local file to wecom bot via chunked upload protocol.
+        ``file_name`` is the name shown to the user; defaults to the path's name.
         Returns media_id on success, empty string on failure.
         """
         if not os.path.exists(file_path):
@@ -1378,7 +1505,7 @@ class WecomBotChannel(ChatChannel):
             logger.error(f"[WecomBot] File too small: {file_size} bytes")
             return ""
 
-        filename = os.path.basename(file_path)
+        filename = file_name or os.path.basename(file_path)
         total_chunks = math.ceil(file_size / MEDIA_CHUNK_SIZE)
         if total_chunks > 100:
             logger.error(f"[WecomBot] Too many chunks: {total_chunks} > 100")

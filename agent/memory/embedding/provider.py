@@ -102,6 +102,16 @@ EMBEDDING_VENDORS = {
         # both the token-per-request budget and a reasonable wall clock.
         "max_batch_size": 64,
     },
+    "cowagent": {
+        "default_base_url": "https://api.cowagent.cn/v1",
+        "default_model": "text-embedding-3-small",
+        "default_dimensions": 1536,
+        "supports_dim_param": True,
+        "needs_client_truncate": False,
+        "needs_client_normalize": False,
+        "query_instruction": "",
+        "max_batch_size": 64,
+    },
     "linkai": {
         "default_base_url": "https://api.link-ai.tech/v1",
         "default_model": "text-embedding-3-small",
@@ -337,9 +347,18 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
             chunk = texts[i:i + step]
             result = self._call_api(chunk)
             items = result["data"]
+            if len(items) != len(chunk):
+                raise ValueError("Embedding batch response count does not match input count")
             # Some gateways answer out of order; `index` is the request position.
-            if all("index" in item for item in items):
-                items = sorted(items, key=lambda item: item["index"])
+            if any("index" in item for item in items):
+                # Some gateways omit the default index of zero. The exact
+                # coverage check rejects multiple omissions or an explicit zero
+                # alongside an omission.
+                indices = [item.get("index", 0) for item in items]
+                if (any(type(index) is not int for index in indices)
+                        or set(indices) != set(range(len(chunk)))):
+                    raise ValueError("Embedding batch indexes must cover every input exactly once")
+                items = sorted(items, key=lambda item: item.get("index", 0))
             out.extend(self._post_process(item["embedding"]) for item in items)
         return out
 

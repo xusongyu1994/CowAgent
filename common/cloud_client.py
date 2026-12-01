@@ -20,9 +20,10 @@ as a purely local application.
 from bridge.context import Context, ContextType
 from bridge.reply import Reply, ReplyType
 from common.atomic_write import write_json_atomic
+from common import publish
 from common.log import logger
 from linkai import LinkAIClient, PushMsg
-from config import conf, pconf, plugin_config, available_setting, write_plugin_config, get_root, get_weixin_credentials_path
+from config import conf, pconf, plugin_config, available_setting, write_plugin_config, get_data_root, get_weixin_credentials_path, drag_sensitive
 from plugins import PluginManager
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -57,6 +58,19 @@ PEER_RESULT_ACTION = "agent_invoke_result"
 # How much longer than the teammate's own budget to wait, so its timeout
 # report normally arrives before we give up on our side.
 _PEER_GRACE_SECONDS = 15.0
+
+
+class AgentRegistryUnavailable(RuntimeError):
+    """A named Agent could not be resolved because the registry is down.
+
+    Distinct from an unknown Agent (``KeyError``): a registry that cannot be
+    loaded during a config reload or with a missing optional dependency is a
+    transient server-side failure. It must be reported as an error, never as
+    "no Agent was requested", which would answer with another Agent's data.
+    """
+
+# Guest pages rendered by the console and answered by the guest runtime here.
+GUEST_MSG_TYPE = "GUEST"
 
 
 class _PendingHandoff:
@@ -373,7 +387,10 @@ class CloudClient(LinkAIClient):
         # config, and potentially long, so it is not echoed to the log.
         if self._peer_transport is not None and self._peer_transport.handle_message(config):
             return
-        logger.info(f"[CloudClient] Loading remote config: {config}")
+        logger.info(f"[CloudClient] Loading remote config: {drag_sensitive(config)}")
+
+        if "weixin_proxy" in config:
+            conf()["weixin_proxy"] = str(config.get("weixin_proxy") or "").strip()
 
         action = config.get("action")
         if action in CHANNEL_ACTIONS:
@@ -724,14 +741,33 @@ class CloudClient(LinkAIClient):
         except Exception:
             return False
 
-    def _apply_instance(self, instance_id: str, channel_type: str, data: dict) -> bool:
+    def _weixin_needs_login(self, instance_id: str, waiting_counts: bool) -> bool:
+        """Whether a running Weixin instance should restart to issue a new QR code.
+
+        An instance whose login attempt has ended (idle) sits there without a
+        code until restarted. One still waiting for a scan only restarts on an
+        explicit request (``waiting_counts``), since a replayed record must not
+        swap out the code a user may be scanning right now.
+        """
+        try:
+            ch = self.channel_mgr.get_channel(instance_id)
+        except Exception:
+            return False
+        login_status = getattr(ch, "login_status", None)
+        if login_status == "idle":
+            return True
+        return waiting_counts and login_status in ("waiting_scan", "scanned")
+
+    def _apply_instance(self, instance_id: str, channel_type: str, data: dict,
+                        restart_waiting_login: bool = False) -> bool:
         """Persist one instance record and start it only when that matters.
 
         Returns True when the instance was (re)started. An identical record whose
         channel is already up is left alone: the control plane replays every
         channel on each login, and a bot must not drop its connection just to be
         told what it already knows. A record that changed, or one whose channel
-        is not running, is started (restarting if needed).
+        is not running, is started (restarting if needed). So is a Weixin
+        instance that is not logged in, see ``_weixin_needs_login``.
         """
         from channel.channel_instances import get_instance, upsert_instance
 
@@ -753,10 +789,17 @@ class CloudClient(LinkAIClient):
             and self._instance_signature(before) == self._instance_signature(inst)
         )
         if unchanged and self._instance_running(instance_id):
-            logger.info(
-                f"[CloudClient] Channel instance '{instance_id}' unchanged and running, skip restart"
-            )
-            return False
+            if channel_type in ("weixin", "wx") and self._weixin_needs_login(
+                    instance_id, restart_waiting_login):
+                logger.info(
+                    f"[CloudClient] Channel instance '{instance_id}' not logged in, "
+                    f"restarting for a new QR code"
+                )
+            else:
+                logger.info(
+                    f"[CloudClient] Channel instance '{instance_id}' unchanged and running, skip restart"
+                )
+                return False
         threading.Thread(
             target=self._do_add_instance, args=(inst,), daemon=True
         ).start()
@@ -769,13 +812,16 @@ class CloudClient(LinkAIClient):
         from channel.channel_instances import remove_instance
         enabled = data.get("enabled", "Y")
         if enabled == "N":
+            # Disabling keeps the login so re-enabling does not need a new QR scan.
             remove_instance(conf(), instance_id)
             if self.channel_mgr:
                 threading.Thread(
                     target=self._do_remove_channel, args=(instance_id,), daemon=True
                 ).start()
             return
-        self._apply_instance(instance_id, channel_type, data)
+        # An update is the console's "connect" action: a Weixin instance still
+        # waiting on an old code gets a fresh one.
+        self._apply_instance(instance_id, channel_type, data, restart_waiting_login=True)
 
     def _handle_channel_sync(self, data: dict):
         """Reconcile team.json against the control plane's full desired list.
@@ -795,6 +841,7 @@ class CloudClient(LinkAIClient):
             return
 
         desired_ids = set()
+        disabled_ids = set()
         started = 0
         for record in channels:
             if not isinstance(record, dict):
@@ -805,6 +852,10 @@ class CloudClient(LinkAIClient):
                 logger.warning(f"[CloudClient] channel_sync record missing id/type, skipped: {record}")
                 continue
             if str(record.get("enabled") or "Y") == "N":
+                # Disabled is an explicit state, not a deletion: `_handle_instance_update`
+                # keeps the login so re-enabling does not need a new QR scan. Remember it
+                # so the reconcile below stops the channel without dropping its credentials.
+                disabled_ids.add(instance_id)
                 continue
             desired_ids.add(instance_id)
             try:
@@ -829,6 +880,10 @@ class CloudClient(LinkAIClient):
                 continue
             remove_instance(conf(), instance_id)
             removed += 1
+            if channel_type in ("weixin", "wx") and instance_id not in disabled_ids:
+                # Only a record the platform actually dropped loses its login; a
+                # disabled one keeps the token so re-enabling needs no new QR scan.
+                self._remove_weixin_credentials(instance_id)
             if self.channel_mgr:
                 threading.Thread(
                     target=self._do_remove_channel, args=(instance_id,), daemon=True
@@ -842,6 +897,8 @@ class CloudClient(LinkAIClient):
     def _handle_instance_delete(self, instance_id: str, channel_type: str, data: dict):
         from channel.channel_instances import remove_instance
         remove_instance(conf(), instance_id)
+        if channel_type in ("weixin", "wx"):
+            self._remove_weixin_credentials(instance_id)
         if self.channel_mgr:
             threading.Thread(
                 target=self._do_remove_channel, args=(instance_id,), daemon=True
@@ -974,9 +1031,12 @@ class CloudClient(LinkAIClient):
             ).start()
 
     @staticmethod
-    def _remove_weixin_credentials():
-        """Remove the weixin token credentials file so next connect triggers QR login."""
-        cred_path = get_weixin_credentials_path()
+    def _remove_weixin_credentials(instance_id: str = ""):
+        """Remove the weixin token credentials file so next connect triggers QR login.
+
+        ``instance_id`` selects that instance's own file; empty means the legacy path.
+        """
+        cred_path = get_weixin_credentials_path(instance_id)
         try:
             if os.path.exists(cred_path):
                 os.remove(cred_path)
@@ -1181,7 +1241,14 @@ class CloudClient(LinkAIClient):
         """A SkillService over the requested agent's skills: its own set when it
         has one, else the shared set. Falls back to the process-wide service when
         no agent is requested, so single-agent installs are unaffected."""
-        workspace = self._agent_workspace(agent_id)
+        try:
+            workspace = self._agent_workspace(agent_id)
+        except KeyError:
+            raise
+        except Exception as e:
+            logger.error(f"[CloudClient] Cannot resolve agent workspace: {e}")
+            # A requested agent must never be answered with the default agent's data.
+            return None
         if workspace is None:
             return self.skill_service
         try:
@@ -1221,8 +1288,17 @@ class CloudClient(LinkAIClient):
     def _memory_service_for(self, agent_id):
         """A MemoryService bound to the requested agent's workspace. Falls back
         to the process-wide default-agent service when no agent is requested,
-        so single-agent installs are unaffected."""
-        workspace = self._agent_workspace(agent_id)
+        so single-agent installs are unaffected. A failed build for a requested
+        agent yields None so the caller reports it rather than serving the
+        default agent's data."""
+        try:
+            workspace = self._agent_workspace(agent_id)
+        except KeyError:
+            raise
+        except Exception as e:
+            logger.error(f"[CloudClient] Cannot resolve agent workspace: {e}")
+            # A requested agent must never be answered with the default agent's data.
+            return None
         if workspace is None:
             return self.memory_service
         try:
@@ -1230,7 +1306,8 @@ class CloudClient(LinkAIClient):
             return MemoryService(workspace)
         except Exception as e:
             logger.error(f"[CloudClient] Failed to build MemoryService for agent: {e}")
-            return self.memory_service
+            # A requested agent must never be answered with the default agent's data.
+            return None
 
     # ------------------------------------------------------------------
     # knowledge callback
@@ -1261,8 +1338,17 @@ class CloudClient(LinkAIClient):
         """A KnowledgeService bound to the requested agent's workspace. Falls
         back to the process-wide default-agent service when no agent is
         requested, so single-agent installs are unaffected. An agent with its
-        own knowledge/ reads that; otherwise it transparently reads the shared one."""
-        workspace = self._agent_workspace(agent_id)
+        own knowledge/ reads that; otherwise it transparently reads the shared one.
+        A failed build for a requested agent yields None so the caller reports it
+        rather than serving the default agent's data."""
+        try:
+            workspace = self._agent_workspace(agent_id)
+        except KeyError:
+            raise
+        except Exception as e:
+            logger.error(f"[CloudClient] Cannot resolve agent workspace: {e}")
+            # A requested agent must never be answered with the default agent's data.
+            return None
         if workspace is None:
             return self.knowledge_service
         try:
@@ -1270,7 +1356,8 @@ class CloudClient(LinkAIClient):
             return KnowledgeService(str(workspace))
         except Exception as e:
             logger.error(f"[CloudClient] Failed to build KnowledgeService for agent: {e}")
-            return self.knowledge_service
+            # A requested agent must never be answered with the default agent's data.
+            return None
 
     # ------------------------------------------------------------------
     # workspace callback
@@ -1303,8 +1390,17 @@ class CloudClient(LinkAIClient):
     def _workspace_service_for(self, agent_id):
         """A WorkspaceService rooted at the requested agent's workspace. Falls
         back to the process-wide default-agent service when no agent is
-        requested, so single-agent installs are unaffected."""
-        workspace = self._agent_workspace(agent_id)
+        requested, so single-agent installs are unaffected. A failed build for
+        a requested agent yields None so the caller reports it rather than
+        serving the default agent's data."""
+        try:
+            workspace = self._agent_workspace(agent_id)
+        except KeyError:
+            raise
+        except Exception as e:
+            logger.error(f"[CloudClient] Cannot resolve agent workspace: {e}")
+            # A requested agent must never be answered with the default agent's data.
+            return None
         if workspace is None:
             return self.workspace_service
         try:
@@ -1312,7 +1408,63 @@ class CloudClient(LinkAIClient):
             return WorkspaceService(str(workspace))
         except Exception as e:
             logger.error(f"[CloudClient] Failed to build WorkspaceService for agent: {e}")
-            return self.workspace_service
+            # A requested agent must never be answered with the default agent's data.
+            return None
+
+    # ------------------------------------------------------------------
+    # guest callback
+    # ------------------------------------------------------------------
+    def _dispatch_msg(self, msg):
+        # The base client drops message types it does not know, GUEST
+        # included, so it is routed here before falling through.
+        if isinstance(msg, dict) and msg.get("type") == GUEST_MSG_TYPE:
+            threading.Thread(target=self._handle_guest, args=(msg.get("data") or {}, msg.get("requestId")),
+                             name="guest-request", daemon=True).start()
+            return
+        super()._dispatch_msg(msg)
+
+    def _handle_guest(self, data: dict, request_id):
+        """Run one GUEST request off the receive loop, so a reply in progress
+        never holds up the cancel that follows it."""
+        action = data.get("action", "")
+
+        def send(body: dict):
+            if request_id:
+                self._send_package({"type": GUEST_MSG_TYPE, "code": 200, "requestId": request_id, "data": body})
+
+        def send_chunk(chunk: dict):
+            send({"action": action, "streaming": True, "payload": chunk})
+
+        try:
+            result = self.on_guest(data, send_chunk)
+        except Exception as e:
+            logger.error(f"[CloudClient] on_guest failed: action={action}, error={e}")
+            result = {"action": action, "code": 500, "message": "Internal error.", "payload": None}
+        try:
+            send(dict(result, streaming=False))
+        except Exception as e:
+            logger.error(f"[CloudClient] GUEST response send error: {e}")
+
+    def on_guest(self, data: dict, send_chunk_fn=None) -> dict:
+        """
+        Handle GUEST messages: guest pages whose front end is the console.
+
+        Everything runs in the confined guest runtime, never the owner's Agent.
+        Model usage is attributed to ``user_id``, as for CHAT.
+
+        :param data: message data with 'action' and 'payload'
+        :param send_chunk_fn: callable(chunk) for a reply's progress events
+        :return: response dict
+        """
+        action = data.get("action", "")
+        payload = data.get("payload") or {}
+        # Visitors' messages are not logged.
+        logger.info(f"[CloudClient] on_guest: action={action}, slug={payload.get('slug', '')}, "
+                    f"session={str(payload.get('session_id') or '')[:8]}")
+        from agent.guest.actions import dispatch
+
+        with _acting_user(payload.get("user_id") or data.get("user_id")):
+            return dispatch(action, payload, send_chunk_fn)
 
     # ------------------------------------------------------------------
     # chat callback
@@ -1390,6 +1542,14 @@ class CloudClient(LinkAIClient):
 
         with _acting_user(user_id), self._chat_identity(agent_id, user_id, session_id):
             # Intercept cow/slash commands before the agent runs
+            try:
+                from agent import plugin
+                result = plugin.dispatch_command(query, channel_type="console", session_id=session_id)
+                if result is not None:
+                    send_chunk_fn({"chunk_type": "content", "delta": result, "segment_id": 0})
+                    return
+            except Exception as e:
+                logger.warning(f"[CloudClient] plugin command failed: {e}")
             try:
                 from plugins import PluginManager
                 mgr = PluginManager()
@@ -1487,11 +1647,16 @@ class CloudClient(LinkAIClient):
             return None
 
     def _agent_workspace(self, agent_id):
-        """Resolve a requested agent id to its workspace root, or None to keep
-        the default-agent behaviour when no agent is requested. An agent that is
-        requested but unknown raises KeyError rather than silently serving the
-        default agent's data (see AgentRegistry.get_addressed for the ids that
-        are tolerated)."""
+        """Resolve a requested agent id to its workspace root.
+
+        ``None`` means *no Agent was requested* and is the only case in which a
+        builder may use the process-wide default-agent service. A requested but
+        unknown Agent raises ``KeyError`` so the caller answers 404. A requested
+        Agent whose registry cannot be loaded raises ``AgentRegistryUnavailable``:
+        returning ``None`` here used to make every builder dispatch against the
+        default Agent's service and report success (the contract #3914 fixed in
+        the builders themselves still has to hold at their shared input).
+        """
         agent_id = str(agent_id).strip() if agent_id is not None else ""
         if not agent_id:
             return None
@@ -1499,8 +1664,7 @@ class CloudClient(LinkAIClient):
             from agent.registry import get_agent_registry
             registry = get_agent_registry()
         except Exception as e:
-            logger.warning(f"[CloudClient] agent registry unavailable, using default: {e}")
-            return None
+            raise AgentRegistryUnavailable(f"agent registry unavailable: {e}") from e
         return registry.get_addressed(agent_id, require_enabled=False).workspace
 
     @staticmethod
@@ -1704,7 +1868,7 @@ class CloudClient(LinkAIClient):
         Save configuration to config.json file.
         """
         try:
-            config_path = os.path.join(get_root(), "config.json")
+            config_path = os.path.join(get_data_root(), "config.json")
             if not os.path.exists(config_path):
                 logger.warning(f"[CloudClient] config.json not found at {config_path}, skip saving")
                 return
@@ -1745,7 +1909,7 @@ def get_deployment_id() -> str:
     return os.environ.get("CLOUD_DEPLOYMENT_ID") or conf().get("cloud_deployment_id", "")
 
 
-def _deployment_base_url() -> str:
+def deployment_base_url() -> str:
     """Return the URL prefix the deployment's websites/ dir is served at."""
     deployment_id = get_deployment_id()
     if not deployment_id:
@@ -1764,146 +1928,8 @@ def _deployment_base_url() -> str:
     return f"https://app.{domain}/{deployment_id}"
 
 
-def _publish_profile(workspace_dir: str = ""):
-    """The Agent whose published files are in play, as (registry, profile).
+publish.set_base_url_fallback(deployment_base_url)
 
-    Resolved from *workspace_dir* when it names a configured Agent, so callers
-    that hold a workspace path do not need an identity. A path that is not one
-    (a project directory, say) falls back to the Agent this work belongs to.
-    """
-    from agent.registry import get_agent_registry
-    from common.runtime_identity import current_identity
-    from common.utils import expand_path
-
-    registry = get_agent_registry()
-    if workspace_dir:
-        target = os.path.realpath(expand_path(workspace_dir))
-        for profile in registry.list():
-            if os.path.realpath(expand_path(profile.workspace)) == target:
-                return registry, profile
-    return registry, registry.get_or_default(current_identity().agent_id)
-
-
-def get_publish_dir(workspace_dir: str = "", ensure: bool = False) -> str:
-    """Return the directory whose contents the public route serves."""
-    from common import state_dir
-
-    try:
-        _, profile = _publish_profile(workspace_dir)
-        return str(state_dir.websites_dir(base=profile.workspace, ensure=ensure))
-    except Exception:
-        return str(state_dir.websites_dir(base=workspace_dir or None, ensure=ensure))
-
-
-def get_website_base_url(workspace_dir: str = "") -> str:
-    """Return the URL prefix that maps to an Agent's websites/ dir.
-
-    Do nothing when in local env.
-
-    The route serves the default Agent's directory at the root, so every other
-    Agent is addressed by where its own directory sits relative to the instance
-    root. Deriving that from the resolved paths keeps the layout defined in one
-    place (state_dir) rather than spelled out again here.
-    """
-    base = _deployment_base_url()
-    if not base:
-        return ""
-    try:
-        from common import state_dir
-
-        registry, profile = _publish_profile(workspace_dir)
-        if profile.id == registry.default_agent_id:
-            return base
-        relative = os.path.relpath(
-            str(state_dir.websites_dir(base=profile.workspace)),
-            str(state_dir.shared_root()),
-        ).replace(os.sep, "/")
-        if relative.startswith(".."):
-            # A workspace placed outside the instance root is not under the
-            # route, and answering with the default Agent's prefix would hand
-            # out a link to someone else's files.
-            return ""
-        return f"{base}/{relative}"
-    except Exception:
-        return base
-
-
-# Subdir under websites/ used by the send tool
-COW_SEND_WEB_SUBDIR = "cow-send"
-
-
-def copy_send_file(src_path: str, workspace_root: str) -> str:
-    """Copy *src_path* into ``websites/cow-send/`` and return its URL.
-
-    Returns empty string in local env.
-    """
-    import shutil
-    import uuid
-
-    base = get_website_base_url(workspace_root)
-    if not base or not src_path or not os.path.isfile(src_path):
-        return ""
-    send_dir = os.path.join(get_publish_dir(workspace_root), COW_SEND_WEB_SUBDIR)
-    try:
-        os.makedirs(send_dir, exist_ok=True)
-    except OSError:
-        return ""
-    ext = os.path.splitext(src_path)[1].lower()
-    if len(ext) > 12 or not ext.replace(".", "").isalnum():
-        ext = ""
-    dest_name = f"{uuid.uuid4().hex}{ext}"
-    dest_path = os.path.join(send_dir, dest_name)
-    try:
-        shutil.copy2(src_path, dest_path)
-    except OSError as e:
-        logger.warning(f"[cloud] copy_send_file: copy failed: {e}")
-        return ""
-    return f"{base}/{COW_SEND_WEB_SUBDIR}/{dest_name}"
-
-
-def _display_path(path: str) -> str:
-    """Spell an absolute path the short way the Agent is used to seeing."""
-    home = os.path.expanduser("~")
-    if path == home or path.startswith(home + os.sep):
-        path = "~" + path[len(home):]
-    return path.replace(os.sep, "/")
-
-
-def build_website_prompt(workspace_dir: str) -> list:
-    """Build system prompt lines for cloud website/file sharing rules.
-
-    Returns an empty list when cloud deployment is not configured,
-    so callers can safely do ``lines.extend(build_website_prompt(...))``.
-
-    The directory is named absolutely rather than as a bare ``websites/``: each
-    Agent has its own, and a relative path would also resolve into the project
-    directory in a project-mode session, where nothing is served.
-    """
-    base_url = get_website_base_url(workspace_dir)
-    if not base_url:
-        return []
-    pub = _display_path(get_publish_dir(workspace_dir))
-
-    return [
-        "**文件分享与网页生成规则** (非常重要 — 当前为云部署模式):",
-        "",
-        f"云端已为工作空间的 `{pub}/` 目录配置好公网路由映射，访问地址前缀为: `{base_url}`",
-        "",
-        f"1. **网页/网站**: 编写网页、H5页面等前端代码时，**必须**将文件放到 `{pub}/` 目录中",
-        f"   - 例如: `{pub}/index.html` → `{base_url}/index.html`",
-        f"   - 例如: `{pub}/my-app/index.html` → `{base_url}/my-app/index.html`",
-        "",
-        f"2. **生成文件分享** (PPT、PDF、图片、音视频等): 当你为用户生成了需要下载或查看的文件时，**可以**将文件保存到 `{pub}/` 目录中",
-        f"  - 例如: 生成的PPT保存到 `{pub}/files/report.pptx` → 下载链接为 `{base_url}/files/report.pptx`",
-        "   - 你仍然可以同时使用 `send` 工具发送文件（在微信、飞书、钉钉、web等渠道中有效），但**必须同时在回复文本中提供下载链接**作为兜底，因为部分渠道无法通过 send 接收本地文件",
-        "",
-        "3. **必须发送链接**: 无论是网页还是文件，生成后**必须将完整的访问/下载链接直接写在回复文本中发送给用户**",
-        "",
-        "4. **文件名和路径尽量使用英文/拼音/数字等**，不要使用中文，避免链接无法访问",
-        "",
-        f"5. 建议为每个独立项目在 `{pub}/` 下创建子目录，保持结构清晰",
-        "",
-    ]
 
 # Held open for the life of the process; the OS drops the lock when it exits.
 _connection_lock_handle = None

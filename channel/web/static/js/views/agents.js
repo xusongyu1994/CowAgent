@@ -12,6 +12,8 @@ let defaultAgentId = localStorage.getItem('cow_default_agent') || 'default';
 let selectedAdminAgentId = '';
 let selectedCoreRevision = '';
 let installedSkills = [];
+// What may follow a leading "@name"; keep in sync with _SEPARATORS in agent/team_addressing.py.
+const MENTION_BOUNDARY = '(?=[\\s,，:：、。！？；!?;]|$)';
 
 function findAgent(agentId) {
     return agentCatalog.find(a => a.id === agentId) || null;
@@ -139,6 +141,8 @@ function loadAgentCatalog() {
             else closeAgentDetail();
             renderComposerIdentity();
             renderMemoryAgentSelect();
+            // The knowledge page may have drawn its picker before the roster arrived.
+            if (typeof renderKnowledgeAgentSelect === 'function') renderKnowledgeAgentSelect();
             // The new-chat button only sprouts a menu (and its caret) once there
             // is more than one Agent to choose between.
             document.getElementById('new-chat-caret')?.classList.toggle('hidden', !multiAgentMode());
@@ -281,7 +285,8 @@ function _showFieldTip(iconEl) {
 }
 
 function _hideFieldTip() {
-    if (_fieldTipEl) _fieldTipEl.classList.remove('show');
+    // Bound to every scroll: avoid a no-op class write that wakes the Tailwind runtime.
+    if (_fieldTipEl && _fieldTipEl.classList.contains('show')) _fieldTipEl.classList.remove('show');
     _fieldTipIcon = null;
 }
 
@@ -301,6 +306,14 @@ document.addEventListener('mouseout', (e) => {
 });
 document.addEventListener('scroll', _hideFieldTip, true);
 
+function copyAgentId(agentId, btn) {
+    copyToClipboard(agentId).then(() => {
+        const icon = btn.querySelector('i');
+        icon.className = 'fas fa-check';
+        setTimeout(() => { icon.className = 'far fa-copy'; }, 1200);
+    }).catch(() => {});
+}
+
 function renderAgentDetail() {
     const agent = findAgent(selectedAdminAgentId);
     const identity = document.getElementById('agent-detail-identity');
@@ -310,7 +323,13 @@ function renderAgentDetail() {
         ${agentAvatarHTML(agent, 56)}
         <div class="min-w-0">
             <div class="text-lg font-semibold text-slate-800 dark:text-slate-100 truncate">${escapeHtml(agent.name)}</div>
-            <div class="text-xs text-slate-400 font-mono truncate">${escapeHtml(agent.id)}</div>
+            <div class="flex items-center gap-1 text-xs text-slate-400 min-w-0">
+                <span class="font-mono truncate">ID: ${escapeHtml(agent.id)}</span>
+                <button type="button" class="flex-shrink-0 p-0.5 hover:text-slate-600 dark:hover:text-slate-300 cursor-pointer"
+                        onclick="copyAgentId('${escapeHtml(agent.id)}', this)" data-tooltip="${escapeHtml(t('agents_copy_id'))}" data-tip-float>
+                    <i class="far fa-copy"></i>
+                </button>
+            </div>
         </div>`;
     const isDefault = agent.id === defaultAgentId;
     profile.innerHTML = `
@@ -504,7 +523,7 @@ function renderAgentSkillsPane() {
                     <input type="checkbox" class="agent-skill-item" value="${escapeHtml(name)}" ${checked ? 'checked' : ''} ${all ? 'disabled' : ''}>
                     <div>
                         <div class="text-sm text-slate-700 dark:text-slate-200">${escapeHtml(skill.display_name || name)}</div>
-                        <div class="text-xs text-slate-400">${escapeHtml(skill.description || '')}</div>
+                        <div class="text-xs text-slate-400">${escapeHtml(skill.display_description || skill.description || '')}</div>
                     </div>
                 </label>`;
             }).join('')}`;
@@ -1077,7 +1096,7 @@ function highlightMentions(root) {
         .sort((a, b) => b.length - a.length)
         .map(label => label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
         .join('|');
-    const re = new RegExp('@(' + alternation + ')(?=[\\s，,：:、]|$)', 'gi');
+    const re = new RegExp('@(' + alternation + ')' + MENTION_BOUNDARY, 'gi');
 
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
         acceptNode: node => node.parentElement
@@ -1280,7 +1299,7 @@ function addressedAgentId(text) {
     });
     labels.sort((a, b) => b[0].length - a[0].length);
     for (const [label, id] of labels) {
-        const re = new RegExp('^@' + label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?=[\\s，,：:、]|$)', 'i');
+        const re = new RegExp('^@' + label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + MENTION_BOUNDARY, 'i');
         // The owner is addressable too; the server treats "@owner" as the owner
         // simply taking the turn, so no special-casing here.
         if (re.test(stripped)) return id;

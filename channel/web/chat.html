@@ -34,13 +34,24 @@
                     sans: ['Inter', 'system-ui', '-apple-system', 'sans-serif'],
                     mono: ['"JetBrains Mono"', '"Fira Code"', 'Consolas', 'monospace'],
                 },
-                colors: {
-                    primary: {
-                        50: '#EDFDF3', 100: '#D4FAE2', 200: '#ABF4C7', 300: '#74E9A4',
-                        400: '#4ABE6E', 500: '#35A85B', 600: '#228547', 700: '#1C6B3B',
-                        800: '#1A5532', 900: '#16462A',
-                    }
-                },
+                // Palette colors read CSS variables (defaults in base.css) so a
+                // theme can recolor the console; see static/js/core/themes.js.
+                colors: (function () {
+                    var v = function (name) { return 'rgb(var(--cw-' + name + ') / <alpha-value>)'; };
+                    var scale = function (name, steps) {
+                        var out = {};
+                        steps.forEach(function (s) { out[s] = v(name + '-' + s); });
+                        return out;
+                    };
+                    return {
+                        primary: scale('primary', [50, 100, 200, 300, 400, 500, 600, 700, 800, 900]),
+                        slate: scale('slate', [50, 100, 200, 300, 400, 500, 600, 700, 800, 900]),
+                        // Surfaces; a glass wallpaper lowers --cw-glass-alpha.
+                        panel: 'rgb(var(--cw-panel) / calc(<alpha-value> * var(--cw-glass-alpha)))',
+                        canvas: v('canvas'),
+                        sidebar: v('sidebar'),
+                    };
+                })(),
                 animation: {
                     'pulse-dot': 'pulseDot 1.4s infinite ease-in-out both',
                 }
@@ -60,8 +71,13 @@
     <link rel="stylesheet" href="/assets/css/knowledge.css">
     <link rel="stylesheet" href="/assets/css/agents.css">
     <link rel="stylesheet" href="/assets/css/artifacts.css">
+    <link rel="stylesheet" href="/assets/css/shares.css">
     <link rel="stylesheet" href="/assets/css/menu.css">
-    <!-- Custom business views (Kingdee kanban/overdue/projects, permissions). -->
+    <link rel="stylesheet" href="/assets/css/themes.css">
+    <link rel="stylesheet" href="/assets/css/devices.css">
+    <link rel="stylesheet" href="/assets/css/tasks.css">
+    <!-- Custom business views (Kingdee kanban/overdue/projects, permissions).
+         Kept last so the custom sheets still win over the upstream defaults. -->
     <link rel="stylesheet" href="/assets/css/kingdee.css">
     <!-- Apply theme/lang before first paint to avoid flash of unstyled content.
          This runs synchronously in <head> so the correct class is on <html>
@@ -91,8 +107,23 @@
     (function() {
         // Backend-resolved default language (from cow_lang config / auto-detect).
         window.__COW_DEFAULT_LANG__ = '{{COW_DEFAULT_LANG}}';
-        var theme = localStorage.getItem('cow_theme') || 'dark';
+        // An explicit toggle wins; otherwise follow the OS, falling back to light.
+        window.__COW_DEFAULT_THEME__ = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+        var theme = localStorage.getItem('cow_theme') || window.__COW_DEFAULT_THEME__;
         if (theme === 'dark') document.documentElement.classList.add('dark');
+        // Replay the color theme's last variables (written by themes.js) so
+        // the first paint already has them.
+        try {
+            var cached = JSON.parse(localStorage.getItem('cow_theme_cache') || 'null');
+            var state = cached && cached.id === localStorage.getItem('cow_theme_id') && cached[theme === 'dark' ? 'dark' : 'light'];
+            if (state && state.vars) {
+                for (var name in state.vars) {
+                    if (name.indexOf('--cw-') === 0) document.documentElement.style.setProperty(name, state.vars[name]);
+                }
+                if (state.wallpaper) document.documentElement.setAttribute('data-wallpaper', state.wallpaper);
+                if (state.logo) document.documentElement.setAttribute('data-theme-logo', '');
+            }
+        } catch (e) {}
         if (localStorage.getItem('cow_sidebar_collapsed') === '1') {
             document.documentElement.classList.add('sidebar-collapsed');
         }
@@ -107,7 +138,7 @@
     })();
     </script>
 </head>
-<body class="h-screen overflow-hidden bg-gray-50 dark:bg-[#111111] text-slate-800 dark:text-slate-200 font-sans">
+<body class="h-screen overflow-hidden bg-canvas text-slate-800 dark:text-slate-200 font-sans">
 
 <!--#include templates/layout/login.html-->
 
@@ -149,6 +180,8 @@
 
 <!--#include templates/views/tasks.html-->
 
+<!--#include templates/views/task.html-->
+
 <!--#include templates/views/permissions.html-->
 
 <!--#include templates/views/kanban.html-->
@@ -169,7 +202,11 @@
 
 <!--#include templates/modals/mcp-editor.html-->
 
+<!--#include templates/modals/bash-settings.html-->
+
 <!--#include templates/modals/skill-add.html-->
+
+<!--#include templates/modals/theme-add.html-->
 
 <!--#include templates/modals/confirm-dialog.html-->
 
@@ -185,7 +222,13 @@
 
 <!--#include templates/modals/run-detail.html-->
 
+<!--#include templates/modals/task-board.html-->
+
 <!--#include templates/modals/menu-editor.html-->
+
+<!--#include templates/modals/share-dialogs.html-->
+
+<!--#include templates/modals/instance-dialogs.html-->
 
 <!--#include templates/modals/permissions-modals.html-->
 
@@ -202,6 +245,7 @@
     <script defer src="/assets/js/core/version.js"></script>
     <script defer src="/assets/js/core/i18n.js"></script>
     <script defer src="/assets/js/core/theme.js"></script>
+    <script defer src="/assets/js/core/themes.js"></script>
     <script defer src="/assets/js/core/utils.js"></script>
     <script defer src="/assets/js/core/markdown.js"></script>
     <script defer src="/assets/js/core/confirm.js"></script>
@@ -214,6 +258,9 @@
          validates against. Only registers a popstate listener at load time;
          the first route is applied from initApp(), once auth has settled. -->
     <script defer src="/assets/js/core/router.js"></script>
+    <!-- Declarations only; boot.js calls instanceBoot() before the first
+         backend request, and auth.js consults instanceActive() on a 401. -->
+    <script defer src="/assets/js/core/instances.js"></script>
 
     <!-- Ahead of chat/, not with the other views: chat/state.js computes
          sessionId at load time and activeSessionStorageKey() reads
@@ -234,6 +281,7 @@
     <script defer src="/assets/js/chat/render.js"></script>
     <script defer src="/assets/js/chat/timeline.js"></script>
     <script defer src="/assets/js/chat/new-chat.js"></script>
+    <script defer src="/assets/js/chat/session-status.js"></script>
 
     <script defer src="/assets/js/views/sessions.js"></script>
     <script defer src="/assets/js/views/config.js"></script>
@@ -245,6 +293,10 @@
     <script defer src="/assets/js/views/channels-feishu.js"></script>
     <script defer src="/assets/js/views/tasks.js"></script>
     <script defer src="/assets/js/views/tasks-modal.js"></script>
+    <script defer src="/assets/js/views/tasks-calendar.js"></script>
+    <script defer src="/assets/js/views/task-board.js"></script>
+    <script defer src="/assets/js/views/task-detail.js"></script>
+    <script defer src="/assets/js/chat/approvals.js"></script>
     <script defer src="/assets/js/views/skills.js"></script>
     <script defer src="/assets/js/views/memory.js"></script>
     <script defer src="/assets/js/views/doc-viewers.js"></script>
@@ -252,6 +304,9 @@
     <script defer src="/assets/js/views/logs.js"></script>
     <script defer src="/assets/js/views/artifacts.js"></script>
     <script defer src="/assets/js/views/menu-editor.js"></script>
+    <script defer src="/assets/js/views/shares.js"></script>
+    <script defer src="/assets/js/views/devices.js"></script>
+
     <!-- Custom business views. kingdee-i18n.js extends the I18N table built by
          core/i18n.js; it must therefore load after the core layer. -->
     <script defer src="/assets/js/views/kingdee-i18n.js"></script>

@@ -681,6 +681,14 @@ class AgentBridge:
         except Exception as e:
             logger.warning(f"[AgentBridge] Evolution trigger init failed: {e}")
 
+        try:
+            from agent.task.settings import is_enabled as task_enabled
+            if task_enabled():
+                from agent.task.runner import ensure_runner
+                ensure_runner(self)
+        except Exception as e:
+            logger.warning(f"[AgentBridge] Task runner init failed: {e}")
+
     def create_agent(self, system_prompt: str, tools: List = None, **kwargs) -> Agent:
         """
         Create the super agent with COW integration
@@ -721,7 +729,7 @@ class AgentBridge:
             description=kwargs.get("description", "AI Super Agent"),
             model=model,
             tools=tools,
-            max_steps=kwargs.get("max_steps", 15),
+            max_steps=kwargs.get("max_steps", 100),
             output_mode=kwargs.get("output_mode", "logger"),
             workspace_dir=kwargs.get("workspace_dir"),
             skill_manager=kwargs.get("skill_manager"),
@@ -1039,16 +1047,9 @@ class AgentBridge:
     @staticmethod
     def _strip_peer_address(query: str, peer) -> str:
         """Drop the leading "@name" aimed at *peer*; see ``_strip_address``."""
-        if not query:
-            return query
-        labels = [label for label in (peer.name, peer.id) if label]
-        pattern = (
-            r"^\s*@(?:"
-            + "|".join(re.escape(label) for label in sorted(labels, key=len, reverse=True))
-            + r")[\s,，:：、]*"
-        )
-        stripped = re.sub(pattern, "", query, count=1, flags=re.IGNORECASE)
-        return stripped if stripped.strip() else query
+        from agent.team_addressing import strip_address
+
+        return strip_address(query, [peer.name, peer.id])
 
     @staticmethod
     def _delegation_timeout() -> float:
@@ -1062,7 +1063,7 @@ class AgentBridge:
         try:
             if not conf().get("conversation_persistence", True):
                 return []
-            max_turns = conf().get("agent_max_context_turns", 20)
+            max_turns = conf().get("agent_max_context_turns", 30)
             saved = self.get_conversation_store(owner_agent_id).load_messages(
                 session_id, max_turns=max(3, max_turns // 2), with_authors=True
             )
@@ -1098,17 +1099,9 @@ class AgentBridge:
             profile = self.agent_registry.get(speaker_agent_id, require_enabled=False)
         except Exception:
             return query
-        labels = [label for label in (profile.name, profile.id) if label]
-        pattern = (
-            r"^\s*@(?:"
-            + "|".join(re.escape(label) for label in sorted(labels, key=len, reverse=True))
-            + r")[\s,，:：、]*"
-        )
-        stripped = re.sub(pattern, "", query, count=1, flags=re.IGNORECASE)
-        # An address with nothing after it is still a question — "@Ops" alone
-        # means "you, speak" — so it keeps the mention rather than reaching the
-        # Agent as an empty turn.
-        return stripped if stripped.strip() else query
+        from agent.team_addressing import strip_address
+
+        return strip_address(query, [profile.name, profile.id])
 
     @staticmethod
     def _attribute_to_speaker(messages: list, speaker_agent_id: str) -> list:
@@ -1382,17 +1375,17 @@ class AgentBridge:
     def _apply_session_project(self, agent, session_id: str, agent_id: str) -> None:
         """Retarget the agent's working directory to the session's project dir.
 
-        A no-op when the session has no project selected (clears any previous
-        override). Failures are swallowed: a bad project setting must not break
-        the chat, it just falls back to the default workspace.
+        Priority: explicit session project, channel-instance default, then the
+        Agent workspace (clears any previous override). Lookup failures fall
+        back to the workspace, but a configured channel directory that is gone
+        fails the turn rather than silently writing into the workspace.
         """
-        try:
-            from agent.workspace import project_store
-            project_dir = project_store.get_project_dir(session_id, agent_id)
-            if getattr(agent, "apply_project_dir", None):
-                agent.apply_project_dir(project_dir)
-        except Exception as e:
-            logger.debug(f"[AgentBridge] apply_session_project failed: {e}")
+        from channel.channel_instances import resolve_project_dir
+        # The namespace is part of the conversation identity, so guests and
+        # delegated turns resolve the same default without trusting message text.
+        project_dir = resolve_project_dir(session_id, agent_id)
+        if getattr(agent, "apply_project_dir", None):
+            agent.apply_project_dir(project_dir)
 
     def apply_session_prefs(
         self,
@@ -1489,6 +1482,31 @@ class AgentBridge:
         if cleared:
             logger.info(f"[AgentBridge] cleared engaged fallback on {cleared} model(s)")
         return cleared
+
+    def apply_runtime_limits(self) -> int:
+        """Push the configured step cap and context budget onto live agents.
+
+        Both are read once when an agent is built. Updating them in place keeps
+        each session's working context and prompt cache; a smaller budget is
+        enforced by the regular trim (with summary) at the start of the next
+        run. Evicting the agents instead would rebuild them from the store's
+        short, clipped restore window.
+
+        Returns the number of agents updated.
+        """
+        from bridge.agent_initializer import configured_runtime_limits
+
+        max_steps, max_context_tokens = configured_runtime_limits()
+        updated = 0
+        for _agent_id, _session_id, agent in self.iter_agent_instances():
+            agent.max_steps = max_steps
+            agent.max_context_tokens = max_context_tokens
+            updated += 1
+        logger.info(
+            f"[AgentBridge] Applied runtime limits to {updated} agent(s): "
+            f"max_steps={max_steps}, max_context_tokens={max_context_tokens}"
+        )
+        return updated
 
     def sync_session_messages_from_store(
         self, session_id: str, agent_id: str = None
@@ -1704,11 +1722,24 @@ class AgentBridge:
             original_tools = agent.tools
             filtered_tools = original_tools
             
-            # If this is a scheduled task execution, exclude scheduler tool to prevent recursion
-            if context and context.get("is_scheduled_task"):
-                filtered_tools = [tool for tool in agent.tools if tool.name != "scheduler"]
+            # Background runs must not schedule or spawn more background work,
+            # and only a task's own run has a task to pause for approval.
+            excluded_tools = set()
+            background = bool(context and (context.get("is_scheduled_task") or context.get("is_task")))
+            if background:
+                excluded_tools.update(("scheduler", "task"))
+            if not (context and context.get("is_task")):
+                excluded_tools.add("request_approval")
+            if excluded_tools and any(tool.name in excluded_tools for tool in agent.tools):
+                filtered_tools = [tool for tool in agent.tools if tool.name not in excluded_tools]
                 agent.tools = filtered_tools
-                logger.info(f"[AgentBridge] Scheduled task execution: excluded scheduler tool ({len(filtered_tools)}/{len(original_tools)} tools)")
+                if background:
+                    logger.info(
+                        f"[AgentBridge] Background run: excluded {sorted(excluded_tools)} "
+                        f"({len(filtered_tools)}/{len(original_tools)} tools)"
+                    )
+            else:
+                excluded_tools = set()
 
             if context and agent.tools:
                 for tool in agent.tools:
@@ -1736,6 +1767,7 @@ class AgentBridge:
             # guest speaker still reads and writes the shared one.
             agent._current_session_id = session_id
             agent._current_agent_id = resolved_agent_id
+            agent._current_context = context
 
             # Bound the in-memory context for scheduler sessions before each run.
             # Scheduler sessions are stable per-task and append every trigger,
@@ -1745,7 +1777,7 @@ class AgentBridge:
             if session_id and session_id.startswith("scheduler_"):
                 from config import conf
                 scheduler_keep_turns = max(
-                    1, int(conf().get("agent_max_context_turns", 20)) // 5
+                    1, int(conf().get("agent_max_context_turns", 30)) // 5
                 )
                 self._trim_in_memory_to_turns(agent, scheduler_keep_turns)
 
@@ -1777,6 +1809,12 @@ class AgentBridge:
             pre_persisted = self._pre_persist_user_message(
                 session_id, query, context, clear_history, resolved_agent_id
             )
+            if pre_persisted:
+                # Retry and edit address the turn by this seq. Announced now, so
+                # a client that stops the turn or sees it fail still has it.
+                user_seq = self._latest_user_seq(session_id, resolved_agent_id)
+                if user_seq is not None:
+                    event_handler.handle_event({"type": "user_stored", "data": {"user_seq": user_seq}})
 
             channel_type = (context.get("channel_type") or "") if context else ""
 
@@ -1789,13 +1827,15 @@ class AgentBridge:
                 messages = self._attribute_to_speaker(messages, speaker_agent_id)
                 messages = self._strip_speaker_prefix_from_messages(messages)
                 if messages:
-                    self._persist_messages(
+                    persisted = self._persist_messages(
                         session_id,
                         list(messages),
                         channel_type,
                         resolved_agent_id,
                         create_if_missing=not pre_persisted,
                     )
+                    if persisted is False:
+                        raise RuntimeError("conversation write failed; step remains pending")
 
             writer = StepWriter(write_reply, skip_query=pre_persisted) if session_id else None
 
@@ -1846,7 +1886,7 @@ class AgentBridge:
                     pass
 
                 # Restore original tools
-                if context and context.get("is_scheduled_task"):
+                if excluded_tools:
                     agent.tools = original_tools
 
                 # Log execution summary
@@ -1875,6 +1915,8 @@ class AgentBridge:
                 if pre_persisted and new_messages and new_messages[0].get("role") == "user":
                     new_messages = new_messages[1:]
                 writer.finish(new_messages)
+
+            self.remember_context_usage(agent, session_id, resolved_agent_id)
             
             # Record this user turn for the self-evolution idle trigger. Skip
             # scheduler-injected / scheduled-task sessions so internal runs do
@@ -1883,6 +1925,7 @@ class AgentBridge:
                 context and (
                     context.get("is_scheduled_task")
                     or context.get("is_delegated_task")
+                    or context.get("is_task")
                 )
             ):
                 try:
@@ -2173,6 +2216,9 @@ class AgentBridge:
                 "role": "user",
                 "content": [{"type": "text", "text": query}],
             }
+            display = context.get("display") if context else None
+            if display:
+                user_msg["extras"] = {"display": display}
             store.append_messages(session_id, [user_msg], channel_type=channel_type)
             return True
         except Exception as e:
@@ -2181,6 +2227,13 @@ class AgentBridge:
             )
             return False
 
+    def _latest_user_seq(self, session_id: str, agent_id: str = None) -> Optional[int]:
+        try:
+            return self.get_conversation_store(agent_id).get_latest_pair_seqs(session_id).get("user_seq")
+        except Exception as e:
+            logger.debug(f"[AgentBridge] Could not read the stored user seq: {e}")
+            return None
+
     def _persist_messages(
         self,
         session_id: str,
@@ -2188,7 +2241,7 @@ class AgentBridge:
         channel_type: str = "",
         agent_id: str = None,
         create_if_missing: bool = True,
-    ) -> None:
+    ) -> bool:
         """
         Persist new messages to the conversation store after each agent run.
 
@@ -2200,11 +2253,11 @@ class AgentBridge:
         instead of resurrecting the session without its question.
         """
         if not new_messages:
-            return
+            return True
         try:
             from config import conf
             if not conf().get("conversation_persistence", True):
-                return
+                return True
             # When deep-thinking display is disabled, strip "thinking" content
             # blocks before persisting so they don't resurface on history reload.
             # The in-memory message list keeps them intact for this run's
@@ -2223,10 +2276,12 @@ class AgentBridge:
         except Exception:
             thinking_enabled = False
 
-        messages_to_store = new_messages
-        if not thinking_enabled:
+        if thinking_enabled:
+            messages_to_store = self._unsign_thinking_blocks(new_messages)
+        else:
             messages_to_store = self._strip_thinking_blocks(new_messages)
 
+        stored = False
         try:
             store = self.get_conversation_store(agent_id)
             stored = store.append_messages(
@@ -2241,10 +2296,27 @@ class AgentBridge:
                     f"[AgentBridge] Session {session_id} was deleted mid-run, "
                     f"dropped {len(messages_to_store)} reply message(s)"
                 )
+            # A deleted session is an intentional discard, not a retryable failure.
+            return bool(stored) or not create_if_missing
         except Exception as e:
             logger.warning(
                 f"[AgentBridge] Failed to persist messages for session={session_id}: {e}"
             )
+            # Artifact indexing happens after the append committed; do not replay it.
+            return bool(stored)
+
+    def remember_context_usage(
+        self, agent, session_id: str, agent_id: str = None
+    ) -> None:
+        """Store the context usage a run ended on, so the chart survives a restart.
+        Best-effort: never fails the turn."""
+        if not session_id:
+            return
+        try:
+            store = self.get_conversation_store(agent_id)
+            store.set_context_usage(session_id, agent.get_context_usage())
+        except Exception as e:
+            logger.debug(f"[AgentBridge] Context usage snapshot skipped: {e}")
 
     # Marker used to identify scheduler-injected user messages so we can apply
     # a sliding window without touching real user turns. The legacy prefix
@@ -2260,6 +2332,7 @@ class AgentBridge:
         channel_type: str = "",
         task_description: str = "",
         agent_id: str = None,
+        run_id: str = "",
     ) -> None:
         """Add the visible output of a scheduled task to the receiver's session.
 
@@ -2274,6 +2347,9 @@ class AgentBridge:
             scheduler_inject_max_per_session (int, default 3):
                 Maximum scheduler-injected user/assistant pairs retained per
                 session. Older injections are pruned automatically.
+
+        ``run_id`` associates the stored pair with its scheduler execution;
+        callers without an id remain supported without guessing association.
 
         Content is truncated to 4000 chars to prevent a single high-volume task
         from bloating one entry, while staying long enough that the history
@@ -2299,9 +2375,14 @@ class AgentBridge:
             {"role": "assistant", "content": [{"type": "text", "text": content}]},
         ]
 
+        # Association is storage metadata, not a field in model messages.
+        persisted_messages = (
+            [dict(message, run_id=run_id) for message in messages] if run_id else messages
+        )
+
         # Persist first so the new pair gets a stable seq, then prune old
         # scheduler pairs in DB, then sync the in-memory agent.messages buffer.
-        self._persist_messages(session_id, messages, channel_type, agent_id)
+        self._persist_messages(session_id, persisted_messages, channel_type, agent_id)
 
         keep_last_n = max(int(conf().get("scheduler_inject_max_per_session", 3) or 0), 0)
         try:
@@ -2472,6 +2553,51 @@ class AgentBridge:
             f"for session={session_id} (keep_last_n={keep_last_n})"
         )
 
+    _TASK_MARKER = "[TASK]"
+    # Task results a chat keeps in its context; the board holds every one.
+    _TASK_KEEP_PER_SESSION = 5
+
+    def remember_task_output(
+        self,
+        session_id: str,
+        task_id: int,
+        title: str,
+        content: str,
+        channel_type: str = "",
+        agent_id: str = None,
+    ) -> None:
+        """Add a finished background task's result to the conversation it was
+        started from, so a follow-up there can build on it. The user-side
+        marker is hidden in the chat UI like the scheduler's."""
+        if not session_id or not content:
+            return
+        max_len = 4000
+        if len(content) > max_len:
+            content = content[:max_len].rstrip() + "…"
+        from agent.task.notify import done_heading
+
+        heading = done_heading(task_id, title, link=channel_type == "web")
+        messages = [
+            {"role": "user", "content": [{"type": "text", "text": f"{self._TASK_MARKER} #{task_id} {title}"}]},
+            {"role": "assistant", "content": [{"type": "text", "text": f"{heading}\n\n{content}"}]},
+        ]
+        self._persist_messages(session_id, messages, channel_type, agent_id)
+        keep = self._TASK_KEEP_PER_SESSION
+        try:
+            self.get_conversation_store(agent_id).prune_scheduled_messages(
+                session_id, keep_last_n=keep, markers=[self._TASK_MARKER]
+            )
+        except Exception as e:
+            logger.warning(f"[AgentBridge] Failed to prune task output in session={session_id}: {e}")
+        agent = self.get_cached_agent(session_id, agent_id=agent_id)
+        if agent:
+            try:
+                with agent.messages_lock:
+                    agent.messages.extend(messages)
+                    self._prune_scheduled_in_memory(agent, keep, markers=(self._TASK_MARKER,))
+            except Exception as e:
+                logger.warning(f"[AgentBridge] Failed to add task output to session={session_id}: {e}")
+
     @staticmethod
     def _trim_in_memory_to_turns(agent, keep_turns: int) -> None:
         """Bound ``agent.messages`` to the most recent ``keep_turns`` real
@@ -2528,7 +2654,7 @@ class AgentBridge:
             )
 
     @classmethod
-    def _prune_scheduled_in_memory(cls, agent, keep_last_n: int) -> None:
+    def _prune_scheduled_in_memory(cls, agent, keep_last_n: int, markers=None) -> None:
         """Mirror conversation_store.prune_scheduled_messages on agent.messages.
 
         Caller must hold ``agent.messages_lock``.
@@ -2536,7 +2662,9 @@ class AgentBridge:
         if keep_last_n < 0:
             keep_last_n = 0
 
-        markers = (cls._SCHEDULED_MARKER,) + cls._SCHEDULED_LEGACY_MARKERS
+        if markers is None:
+            markers = (cls._SCHEDULED_MARKER,) + cls._SCHEDULED_LEGACY_MARKERS
+        markers = tuple(markers)
 
         def _is_marker_user(msg) -> bool:
             if not isinstance(msg, dict) or msg.get("role") != "user":
@@ -2596,7 +2724,7 @@ class AgentBridge:
                 continue
             filtered_blocks = [
                 b for b in content
-                if not (isinstance(b, dict) and b.get("type") == "thinking")
+                if not (isinstance(b, dict) and b.get("type") in ("thinking", "redacted_thinking"))
             ]
             if len(filtered_blocks) == len(content):
                 cleaned.append(msg)
@@ -2604,6 +2732,41 @@ class AgentBridge:
                 new_msg = dict(msg)
                 new_msg["content"] = filtered_blocks
                 cleaned.append(new_msg)
+        return cleaned
+
+    @staticmethod
+    def _unsign_thinking_blocks(messages: list) -> list:
+        """Return a shallow copy of messages with signed thinking stored as plain reasoning.
+
+        A signature is only needed within the run that produced it, and its
+        reasoning is truncated for storage like any other, which would void it.
+        Unsigned thinking is never sent back to Claude, so drop the signature
+        and the opaque redacted_thinking blocks.
+        """
+        from agent.protocol.agent_stream import _truncate_reasoning_for_storage
+
+        cleaned = []
+        for msg in messages:
+            content = msg.get("content") if isinstance(msg, dict) and msg.get("role") == "assistant" else None
+            if not isinstance(content, list) or not any(
+                isinstance(b, dict) and (
+                    b.get("type") == "redacted_thinking"
+                    or (b.get("type") == "thinking" and "signature" in b)
+                )
+                for b in content
+            ):
+                cleaned.append(msg)
+                continue
+            blocks = []
+            for b in content:
+                if isinstance(b, dict) and b.get("type") == "redacted_thinking":
+                    continue
+                if isinstance(b, dict) and b.get("type") == "thinking" and "signature" in b:
+                    if not b.get("thinking"):
+                        continue
+                    b = {"type": "thinking", "thinking": _truncate_reasoning_for_storage(b["thinking"])}
+                blocks.append(b)
+            cleaned.append({**msg, "content": blocks})
         return cleaned
 
     def clear_session(self, session_id: str, agent_id: str = None):

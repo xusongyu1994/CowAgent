@@ -8,6 +8,7 @@ import threading
 from datetime import datetime
 from typing import Dict, List, Optional
 from common.atomic_write import write_text_atomic
+from common.log import logger
 from common.utils import expand_path
 
 
@@ -79,12 +80,13 @@ class TaskStore:
         store_dir = os.path.dirname(self.store_path) or "."
         os.makedirs(store_dir, exist_ok=True)
     
-    def load_tasks(self) -> Dict[str, dict]:
+    def load_tasks(self, strict: bool = False) -> Dict[str, dict]:
         """
         Load all tasks from storage
         
         Returns:
-            Dictionary of task_id -> task_data
+            Dictionary of task_id -> task_data. An unreadable store reads as
+            empty, or raises ValueError when ``strict``.
         """
         with self.lock:
             if not os.path.exists(self.store_path) and not os.path.exists(f"{self.store_path}.bak"):
@@ -99,6 +101,8 @@ class TaskStore:
                 backup_text, tasks = _read_tasks(f"{self.store_path}.bak")
             except Exception as e:
                 print(f"Error loading task backup: {e}")
+                if strict:
+                    raise ValueError(f"unrecoverable task store: {self.store_path}") from e
                 return {}
 
             # Repair the primary before a later save copies it into .bak.
@@ -128,8 +132,9 @@ class TaskStore:
                 if os.path.exists(self.store_path):
                     backup_path = f"{self.store_path}.bak"
                     try:
-                        with open(self.store_path, 'r', encoding='utf-8') as src:
-                            previous = src.read()
+                        # A failed recovery can leave the primary corrupt.
+                        # Never replace the usable backup with that primary.
+                        previous, _ = _read_tasks(self.store_path)
                         write_text_atomic(backup_path, previous)
                     except Exception:
                         pass
@@ -159,7 +164,8 @@ class TaskStore:
             True if successful
         """
         with self.lock:
-            tasks = self.load_tasks()
+            # Strict: saving over a store that failed to load would erase it.
+            tasks = self.load_tasks(strict=True)
             task_id = task.get("id")
 
             if not task_id:
@@ -172,21 +178,24 @@ class TaskStore:
             self.save_tasks(tasks)
         return True
     
-    def update_task(self, task_id: str, updates: dict) -> bool:
+    def update_task(self, task_id: str, updates: dict, *, missing_ok: bool = False) -> bool:
         """
         Update an existing task
         
         Args:
             task_id: Task ID
             updates: Dictionary of fields to update
+            missing_ok: Skip the update if the task has been deleted
             
         Returns:
-            True if successful
+            True if updated, or False if missing and missing_ok is set
         """
         with self.lock:
             tasks = self.load_tasks()
 
             if task_id not in tasks:
+                if missing_ok:
+                    return False
                 raise ValueError(f"Task '{task_id}' not found")
 
             tasks[task_id].update(updates)
@@ -195,6 +204,41 @@ class TaskStore:
             self.save_tasks(tasks)
         return True
     
+    def finish_scheduled_run(self, task_id: str, expected: dict,
+                             updates: Optional[dict], *, last_run_at: str) -> bool:
+        """Advance/remove only the scheduling state the completed run observed.
+
+        A user can edit or delete a task while its callback is running. Compare
+        under the store lock so completion cannot overwrite a newer schedule.
+        ``updates=None`` consumes an unchanged one-time task. If its schedule
+        changed, retain that edit but record that the previous run completed.
+        """
+        with self.lock:
+            tasks = self.load_tasks()
+            current = tasks.get(task_id)
+            if current is None:
+                return False
+            if any(
+                current.get(key) != expected.get(key)
+                for key in ("schedule", "next_run_at")
+            ):
+                current["last_run_at"] = last_run_at
+                current["updated_at"] = datetime.now().isoformat()
+                self.save_tasks(tasks)
+                logger.debug(
+                    f"[Scheduler] Task {task_id} changed during execution; "
+                    "recorded completion without advancing its edited schedule"
+                )
+                return False
+            if updates is None:
+                del tasks[task_id]
+            else:
+                current.update(updates)
+                current["last_run_at"] = last_run_at
+                current["updated_at"] = datetime.now().isoformat()
+            self.save_tasks(tasks)
+            return True
+
     def delete_task(self, task_id: str) -> bool:
         """
         Delete a task

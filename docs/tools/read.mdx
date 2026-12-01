@@ -1,6 +1,6 @@
 ---
 title: read - File Read
-description: Read file content
+description: "The read tool reads text, PDF, Word, Excel and PowerPoint files and image metadata with line numbers, up to 2,000 lines or 50 KB per call, with offset paging and credential protection."
 ---
 
 Read file content. Supports text files, PDF, Office documents (Word / Excel / PPT), images (returns metadata), and more.
@@ -38,6 +38,8 @@ A single read is capped at 2000 lines or 50KB; beyond that the output is truncat
 ## Credential protection
 
 `~/.cow/.env`, which holds API keys, cannot be read through this tool. Use the `env_config` tool instead.
+
+Other files can be read as usual, but API keys from `config.json`, `~/.cow/.env` and the environment are masked (for example `sk-*****b06`) in the output of every tool before the model sees it.
 
 ## Use Cases
 

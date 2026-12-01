@@ -173,9 +173,24 @@ def build_agent_system_prompt(
         except Exception as e:
             logger.debug(f"Permission prompt section skipped: {e}")
 
-    # 5. Project context files (AGENT.md, USER.md, RULE.md - define the persona)
+    # 4.6 External content. Only when the user turned marking on and a tool
+    # that reads the outside world is offered; otherwise nothing is added.
+    if tools:
+        try:
+            from agent.security import external_content
+
+            sections.extend(external_content.prompt_section(tools, language))
+        except Exception as e:
+            logger.debug(f"External content prompt section skipped: {e}")
+
+    # 5. User identity 已在最前面（§0）注入，此处不再重复；保留上游的编号注释。
+    # 6. Project context files (AGENT.md, USER.md, RULE.md - define the persona)
     if context_files:
         sections.extend(_build_context_files_section(context_files, language))
+
+    # 6.5 Sections contributed by enabled plugins (short and labeled)
+    from agent import plugin
+    sections.extend(plugin.prompt_sections(language=language, workspace_dir=workspace_dir))
 
     # 7. Runtime info (meta info, goes last)
     if runtime_info:
@@ -228,6 +243,7 @@ def _build_tooling_section(tools: List[Any], language: str) -> List[str]:
             "ls": "list directory contents",
             "search_files": "search inside files by regex, or find files by name",
             "bash": "run shell commands",
+            "python": "run Python code (this device has no shell)",
             "terminal": "manage background processes",
             "web_search": "web search",
             "web_fetch": "fetch URL content",
@@ -240,6 +256,7 @@ def _build_tooling_section(tools: List[Any], language: str) -> List[str]:
             "send": "send a local file to the user (local files only; put URLs directly in the reply text)",
             "vision": "analyze images (recognition, description, OCR, etc.)",
             "subagent": "hand a self-contained task to a sub agent and get back only its conclusion",
+            "task": "manage this conversation's background tasks: create (only when the user asks), check, follow up, stop",
         }
     else:
         core_summaries = {
@@ -249,6 +266,7 @@ def _build_tooling_section(tools: List[Any], language: str) -> List[str]:
             "ls": "列出目录内容",
             "search_files": "按正则搜索文件内容，或按文件名查找文件",
             "bash": "执行shell命令",
+            "python": "运行 Python 代码（本设备没有 shell）",
             "terminal": "管理后台进程",
             "web_search": "网络搜索",
             "web_fetch": "获取URL内容",
@@ -261,15 +279,16 @@ def _build_tooling_section(tools: List[Any], language: str) -> List[str]:
             "send": "发送本地文件给用户（仅限本地文件，URL直接放在回复文本中）",
             "vision": "分析图片内容（识别、描述、OCR文字提取等）",
             "subagent": "把一件自成一体的任务交给子 Agent，只拿回它的结论",
+            "task": "管理本会话的后台任务：创建（仅在用户明确要求时）、查询、补充要求、停止",
         }
 
     # Preferred display order
     tool_order = [
         "read", "write", "edit", "ls", "search_files",
-        "bash", "terminal",
+        "bash", "python", "terminal",
         "web_search", "web_fetch", "browser",
         "memory_search", "memory_get",
-        "env_config", "time", "scheduler", "send", "vision", "subagent",
+        "env_config", "time", "scheduler", "task", "send", "vision", "subagent",
     ]
 
     # Build name -> summary mapping for available tools
@@ -317,7 +336,7 @@ def _build_tooling_section(tools: List[Any], language: str) -> List[str]:
             # belong in the description, which it reads once it looks.
             lines.insert(
                 -1,
-                "- Hand a self-contained task that needs research, search or information gathering to `subagent`: one task, or several at once via tasks running in parallel; it brings back the conclusion",
+                "- Hand a self-contained task that needs deep research or broad information gathering to `subagent`: one task, or several at once via tasks running in parallel; it brings back the conclusion",
             )
     else:
         lines = [
@@ -338,7 +357,7 @@ def _build_tooling_section(tools: List[Any], language: str) -> List[str]:
         if has_subagent:
             lines.insert(
                 -1,
-                "- 需要深入调研、搜索或信息采集的独立任务，交给 `subagent`：可以单个任务，也可以用 tasks 同时执行多个任务，`subagent` 负责把结论带回来",
+                "- 需要深度调研或大范围信息采集的独立任务，交给 `subagent`：可以单个任务，也可以用 tasks 同时执行多个任务，`subagent` 负责把结论带回来",
             )
 
     return lines
@@ -505,13 +524,13 @@ def _build_memory_section(
             "",
             "In the following cases, **proactively** write info to memory files (no need to tell the user):",
             "",
-            "- The user asks you to remember something, or uses words like \"remember\", \"from now on\", \"always\", \"never\", \"prefer\"",
+            "- The user asks you to remember something, or uses words like \"remember\", \"from now on\", \"always\", \"never\", \"prefer\", \"default\"",
             "- The user shares important personal preferences, habits or decisions",
             "- The conversation produces an important conclusion, plan or agreement",
             "- A complex task is completed and the key steps and results are worth recording",
             "",
         "**Storage rules**:",
-        f"- Long-term core info → `{mem_md}`",
+        f"- Long-term core info, including what the user asked you to remember or set as a default → `{mem_md}`",
         f"- Today's events/progress → `{mem_dir}/{today_file}`",
         f"- Structured knowledge → `{kb_dir}/` (see the knowledge system)",
             "- Append → `edit` tool with empty oldText",
@@ -543,13 +562,13 @@ def _build_memory_section(
             "",
             "遇到以下情况时，**主动**将信息写入记忆文件（无需告知用户）：",
             "",
-            "- 用户要求记住某些信息，或使用了「记住」「以后」「总是」「不要」「偏好」等表达",
+            "- 用户要求记住某些信息，或使用了「记住」「以后」「总是」「不要」「偏好」「默认」等表达",
             "- 用户分享了重要的个人偏好、习惯、决策",
             "- 对话中产生了重要的结论、方案、约定",
             "- 完成了复杂任务，值得记录关键步骤和结果",
             "",
             "**存储规则**:",
-            f"- 长期核心信息 → `{mem_md}`",
+            f"- 长期核心信息，包括用户要求记住的内容、设定的默认做法 → `{mem_md}`",
             f"- 当天事件/进展 → `{mem_dir}/{today_file}`",
             f"- 结构化知识 → `{kb_dir}/`（见知识系统）",
             "- 追加 → `edit` 工具，oldText 留空",
@@ -569,7 +588,8 @@ def _build_memory_section(
 # memory_search, and the prompt says so.
 _INDEX_FULL_CHARS = 8000
 _INDEX_MAX_CHARS = 20000
-_INDEX_ENTRY_RE = re.compile(r"^\s*[-*]\s+\[[^\]]*\]\([^)]*\)")
+# Titles come from each page's H1 and may contain brackets ("[WIP] Plan").
+_INDEX_ENTRY_RE = re.compile(r"^\s*[-*]\s+\[.*?\]\([^)]*\)")
 
 
 def _compact_knowledge_index(content: str) -> Tuple[str, int, bool]:
@@ -952,10 +972,7 @@ def _build_workspace_section(
                 "",
             ]
 
-    # Cloud deployment: inject websites directory info and access URL
-    cloud_website_lines = _build_cloud_website_section(workspace_dir)
-    if cloud_website_lines:
-        lines.extend(cloud_website_lines)
+    lines.extend(_build_publish_section(workspace_dir))
     
     return lines
 
@@ -1030,18 +1047,17 @@ def _build_project_workspace_section(
                 "",
             ]
 
-    cloud_website_lines = _build_cloud_website_section(workspace_dir)
-    if cloud_website_lines:
-        lines.extend(cloud_website_lines)
+    lines.extend(_build_publish_section(workspace_dir))
     return lines
 
 
-def _build_cloud_website_section(workspace_dir: str) -> List[str]:
-    """Build cloud website access prompt when cloud deployment is configured."""
+def _build_publish_section(workspace_dir: str) -> List[str]:
+    """Build the file sharing rules when the websites/ dir has a public URL."""
     try:
-        from common.cloud_client import build_website_prompt
-        return build_website_prompt(workspace_dir)
-    except Exception:
+        from common.publish import build_publish_prompt
+        return build_publish_prompt(workspace_dir)
+    except Exception as e:
+        logger.warning(f"[PromptBuilder] publish rules skipped: {e}")
         return []
 
 

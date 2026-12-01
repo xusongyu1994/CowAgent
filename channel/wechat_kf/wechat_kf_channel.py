@@ -21,6 +21,7 @@ import xml.etree.ElementTree as ET
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
+from urllib.parse import urlparse
 
 import requests
 import web
@@ -59,6 +60,7 @@ KF_API_BASE = "https://qyapi.weixin.qq.com/cgi-bin/kf"
 SYNC_MSG_LIMIT = 1000
 _MAX_REMOTE_IMAGE_BYTES = 20 * 1024 * 1024
 _MAX_REMOTE_VIDEO_BYTES = 10 * 1024 * 1024
+_MAX_REMOTE_FILE_BYTES = 20 * 1024 * 1024
 _MAX_REMOTE_MEDIA_SECONDS = 60
 
 @singleton
@@ -179,16 +181,39 @@ class WechatKfChannel(ChatChannel):
                 logger.info(
                     "[wechat_kf] text too long, split into {} parts".format(len(texts))
                 )
+            # `_post_send_msg` reports a rejection as `errcode` in the body, not
+            # as an exception, so a loop that ignores it tells the caller the
+            # answer went out. The scheduler reads a silent return as
+            # "delivered" (see weixin_channel.send) and would then record the
+            # run as successful, drop the delivery error and never retry.
+            # Raises only when every part was refused; a partial delivery still
+            # logs and lets the remaining parts through.
+            rejected = 0
+            reason = ""
             for i, text in enumerate(texts):
-                self._send_text(external_userid, open_kfid, text)
+                resp = self._send_text(external_userid, open_kfid, text)
+                if isinstance(resp, dict) and resp.get("errcode"):
+                    rejected += 1
+                    reason = "errcode={} errmsg={}".format(
+                        resp.get("errcode"), resp.get("errmsg", ""))
                 if i != len(texts) - 1:
                     time.sleep(0.5)
+            if rejected == len(texts):
+                raise RuntimeError(
+                    "[wechat_kf] all {} text part(s) rejected for {}: {}".format(
+                        len(texts), external_userid, reason))
+            if rejected:
+                logger.error(
+                    "[wechat_kf] {}/{} text part(s) rejected for {}: {}".format(
+                        rejected, len(texts), external_userid, reason))
             logger.info("[wechat_kf] Do send text to {}: {}".format(receiver, reply_text))
 
         elif reply.type == ReplyType.VOICE:
             file_path = reply.content
+            owned = [file_path]
             try:
                 amr_file = os.path.splitext(file_path)[0] + ".amr"
+                owned.append(amr_file)
                 any_to_amr(file_path, amr_file)
                 duration, files = split_audio(amr_file, 60 * 1000)
                 if len(files) > 1:
@@ -197,6 +222,7 @@ class WechatKfChannel(ChatChannel):
                             duration / 1000.0, len(files)
                         )
                     )
+                owned += files
                 media_ids = []
                 for path in files:
                     with open(path, "rb") as f:
@@ -210,12 +236,12 @@ class WechatKfChannel(ChatChannel):
             except WeChatClientException as e:
                 logger.error("[wechat_kf] upload voice failed: {}".format(e))
                 return
-
-            for path in {file_path, amr_file, *files}:
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
+            finally:
+                for path in owned:
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
 
             for media_id in media_ids:
                 self._send_voice(external_userid, open_kfid, media_id)
@@ -282,10 +308,19 @@ class WechatKfChannel(ChatChannel):
                 self._send_text(external_userid, open_kfid, text_content)
                 time.sleep(0.3)
             local_path = file_path[7:] if file_path.startswith("file://") else file_path
+            is_remote = local_path.startswith(("http://", "https://"))
+            name = getattr(reply, "file_name", "") or os.path.basename(
+                urlparse(local_path).path if is_remote else local_path) or "file"
             try:
-                with open(local_path, "rb") as f:
-                    data = f.read()
-                response = self.client.media.upload("file", (os.path.basename(local_path), data))
+                if is_remote:
+                    storage = self._read_media(local_path, _MAX_REMOTE_FILE_BYTES)
+                    if storage is None:
+                        return
+                    data = storage.getvalue()
+                else:
+                    with open(local_path, "rb") as f:
+                        data = f.read()
+                response = self.client.media.upload("file", (name, data))
             except (OSError, WeChatClientException) as e:
                 logger.error("[wechat_kf] upload file failed: {}".format(e))
                 return
@@ -366,6 +401,9 @@ class WechatKfChannel(ChatChannel):
                 ftype = "image" if kf_msg.ctype == ContextType.IMAGE else "file"
                 try:
                     kf_msg.prepare()  # download to local tmp path
+                    # prepare() swallows a failed download; never hand the agent a missing path.
+                    if not kf_msg.content or not os.path.exists(kf_msg.content):
+                        raise FileNotFoundError(kf_msg.content or "<empty path>")
                     file_cache.add(session_id, kf_msg.content, file_type=ftype)
                     logger.info(
                         "[wechat_kf] {} cached for session {}: {}".format(

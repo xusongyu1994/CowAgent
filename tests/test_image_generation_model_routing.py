@@ -1,8 +1,8 @@
 """Routing and default-model tests for the image-generation skill.
 
-Covers the gpt-image-2.5 family: the new ids must resolve to the OpenAI
-provider, and the recommended default must be gpt-image-2.5-flare on both
-the OpenAI and LinkAI backends.
+Covers the gpt-image-2.x families: the ids must resolve to the OpenAI
+provider, the recommended default must be gpt-image-2.5-flare on both the
+OpenAI and LinkAI backends, and gpt-image-2.6 must default to high quality.
 """
 
 import importlib.util
@@ -28,6 +28,8 @@ SPEC.loader.exec_module(image_generation)
 @pytest.mark.parametrize(
     "model",
     [
+        "gpt-image-2.6-flare",
+        "gpt-image-2.6-sunburst",
         "gpt-image-2.5-flare",
         "gpt-image-2.5-sunburst",
         "gpt-image-2.5-flare-2026-09-09",
@@ -68,3 +70,41 @@ def test_empty_model_falls_back_to_default():
         model="",
     )
     assert provider.model == "gpt-image-2.5-flare"
+
+
+@pytest.mark.parametrize(
+    "model, quality, expected",
+    [
+        ("gpt-image-2.6-flare", None, "high"),
+        ("GPT-Image-2.6-Sunburst", None, "high"),
+        ("gpt-image-2.6-flare", "low", "low"),
+        ("gpt-image-2.5-flare", None, None),
+        ("gemini-nano-banana-2.1", None, None),
+    ],
+)
+def test_default_quality(model, quality, expected):
+    assert image_generation._default_quality(model, quality) == expected
+
+
+@pytest.mark.parametrize(
+    "model, expected",
+    [
+        ("gpt-image-2.6-flare", "high"),
+        ("", None),
+    ],
+)
+def test_openai_provider_default_quality(monkeypatch, model, expected):
+    provider = image_generation.OpenAIProvider(
+        api_key="k",
+        api_base="https://api.openai.com/v1",
+        model=model,
+    )
+    sent = {}
+
+    def fake_create(prompt, *, quality, size, output_dir):
+        sent["quality"] = quality
+        return ["/tmp/out.png"]
+
+    monkeypatch.setattr(provider, "_create", fake_create)
+    provider.generate("a cat")
+    assert sent["quality"] == expected

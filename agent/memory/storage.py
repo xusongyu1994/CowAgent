@@ -13,7 +13,7 @@ import sqlite3
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from agent.memory.vector_backend import (
     SQLiteVectorBackend,
@@ -118,7 +118,12 @@ class MemoryChunk:
 
 @dataclass
 class SearchResult:
-    """Search result with score and snippet"""
+    """Search result with score and snippet.
+
+    ``chunk_id`` is the storage-level chunk identity: hard-split pieces of one
+    long line share (path, start_line, end_line) but have distinct ids, so any
+    per-chunk keying (fusion dedup, hit bookkeeping) must use the id.
+    """
     path: str
     start_line: int
     end_line: int
@@ -126,6 +131,7 @@ class SearchResult:
     snippet: str
     source: str
     user_id: Optional[str] = None
+    chunk_id: Optional[str] = None
 
 
 class MemoryStorage:
@@ -393,9 +399,15 @@ class MemoryStorage:
                 hash TEXT NOT NULL,
                 metadata TEXT,
                 created_at INTEGER DEFAULT (strftime('%s', 'now')),
-                updated_at INTEGER DEFAULT (strftime('%s', 'now'))
+                updated_at INTEGER DEFAULT (strftime('%s', 'now')),
+                hit_count INTEGER NOT NULL DEFAULT 0,
+                last_hit_at INTEGER
             )
         """)
+
+        # Older builds created chunks without hit tracking; add the columns
+        # in place so an existing index keeps working without a rebuild.
+        self._migrate_hit_columns()
 
         # Create indexes
         self.conn.execute("""
@@ -439,15 +451,21 @@ class MemoryStorage:
                     (_FTS_REBUILD_PENDING,),
                 )
                 repair_pending = True
+            if self._migrate_legacy_fts_triggers():
+                repair_pending = True
             self._create_fts5_objects(self.conn)
 
         # Create trigram FTS5 table for CJK / mixed-language search
         self.trigram_fts5_available = False
         if self.fts5_available:
             try:
-                if self._migrate_legacy_trigram_update_trigger():
-                    repair_pending = True
                 self._create_trigram_objects(self.conn)
+                # CREATE ... IF NOT EXISTS says nothing when the table is
+                # already there: SQLite skips it without loading the module, so
+                # a database written by a build with the trigram tokenizer looks
+                # healthy to one without it, right up until a trigger fires.
+                # Touch the table to find out now.
+                self.conn.execute("SELECT 1 FROM chunks_fts_trigram LIMIT 1").fetchone()
                 self.trigram_fts5_available = True
                 # An empty chunks table has nothing to backfill; its trigram
                 # index is kept complete by the triggers from here on.
@@ -461,7 +479,7 @@ class MemoryStorage:
             except Exception:
                 from common.log import logger
                 logger.warning("[MemoryStorage] trigram FTS5 unavailable, CJK search will use LIKE fallback", exc_info=True)
-                self.trigram_fts5_available = False
+                self._disable_trigram_index()
 
         # Create files metadata table
         self.conn.execute("""
@@ -478,33 +496,70 @@ class MemoryStorage:
         self.conn.commit()
         self._schedule_maintenance(repair_pending)
 
-    def _migrate_legacy_trigram_update_trigger(self) -> bool:
-        """Replace the legacy chunks_trigram_au trigger if present.
+    def _disable_trigram_index(self):
+        """Detach a trigram index this build cannot open.
 
-        Older versions synced updates with a bare
-        "UPDATE chunks_fts_trigram SET ...", which corrupts the external-content
-        trigram index on chunk updates. We detect that shape via the stored
-        trigger SQL, drop it (dropping a trigger touches no data), and flag a
-        trigram rebuild so any already-damaged index is repaired in the
-        background. Returns True when the rebuild was flagged.
+        The table and its triggers live in the database file, so one written by
+        a build that has the trigram tokenizer (SQLite 3.34+) makes *every*
+        insert, update and delete on ``chunks`` fail with "no such tokenizer:
+        trigram" once an older build opens it - the triggers fire on all three.
+        That is the whole memory and knowledge index, not just CJK search.
+
+        Only the triggers are dropped: dropping the table itself runs the
+        module's destructor, which fails for the same reason. The orphan table
+        is harmless while no trigger writes to it, and searches already gate on
+        ``trigram_fts5_available``. Clearing the backfill flag is what makes a
+        later open by a capable build rebuild the index over the writes it
+        missed.
         """
         try:
-            row = self.conn.execute(
-                "SELECT sql FROM sqlite_master WHERE type='trigger' "
-                "AND name='chunks_trigram_au'"
-            ).fetchone()
+            for trigger in ("chunks_trigram_ai", "chunks_trigram_ad", "chunks_trigram_au"):
+                self.conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+            self.conn.execute("DELETE FROM _meta WHERE key = ?", (_TRIGRAM_DONE,))
         except Exception:
+            from common.log import logger
+            logger.warning("[MemoryStorage] Failed to drop trigram triggers", exc_info=True)
+
+    def _migrate_hit_columns(self):
+        """Add hit tracking columns to a chunks table created by an older build.
+
+        PRAGMA table_info is metadata-only, so the check is cheap enough to run
+        on every open; ALTER TABLE only fires when the columns are missing.
+        """
+        cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(chunks)")}
+        if "hit_count" not in cols:
+            self.conn.execute(
+                "ALTER TABLE chunks ADD COLUMN hit_count INTEGER NOT NULL DEFAULT 0"
+            )
+        if "last_hit_at" not in cols:
+            self.conn.execute("ALTER TABLE chunks ADD COLUMN last_hit_at INTEGER")
+
+    def _migrate_legacy_fts_triggers(self) -> bool:
+        """Drop external-content triggers that cannot read the previous row text.
+
+        AFTER DELETE/UPDATE triggers must feed FTS5 the old column values, so the
+        old shapes are dropped here and recreated by ``_create_*_objects``. Only
+        the original trigram UPDATE trigger flags a rebuild; other stale entries
+        are left to the integrity scan, which rebuilds an index it finds damaged.
+        Returns True when a rebuild was flagged.
+        """
+        legacy = []
+        for trigger, table, operation in (
+            ("chunks_ad", "chunks_fts", "DELETE FROM"),
+            ("chunks_au", "chunks_fts", "UPDATE"),
+            ("chunks_trigram_ad", "chunks_fts_trigram", "DELETE FROM"),
+            ("chunks_trigram_au", "chunks_fts_trigram", "UPDATE"),
+        ):
+            row = self.conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",
+                (trigger,),
+            ).fetchone()
+            if row and row[0] and f"{operation} {table}".upper() in " ".join(row[0].upper().split()):
+                legacy.append(trigger)
+        for trigger in legacy:
+            self.conn.execute(f"DROP TRIGGER {trigger}")
+        if "chunks_trigram_au" not in legacy:
             return False
-        if not row or not row[0]:
-            return False
-        if "UPDATE chunks_fts_trigram" not in row[0]:
-            return False
-        from common.log import logger
-        logger.warning(
-            "[MemoryStorage] Replacing legacy chunks_trigram_au trigger; "
-            "rebuilding the trigram index in the background."
-        )
-        self.conn.execute("DROP TRIGGER IF EXISTS chunks_trigram_au")
         self.conn.execute("DELETE FROM _meta WHERE key = ?", (_TRIGRAM_DONE,))
         return True
 
@@ -558,15 +613,16 @@ class MemoryStorage:
         """)
         conn.execute("""
             CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
-                DELETE FROM chunks_fts WHERE rowid = old.rowid;
+                INSERT INTO chunks_fts(chunks_fts, rowid, text, id, user_id, path, source, scope)
+                VALUES ('delete', old.rowid, old.text, old.id, old.user_id, old.path, old.source, old.scope);
             END
         """)
         conn.execute("""
             CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE ON chunks BEGIN
-                UPDATE chunks_fts SET text = new.text, id = new.id,
-                                     user_id = new.user_id, path = new.path,
-                                     source = new.source, scope = new.scope
-                WHERE rowid = new.rowid;
+                INSERT INTO chunks_fts(chunks_fts, rowid, text, id, user_id, path, source, scope)
+                VALUES ('delete', old.rowid, old.text, old.id, old.user_id, old.path, old.source, old.scope);
+                INSERT INTO chunks_fts(rowid, text, id, user_id, path, source, scope)
+                VALUES (new.rowid, new.text, new.id, new.user_id, new.path, new.source, new.scope);
             END
         """)
 
@@ -603,7 +659,8 @@ class MemoryStorage:
         conn.execute("""
             CREATE TRIGGER IF NOT EXISTS chunks_trigram_ad
             AFTER DELETE ON chunks BEGIN
-                DELETE FROM chunks_fts_trigram WHERE rowid = old.rowid;
+                INSERT INTO chunks_fts_trigram(chunks_fts_trigram, rowid, text, id, user_id, path, source, scope)
+                VALUES ('delete', old.rowid, old.text, old.id, old.user_id, old.path, old.source, old.scope);
             END
         """)
         # External-content FTS5 requires the delete+insert pattern on
@@ -770,7 +827,68 @@ class MemoryStorage:
             return None
         
         return self._row_to_chunk(row)
-    
+
+    def record_hits(self, keys: List[Tuple[Optional[str], str, int, int]]):
+        """Count one retrieval hit per chunk key.
+
+        Keys are fusion keys ``(chunk_id, path, start_line, end_line)``: the
+        id pins the exact chunk, so hard-split sibling pieces of one line no
+        longer all get credited for a hit that matched a single piece. A
+        missing id falls back to the positional triple.
+
+        Called from the search path, so it stays a single small transaction
+        that only touches the matched rows. Callers are expected to wrap it in
+        try/except: bookkeeping must never break the search that produced it.
+        """
+        if not keys:
+            return
+        by_id = [key[0] for key in keys if key[0]]
+        triples = [key[1:] for key in keys if not key[0]]
+        with self._lock:
+            try:
+                if by_id:
+                    self.conn.executemany(
+                        "UPDATE chunks SET hit_count = hit_count + 1, "
+                        "last_hit_at = strftime('%s', 'now') WHERE id = ?",
+                        [(chunk_id,) for chunk_id in by_id],
+                    )
+                if triples:
+                    self.conn.executemany(
+                        "UPDATE chunks SET hit_count = hit_count + 1, "
+                        "last_hit_at = strftime('%s', 'now') "
+                        "WHERE path = ? AND start_line = ? AND end_line = ?",
+                        triples,
+                    )
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
+
+    def get_hit_stats(
+        self, keys: List[Tuple[Optional[str], str, int, int]]
+    ) -> Dict[Tuple[Optional[str], str, int, int], Tuple[int, Optional[int]]]:
+        """Read (hit_count, last_hit_at) per fusion key; absent keys are omitted."""
+        stats: Dict[Tuple[Optional[str], str, int, int], Tuple[int, Optional[int]]] = {}
+        for key in keys:
+            chunk_id, path, start_line, end_line = key
+            if chunk_id:
+                row = self.conn.execute(
+                    "SELECT hit_count, last_hit_at FROM chunks WHERE id = ? LIMIT 1",
+                    (chunk_id,),
+                ).fetchone()
+            else:
+                row = self.conn.execute(
+                    "SELECT hit_count, last_hit_at FROM chunks "
+                    "WHERE path = ? AND start_line = ? AND end_line = ? LIMIT 1",
+                    (path, start_line, end_line),
+                ).fetchone()
+            if row:
+                stats[key] = (
+                    int(row["hit_count"] or 0),
+                    row["last_hit_at"],
+                )
+        return stats
+
     def search_vector(
         self,
         query_embedding: List[float],
@@ -800,6 +918,7 @@ class MemoryStorage:
                 snippet=self._truncate_text(match.metadata["text"], 500),
                 source=match.metadata["source"],
                 user_id=match.metadata.get("user_id"),
+                chunk_id=match.id,
             )
             for match in matches
         ]
@@ -908,7 +1027,8 @@ class MemoryStorage:
                     score=self._bm25_rank_to_score(row['rank']),
                     snippet=self._truncate_text(row['text'], 500),
                     source=row['source'],
-                    user_id=row['user_id']
+                    user_id=row['user_id'],
+                    chunk_id=row['id'],
                 )
                 for row in rows
             ]
@@ -931,7 +1051,15 @@ class MemoryStorage:
         tokens (3+ chars) so it can serve as a true safety net for any query.
         """
         # Keep CJK runs separate from adjacent words, as in the trigram query.
-        cjk_words = _RE_CJK_WORDS.findall(query)
+        # Long CJK runs must not be matched as one exact substring here
+        # either: split them into the same overlapping shingles the trigram
+        # query uses, so a differently-phrased memory can still hit.
+        cjk_words = []
+        for run in _RE_CJK_WORDS.findall(query):
+            if len(run) >= 4:
+                cjk_words.extend(run[i:i + 3] for i in range(len(run) - 2))
+            else:
+                cjk_words.append(run)
         word_text = _RE_CONTAINS_CJK.sub(' ', query)
         words = cjk_words + [t for t in re.findall(r'\w+', word_text) if len(t) >= 3]
         if not words:
@@ -947,25 +1075,44 @@ class MemoryStorage:
             params.append(f'%{word.lower()}%')
         
         where_clause = ' OR '.join(like_conditions)
-        params.extend(scopes)
-        
+
+        columns = "id, path, start_line, end_line, text, source, user_id"
+        # With several words, rank by how many each row matches before the
+        # LIMIT, or the best rows can be cut. Ordering forces a full scan, so a
+        # single word keeps the early-exit LIMIT: every row ranks the same.
+        if len(words) > 1:
+            score_expr = " + ".join(
+                "(CASE WHEN LOWER(text) LIKE ? THEN 1 ELSE 0 END)" for _ in words
+            )
+            select = f"SELECT {columns}, ({score_expr}) AS matched_words"
+            order_by = "ORDER BY matched_words DESC"
+            score_params = [f'%{word.lower()}%' for word in words]
+        else:
+            select = f"SELECT {columns}"
+            order_by = ""
+            score_params = []
+
         if user_id:
             sql_query = f"""
-                SELECT * FROM chunks
+                {select}
+                FROM chunks
                 WHERE ({where_clause})
                 AND scope IN ({scope_placeholders})
                 AND (scope = 'shared' OR user_id = ?)
+                {order_by}
                 LIMIT ?
             """
-            params.extend([user_id, limit])
+            params = score_params + params + scopes + [user_id, limit]
         else:
             sql_query = f"""
-                SELECT * FROM chunks
+                {select}
+                FROM chunks
                 WHERE ({where_clause})
                 AND scope IN ({scope_placeholders})
+                {order_by}
                 LIMIT ?
             """
-            params.append(limit)
+            params = score_params + params + scopes + [limit]
         
         try:
             rows = self.conn.execute(sql_query, params).fetchall()
@@ -987,7 +1134,8 @@ class MemoryStorage:
                     score=score,
                     snippet=self._truncate_text(row['text'], 500),
                     source=row['source'],
-                    user_id=row['user_id']
+                    user_id=row['user_id'],
+                    chunk_id=row['id'],
                 ))
             results.sort(key=lambda r: r.score, reverse=True)
             return results
@@ -1150,14 +1298,32 @@ class MemoryStorage:
         Build FTS5 MATCH query for the trigram tokenizer.
         Extracts CJK sequences (including single characters) and Unicode words,
         joining them with AND so all terms must appear in the matched chunk.
+
+        A CJK run of 4+ characters is additionally split into overlapping
+        3-character shingles joined with OR: quoting the whole run demanded
+        the exact contiguous substring, so a natural-language query
+        ("怎么配置微信机器人") returned nothing for a memory phrased differently
+        ("如何配置微信机器人") even though the two share most of their
+        trigrams. The shingle OR keeps recall, and BM25 ranks documents that
+        share more shingles higher, so precision survives through ranking.
         """
         tokens = _RE_TRIGRAM_TOKENS.findall(raw_query)
         tokens = [t for t in tokens if t]
         if not tokens:
             return None
-        # Escape embedded double-quotes (FTS5 uses "" inside quoted phrases)
-        quoted = [f'"{t.replace(chr(34), chr(34)*2)}"' for t in tokens]
-        return ' AND '.join(quoted)
+
+        def _quote(text: str) -> str:
+            # Escape embedded double-quotes (FTS5 uses "" inside quoted phrases)
+            return f'"{text.replace(chr(34), chr(34) * 2)}"'
+
+        terms = []
+        for token in tokens:
+            if _RE_CONTAINS_CJK.search(token) and len(token) >= 4:
+                shingles = [token[i:i + 3] for i in range(len(token) - 2)]
+                terms.append("(" + " OR ".join(_quote(sh) for sh in shingles) + ")")
+            else:
+                terms.append(_quote(token))
+        return ' AND '.join(terms)
 
     def _search_fts5_trigram(
         self,
@@ -1208,7 +1374,8 @@ class MemoryStorage:
                     score=self._bm25_rank_to_score(row['rank']),
                     snippet=self._truncate_text(row['text'], 500),
                     source=row['source'],
-                    user_id=row['user_id']
+                    user_id=row['user_id'],
+                    chunk_id=row['id'],
                 )
                 for row in rows
             ]

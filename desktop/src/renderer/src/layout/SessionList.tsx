@@ -12,11 +12,16 @@ import {
   Folder,
   House,
   GripVertical,
+  Loader2,
+  PenLine,
 } from 'lucide-react'
 import { t, getLang } from '../i18n'
 import { useSessionStore, DEFAULT_SPACE_KEY } from '../store/sessionStore'
 import { useUIStore } from '../store/uiStore'
 import { useWorkspaceStore } from '../store/workspaceStore'
+import { useChatStore } from '../store/chatStore'
+import { useUnreadStore } from '../store/unreadStore'
+import { clearDraft, useDraftIds } from '../store/draftStore'
 import { usePlatform } from '../hooks/usePlatform'
 import type { SessionItem } from '../types'
 import apiClient from '../api/client'
@@ -62,6 +67,10 @@ function groupByTime(sessions: SessionItem[]): { key: string; label: string; ite
     { key: 'time:yesterday', label: t('session_yesterday'), items: yesterday },
     { key: 'time:earlier', label: t('session_earlier'), items: earlier },
   ].filter((g) => g.items.length > 0)
+}
+
+function nearBottom(el: HTMLElement): boolean {
+  return el.scrollHeight - el.scrollTop - el.clientHeight < 80
 }
 
 type SpaceGroup = {
@@ -180,6 +189,21 @@ const SessionList: React.FC = () => {
   const [deleteSessionTarget, setDeleteSessionTarget] = useState<SessionItem | null>(null)
   const [busy, setBusy] = useState(false)
   const activeRef = useRef<HTMLDivElement>(null)
+  const revealPending = useRef(false)
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const unread = useUnreadStore((s) => s.unread)
+  const drafts = useDraftIds((s) => s.ids)
+  // Sessions with a reply in progress, as a joined string so streamed deltas
+  // (which update the chat store every frame) don't re-render the list.
+  const runningKey = useChatStore((s) =>
+    Object.keys(s.sessions)
+      .filter((id) => {
+        const r = s.sessions[id]
+        return r.isStreaming || r.messages[r.messages.length - 1]?.runState === 'running'
+      })
+      .join('\n')
+  )
+  const running = useMemo(() => new Set(runningKey ? runningKey.split('\n') : []), [runningKey])
 
   useEffect(() => {
     loadSessions(1)
@@ -210,6 +234,7 @@ const SessionList: React.FC = () => {
   }
 
   const toggleCollapse = (key: string) => {
+    revealPending.current = false
     setCollapsed((prev) => {
       const next = new Set(prev)
       if (next.has(key)) next.delete(key)
@@ -255,29 +280,59 @@ const SessionList: React.FC = () => {
     }
   }
 
-  // Whenever the active session changes, make sure its group is expanded so the
-  // user can see which conversation is selected (the row itself is highlighted
-  // via isActive; scrolling into view is handled by the browser on focus).
+  // Whenever the active session changes (or moves to another space), make sure
+  // its group is expanded so the user can see which conversation is selected.
+  // Only once per session+space: list reloads must not re-open a group the
+  // user has since collapsed by hand.
+  const lastExpanded = useRef('')
   useEffect(() => {
     if (groupMode !== 'project') return
     const active = sessions.find((s) => s.session_id === activeId)
     if (!active) return
     const key = active.project?.path || DEFAULT_SPACE_KEY
+    const sig = `${activeId}\n${key}`
+    if (lastExpanded.current === sig) return
+    lastExpanded.current = sig
     expandSpace(key)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeId, sessions, groupMode])
 
   // Scroll the active session into view after its group is expanded/rendered.
-  // Depends on `sessions` too, so switching/creating a project (which inserts a
-  // new group, often at the bottom) re-scrolls to the active session even
-  // though activeId itself did not change. `center` makes a bottom group clearly
-  // visible rather than just peeking above the fold.
+  // A reveal is requested only on mount, when the active session changes, or
+  // when it moves to another space (switching/creating a project inserts a new
+  // group, often at the bottom). Edits to other rows, paging and group toggles
+  // leave the list where it is. The request stays pending until the row is
+  // rendered, so a group auto-expanded above still gets scrolled to; the user
+  // scrolling drops it. `center` makes a bottom group clearly visible rather
+  // than just peeking above the fold.
+  const lastReveal = useRef<{ activeId: string; space: string | null } | null>(null)
   useEffect(() => {
+    const active = sessions.find((s) => s.session_id === activeId)
+    const space = active ? active.project?.path || DEFAULT_SPACE_KEY : null
+    const prev = lastReveal.current
+    const sameActive = prev?.activeId === activeId
+    // An unknown space (row not loaded yet) is not a move: finding the row on a
+    // later page must not yank the user there.
+    if (!sameActive || (space !== null && prev!.space !== null && prev!.space !== space))
+      revealPending.current = true
+    lastReveal.current = { activeId, space: space ?? (sameActive ? prev!.space : null) }
+    if (!revealPending.current) return
     const el = activeRef.current
     if (!el) return
-    const id = requestAnimationFrame(() => el.scrollIntoView({ block: 'center' }))
+    const id = requestAnimationFrame(() => {
+      revealPending.current = false
+      el.scrollIntoView({ block: 'center' })
+    })
     return () => cancelAnimationFrame(id)
   }, [activeId, collapsed, sessions])
+
+  // Paging is driven by scroll events, so a list too short to scroll (e.g. most
+  // groups collapsed) would never fetch the rest. Keep loading until it either
+  // overflows or runs out.
+  useEffect(() => {
+    const el = scrollRef.current
+    if (el && hasMore && !loading && nearBottom(el)) loadMore()
+  }, [sessions, collapsed, hasMore, loading, loadMore])
 
   const commitRename = async () => {
     if (!renameTarget) return
@@ -312,7 +367,7 @@ const SessionList: React.FC = () => {
   }
 
   return (
-    <div className="w-[240px] flex-shrink-0 flex flex-col h-full bg-surface border-r border-default">
+    <div className="session-list w-[240px] flex-shrink-0 flex flex-col h-full bg-surface border-r border-default">
       <div className="flex items-center justify-between px-2 h-[44px] flex-shrink-0 titlebar-drag border-b border-default">
         <Tooltip label={t('session_history')}>
           <button
@@ -344,10 +399,11 @@ const SessionList: React.FC = () => {
       </div>
 
       <div
+        ref={scrollRef}
         className="flex-1 overflow-y-auto px-2 pb-2 pt-1.5"
         onScroll={(e) => {
-          const el = e.currentTarget
-          if (el.scrollHeight - el.scrollTop - el.clientHeight < 80 && hasMore && !loading) loadMore()
+          revealPending.current = false
+          if (nearBottom(e.currentTarget) && hasMore && !loading) loadMore()
         }}
       >
         {sessions.length === 0 && !loading && (
@@ -359,6 +415,9 @@ const SessionList: React.FC = () => {
 
         {groups.map((group) => {
           const isCollapsed = group.isProject && collapsed.has(group.key)
+          // A collapsed group hints that something inside is running or new.
+          const hiddenActivity =
+            isCollapsed && group.items.some((s) => running.has(s.session_id) || unread[s.session_id])
           return (
             <div key={group.key} className="mb-1.5">
               {group.isProject ? (
@@ -420,6 +479,9 @@ const SessionList: React.FC = () => {
                   <span className="flex-1 min-w-0 truncate text-[12px] font-medium text-content-secondary">
                     {group.label}
                   </span>
+                  {hiddenActivity && (
+                    <span className="shrink-0 w-1.5 h-1.5 rounded-full bg-accent group-hover/header:invisible" />
+                  )}
                   <span className="ml-auto text-[11px] text-content-disabled tabular-nums group-hover/header:invisible">
                     {group.items.length}
                   </span>
@@ -469,6 +531,11 @@ const SessionList: React.FC = () => {
                 group.items.map((s) => {
                   const isActive = s.session_id === activeId
                   const isEditing = editingId === s.session_id
+                  const isRunning = running.has(s.session_id)
+                  const isUnread = !isRunning && !!unread[s.session_id]
+                  // The open conversation's draft is right there in the composer.
+                  const hasDraft = !isRunning && !isUnread && !isActive && !!drafts[s.session_id]
+                  const hasStatus = isRunning || isUnread || hasDraft
                   return (
                     <div
                       key={s.session_id}
@@ -508,7 +575,9 @@ const SessionList: React.FC = () => {
                             </span>
                           )}
                           <span
-                            className={`flex-1 min-w-0 truncate text-[13px] pr-5 group-hover:pr-0 ${
+                            className={`flex-1 min-w-0 truncate text-[13px] ${
+                              hasStatus && s.pinned ? 'pr-9' : 'pr-5'
+                            } group-hover:pr-0 ${
                               isActive ? 'text-accent font-medium' : 'text-content-secondary'
                             }`}
                           >
@@ -571,11 +640,30 @@ const SessionList: React.FC = () => {
                           </IconBtn>
                         </div>
                       )}
-                      {s.pinned && !isEditing && (
-                        <Pin
-                          size={11}
-                          className="absolute right-2 top-1/2 -translate-y-1/2 text-accent fill-accent pointer-events-none group-hover:hidden"
-                        />
+                      {/* Trailing status: run state, then the pin at the far
+                          right. Gives way to the action buttons on hover. */}
+                      {!isEditing && (hasStatus || s.pinned) && (
+                        <span className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-2 pointer-events-none group-hover:hidden">
+                          {isRunning ? (
+                            <Loader2
+                              size={12}
+                              aria-label={t('session_running')}
+                              className="animate-spin text-accent"
+                            />
+                          ) : isUnread ? (
+                            <span
+                              aria-label={t('session_unread')}
+                              className="w-2 h-2 mx-0.5 rounded-full bg-accent"
+                            />
+                          ) : hasDraft ? (
+                            <PenLine
+                              size={12}
+                              aria-label={t('session_draft')}
+                              className="text-content-tertiary"
+                            />
+                          ) : null}
+                          {s.pinned && <Pin size={11} className="text-accent fill-accent" />}
+                        </span>
                       )}
                     </div>
                   )
@@ -645,7 +733,12 @@ const SessionList: React.FC = () => {
             <Btn
               variant="danger"
               onClick={async () => {
-                if (deleteSessionTarget) await remove(deleteSessionTarget.session_id)
+                if (deleteSessionTarget) {
+                  const sid = deleteSessionTarget.session_id
+                  await remove(sid)
+                  clearDraft(sid)
+                  useUnreadStore.getState().clear(sid)
+                }
                 setDeleteSessionTarget(null)
               }}
             >

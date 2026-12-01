@@ -1,6 +1,6 @@
 ---
 title: Desktop Client
-description: Download and use the CowAgent desktop client (macOS / Windows)
+description: "Download and install the CowAgent desktop app for macOS (Apple Silicon and Intel) and Windows. It bundles the agent runtime, so no Python or dependencies are needed to run your AI assistant locally."
 ---
 
 CowAgent ships a ready-to-use desktop client with the Agent runtime bundled in — **no need to install Python or dependencies manually**. Just download, install, and run your local super AI assistant.
@@ -37,13 +37,19 @@ The desktop client has built-in auto-update. When a new version is available it 
 ## Desktop vs. Command-line Deployment
 
 - **Desktop client**: best for personal use on your own computer — works out of the box, GUI-based, auto-updating.
-- **Command-line deployment**: best for developers or long-running servers with more customization. See [Quick Start](/guide/quick-start).
+- **Command-line deployment**: best for developers or long-running servers with more customization. See [One-click Source Install](/guide/quick-start).
 
 ## Access from a Browser
 
 Once the desktop client is running, it listens on port `9876` locally, and its backend is exactly the same Web console. So while the app is open you can also just point your browser at `http://localhost:9876` for the same full experience as the client UI.
 
 If that port is unavailable (for example reserved by Hyper-V/WSL2 on Windows), the client automatically falls back to another one and still starts normally. The actual port is shown on the `Local access` line in `run.log`, and you can pin one by setting `web_port` in `config.json`.
+
+By default only this machine can connect. To open it from other devices on the same network, change the listen address to `0.0.0.0` or this machine's local IP under **Config → Integrations** (an access password is required first); the addresses other devices can open are shown below it.
+
+## Connect Your Phone and Other Devices
+
+After changing the listen address, go to **Config → Devices**, click "Let a device connect", and scan with the [CowAgent app](/guide/mobile) to use the Agent on your computer from your phone. The client can also connect to CowAgent on other computers, servers, or cloud instances and switch between devices. See [Device Management](/guide/devices).
 
 ## Local Data Storage
 

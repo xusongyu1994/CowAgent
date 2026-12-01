@@ -15,11 +15,12 @@ import {
   Store,
   MessageSquareWarning,
   Palette,
-  Check,
   SquarePen,
   ExternalLink,
 } from 'lucide-react'
 import type { Theme } from '../theme/themes'
+import ThemeFlyout from '../components/ThemePicker'
+import ThemeAddModal from '../components/ThemeAddModal'
 import type { MenuGroup, MenuItem } from '../types'
 // The desktop app's own brand icon (transparent PNG), bundled by Vite.
 import brandLogo from '../assets/logo.png'
@@ -30,6 +31,9 @@ import { useTheme } from '../hooks/useTheme'
 import { usePlatform } from '../hooks/usePlatform'
 import { useUpdateStore, hasPendingUpdate, hasAvailableUpdate } from '../store/updateStore'
 import UpdateBanner from '../components/UpdateBanner'
+import Tooltip from '../components/Tooltip'
+import InstanceSwitcher from '../components/instances/InstanceSwitcher'
+import { useInstanceStore } from '../store/instanceStore'
 import { useMenuStore } from '../store/menuStore'
 import { groupLabel, itemIcon, itemLabel, itemRoute, itemShows } from '../lib/menu'
 import { product } from '@product'
@@ -37,7 +41,7 @@ import { product } from '@product'
 // Fallback shown when app.getVersion() is unavailable (dev/web preview). Keep
 // in sync with desktop/package.json "version"; the packaged app overrides this
 // with the real value via IPC, so it only matters outside a packaged build.
-const FALLBACK_VERSION = '2.2.0'
+const FALLBACK_VERSION = '2.3.0'
 
 // External links opened in the user's default browser. The window-open handler
 // in the main process routes window.open() through shell.openExternal.
@@ -47,7 +51,7 @@ const SKILL_HUB_URL = 'https://skills.cowagent.ai/'
 // GitHub issues — where users report bugs / request features.
 const FEEDBACK_URL = 'https://github.com/zhayujie/CowAgent/issues'
 
-const websiteUrl = () => (getLang() === 'zh' ? 'https://cowagent.ai/zh' : 'https://cowagent.ai')
+const websiteUrl = () => (getLang() === 'zh' ? 'https://cowagent.cn' : 'https://cowagent.ai')
 const docsUrl = () => (getLang() === 'zh' ? 'https://docs.cowagent.ai/zh' : 'https://docs.cowagent.ai')
 
 const openExternal = (url: string) => {
@@ -62,13 +66,17 @@ const NavRail: React.FC<NavRailProps> = ({ onLangChange }) => {
   const location = useLocation()
   const navigate = useNavigate()
   const { navCollapsed, toggleNav } = useUIStore()
-  const { theme, toggleTheme, themeId, themes, appName, setThemeId } = useTheme()
+  const { theme, toggleTheme, themeId, themes, appName, setThemeId, reloadThemes, importTheme, openThemesDir } =
+    useTheme()
   // On macOS the top-left is occupied by the native traffic lights, so the
   // brand mark is only shown on Windows/Linux where that corner is otherwise
   // empty (mirrors the web console's sidebar logo).
   const { isMac } = usePlatform()
 
   const collapsed = navCollapsed
+  // The switcher may be hidden, but never while another device is in use.
+  const switcherHidden = useInstanceStore((s) => s.switcherHidden)
+  const remote = useInstanceStore((s) => !!s.activeId)
   const width = collapsed ? 'w-[56px]' : 'w-[208px]'
 
   // Leaving a page unmounts its document editor, so settle any unsaved work
@@ -78,14 +86,13 @@ const NavRail: React.FC<NavRailProps> = ({ onLangChange }) => {
     navigate(path)
   }
 
-  const savedMenu = useMenuStore((s) => s.saved)
   const menu = useMenuStore((s) => s.doc)
   const openMenuEditor = useMenuStore((s) => s.openEditor)
-  // Until the user saves a menu the rail stays the flat list it has always
-  // been; a saved one is drawn by group.
-  const sections: { group: MenuGroup | null; items: MenuItem[] }[] = savedMenu
-    ? menu.groups.map((group) => ({ group, items: group.items.filter(itemShows) })).filter((s) => s.items.length)
-    : [{ group: null, items: menu.groups.flatMap((g) => g.items).filter(itemShows) }]
+  // Always draw by group — the built-in menu is "Chat" / "Manage" until the
+  // user saves their own. Empty groups (e.g. footer-only Monitor) drop out.
+  const sections: { group: MenuGroup; items: MenuItem[] }[] = menu.groups
+    .map((group) => ({ group, items: group.items.filter(itemShows) }))
+    .filter((s) => s.items.length)
 
   const openItem = (item: MenuItem) => {
     if (item.type === 'url' && item.open === 'tab') {
@@ -104,6 +111,7 @@ const NavRail: React.FC<NavRailProps> = ({ onLangChange }) => {
   const checking = updateState.status?.state === 'checking'
 
   const [menuOpen, setMenuOpen] = useState(false)
+  const [addThemeOpen, setAddThemeOpen] = useState(false)
   // Local fallback so a version always shows even if the main-process IPC is
   // unavailable (e.g. dev/web preview). The real value comes from
   // app.getVersion() (packaged package.json), never from a remote service.
@@ -200,16 +208,31 @@ const NavRail: React.FC<NavRailProps> = ({ onLangChange }) => {
 
       {/* Content area carries the right divider, starting below the titlebar */}
       <div className="flex-1 flex flex-col min-h-0 border-r border-default">
+      {(!switcherHidden || remote) && <InstanceSwitcher collapsed={collapsed} />}
       {/* Nav items */}
       <nav className="flex-1 overflow-y-auto px-2 py-2">
         {sections.map(({ group, items }, index) => (
           <div
-            key={group?.id ?? 'flat'}
+            key={group.id}
             className={index ? (collapsed ? 'mt-1.5 pt-1.5 border-t border-subtle' : 'mt-2') : ''}
           >
-            {group && !collapsed && (
-              <div className="px-3 pt-1 pb-1 text-[11px] font-medium text-content-tertiary truncate select-none">
-                {groupLabel(group)}
+            {!collapsed && (
+              <div className="group/head relative flex items-center pr-1">
+                <div className="flex-1 min-w-0 px-3 pt-1 pb-1 text-[11px] font-medium text-content-tertiary truncate select-none">
+                  {groupLabel(group)}
+                </div>
+                <Tooltip label={t('menu_edit')} placement="right">
+                  <button
+                    type="button"
+                    onClick={() => openMenuEditor()}
+                    aria-label={t('menu_edit')}
+                    className="flex-shrink-0 w-6 h-6 inline-flex items-center justify-center rounded-md
+                               text-content-tertiary opacity-0 group-hover/head:opacity-100 hover:opacity-100
+                               hover:bg-surface-2 hover:text-content cursor-pointer transition-opacity"
+                  >
+                    <SquarePen size={11} />
+                  </button>
+                </Tooltip>
               </div>
             )}
             <div className="space-y-0.5">
@@ -271,6 +294,11 @@ const NavRail: React.FC<NavRailProps> = ({ onLangChange }) => {
             themeId={themeId}
             themes={themes}
             onThemeId={setThemeId}
+            onThemesOpen={() => void reloadThemes()}
+            onAddTheme={() => {
+              setMenuOpen(false)
+              setAddThemeOpen(true)
+            }}
             onLanguage={toggleLanguage}
             onCheckUpdate={checkUpdate}
             onOpenLink={(url) => {
@@ -325,6 +353,12 @@ const NavRail: React.FC<NavRailProps> = ({ onLangChange }) => {
         </div>
       </div>
       </div>
+      <ThemeAddModal
+        open={addThemeOpen}
+        onClose={() => setAddThemeOpen(false)}
+        onImport={importTheme}
+        onOpenDir={() => void openThemesDir()}
+      />
     </aside>
   )
 }
@@ -372,14 +406,15 @@ const FooterMenu: React.FC<{
   themeId: string
   themes: Theme[]
   onThemeId: (id: string) => void
+  onThemesOpen: () => void
+  onAddTheme: () => void
   onLogs: () => void
   onEditMenu: () => void
   onTheme: () => void
   onLanguage: () => void
   onCheckUpdate: () => void
   onOpenLink: (url: string) => void
-}> = ({ theme, checking, pendingUpdate, upToDate, themeId, themes, onThemeId, onLogs, onEditMenu, onTheme, onLanguage, onCheckUpdate, onOpenLink }) => {
-  const [themeMenuOpen, setThemeMenuOpen] = useState(false)
+}> = ({ theme, checking, pendingUpdate, upToDate, themeId, themes, onThemeId, onThemesOpen, onAddTheme, onLogs, onEditMenu, onTheme, onLanguage, onCheckUpdate, onOpenLink }) => {
   const updateLabel = checking
     ? t('update_checking')
     : upToDate
@@ -416,24 +451,19 @@ const FooterMenu: React.FC<{
       label={theme === 'dark' ? t('menu_theme_light') : t('menu_theme_dark')}
       onClick={onTheme}
     />
-    <MenuItem
-      icon={<Palette size={16} />}
-      label={t('menu_theme_picker')}
-      trailing={themeMenuOpen ? '▾' : '▸'}
-      onClick={() => setThemeMenuOpen((o) => !o)}
-    />
-    {themeMenuOpen &&
-      themes.map((th) => (
-        <button
-          key={th.id}
-          onClick={() => onThemeId(th.id)}
-          className="w-full flex items-center gap-2.5 pl-8 pr-3 h-9 text-[13px] text-content-secondary hover:bg-surface-2 hover:text-content cursor-pointer transition-colors"
-        >
-          <ThemeSwatch preview={th.preview ?? { accent: '#4abe6e', bg: '#111', surface: '#1c1c1f' }} />
-          <span className="flex-1 text-left truncate">{th.name}</span>
-          {themeId === th.id && <Check size={14} className="flex-shrink-0 text-accent" />}
-        </button>
-      ))}
+    {/* Theme picker: hovering opens a flyout beside the menu, bottom-aligned
+        with it, so a long list never grows the menu. The wrapper is left
+        unpositioned so the flyout anchors to the menu box. */}
+    <ThemeFlyout
+      flyoutClassName="left-full -bottom-px pl-1.5"
+      onOpen={onThemesOpen}
+      themes={themes}
+      themeId={themeId}
+      onSelect={onThemeId}
+      onAdd={onAddTheme}
+    >
+      <MenuItem icon={<Palette size={16} />} label={t('menu_theme_picker')} trailing="▸" onClick={() => {}} />
+    </ThemeFlyout>
     <MenuItem
       icon={<Languages size={16} />}
       label={t('menu_language')}
@@ -445,17 +475,6 @@ const FooterMenu: React.FC<{
   </div>
   )
 }
-
-// Tiny 3-color preview (bg / surface / accent) for the theme picker.
-const ThemeSwatch: React.FC<{ preview: { accent: string; bg: string; surface: string } }> = ({
-  preview,
-}) => (
-  <span className="flex-shrink-0 inline-flex h-4 w-4 rounded-full overflow-hidden border border-default">
-    <span className="w-1/3 h-full" style={{ background: preview.bg }} />
-    <span className="w-1/3 h-full" style={{ background: preview.surface }} />
-    <span className="w-1/3 h-full" style={{ background: preview.accent }} />
-  </span>
-)
 
 const MenuItem: React.FC<{
   icon: React.ReactNode

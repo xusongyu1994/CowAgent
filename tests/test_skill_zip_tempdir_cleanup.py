@@ -24,6 +24,14 @@ class _Resp:
     def raise_for_status(self):
         return None
 
+    def iter_content(self, chunk_size=1):
+        # The download is streamed through media_download now; a one-chunk
+        # body keeps these tests about extraction, not chunking.
+        yield self.content
+
+    def close(self):
+        return None
+
 
 def _leftovers(sandbox):
     return sorted(p.name for p in sandbox.glob("cow-skill-*"))
@@ -56,7 +64,7 @@ def test_zip_with_a_traversal_entry_is_cleaned_up(sandbox, monkeypatch):
         zf.writestr("../escape.txt", "outside the extraction root")
     _serve(monkeypatch, buf.getvalue())
 
-    with pytest.raises(ValueError, match="Unsafe zip entry"):
+    with pytest.raises(ValueError, match="path traversal"):
         skill_cmd._download_repo_zip("owner/repo")
 
     assert _leftovers(sandbox) == []

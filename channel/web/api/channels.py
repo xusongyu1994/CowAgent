@@ -15,7 +15,9 @@ import time
 import web
 
 from channel.web.core._common import (
+    _config_write_guard,
     _live_channel_manager,
+    _qr_data_uri,
     _read_config_file_for_write,
     _require_auth,
     _write_config_file_for_write,
@@ -276,6 +278,8 @@ class ChannelsHandler:
                 "instance_id": inst.instance_id,
                 "channel_type": inst.channel_type,
                 "agent_id": inst.agent_id or "",
+                "project_dir": inst.project_dir,
+                "session_namespace": inst.session_namespace,
                 # User-editable label; empty falls back client-side to the id.
                 "instance_name": inst.name or "",
                 "members": list(inst.members or []),
@@ -353,6 +357,14 @@ class ChannelsHandler:
                 channels.append(ch_info)
 
             from channel.channel_instances import MULTI_INSTANCE_READY
+            instance_cards = self._channel_instances_view()
+            # A per-type card stands for the record named after its type, the
+            # one a set_project without instance_id edits.
+            instance_views = {i["instance_id"]: i for i in instance_cards}
+            for ch in channels:
+                view = instance_views.get(ch["name"], {})
+                ch["project_dir"] = view.get("project_dir", "")
+                ch["session_namespace"] = view.get("session_namespace", False)
             multi_agent = self._multi_agent_mode()
             payload = {
                 "status": "success",
@@ -363,7 +375,7 @@ class ChannelsHandler:
             # In multi-Agent mode the multi-instance-ready types (feishu) render
             # one card per channel_instances record instead of one per type.
             if multi_agent:
-                payload["instances"] = self._channel_instances_view()
+                payload["instances"] = instance_cards
             return json.dumps(payload, ensure_ascii=False)
         except Exception as e:
             logger.error(f"[WebChannel] Channels API error: {e}")
@@ -389,6 +401,8 @@ class ChannelsHandler:
             # "create a new instance".
             from channel.channel_instances import MULTI_INSTANCE_READY
             instance_id = (body.get("instance_id") or "").strip()
+            if action == "set_project":
+                return self._handle_set_project(channel_name, instance_id, body.get("project_dir", ""))
             # A multi-instance-ready type (feishu) is only an *instance* when it
             # carries an instance_id (connect with an empty id creates one). But
             # the same type can still be active the legacy way — enabled in
@@ -454,9 +468,10 @@ class ChannelsHandler:
             return json.dumps({"status": "error", "message": "no valid fields to update"})
 
         config_path = os.path.join(get_data_root(), "config.json")
-        file_cfg = _read_config_file_for_write()
-        file_cfg.update(applied)
-        _write_config_file_for_write(config_path, file_cfg)
+        with _config_write_guard():
+            file_cfg = _read_config_file_for_write()
+            file_cfg.update(applied)
+            _write_config_file_for_write(config_path, file_cfg)
 
         logger.info(
             f"[WebChannel] Channel '{channel_name}' config saved: {list(applied.keys())}, "
@@ -522,10 +537,11 @@ class ChannelsHandler:
         local_config["channel_type"] = new_channel_type
 
         config_path = os.path.join(get_data_root(), "config.json")
-        file_cfg = _read_config_file_for_write()
-        file_cfg.update(applied)
-        file_cfg["channel_type"] = new_channel_type
-        _write_config_file_for_write(config_path, file_cfg)
+        with _config_write_guard():
+            file_cfg = _read_config_file_for_write()
+            file_cfg.update(applied)
+            file_cfg["channel_type"] = new_channel_type
+            _write_config_file_for_write(config_path, file_cfg)
 
         logger.info(f"[WebChannel] Channel '{channel_name}' connecting, channel_type={new_channel_type}")
 
@@ -583,9 +599,10 @@ class ChannelsHandler:
         local_config["channel_type"] = new_channel_type
 
         config_path = os.path.join(get_data_root(), "config.json")
-        file_cfg = _read_config_file_for_write()
-        file_cfg["channel_type"] = new_channel_type
-        _write_config_file_for_write(config_path, file_cfg)
+        with _config_write_guard():
+            file_cfg = _read_config_file_for_write()
+            file_cfg["channel_type"] = new_channel_type
+            _write_config_file_for_write(config_path, file_cfg)
 
         def _do_stop():
             try:
@@ -749,6 +766,30 @@ class ChannelsHandler:
             ensure_ascii=False,
         )
 
+    def _handle_set_project(self, channel_name: str, instance_id: str, project_dir):
+        """Set or clear an instance's default project directory.
+
+        Only multi-instance-ready types can store one, since it lives on the
+        channel_instances record. A legacy card carries no instance_id and maps
+        to the record named after its type.
+        """
+        from channel.channel_instances import MULTI_INSTANCE_READY, get_instance, upsert_instance
+
+        if channel_name not in MULTI_INSTANCE_READY:
+            return json.dumps({
+                "status": "error",
+                "message": f"Default project directory is not supported for the {channel_name} channel",
+            })
+        iid = instance_id or channel_name
+        before = get_instance(conf(), iid)
+        if not before or before.channel_type != channel_name:
+            return json.dumps({"status": "error", "message": "Channel instance not found"})
+        try:
+            inst = upsert_instance(conf(), channel_type=channel_name, instance_id=iid, project_dir=project_dir)
+        except ValueError as e:
+            return json.dumps({"status": "error", "message": str(e)}, ensure_ascii=False)
+        return json.dumps({"status": "success", "project_dir": inst.project_dir}, ensure_ascii=False)
+
     def _handle_instance_disconnect(self, channel_name: str, instance_id: str):
         """Remove one instance record from team.json and stop its channel."""
         from channel.channel_instances import remove_instance, read_raw_instances
@@ -818,9 +859,10 @@ class ChannelsHandler:
         conf()["channel_type"] = new_channel_type
         try:
             config_path = os.path.join(get_data_root(), "config.json")
-            file_cfg = _read_config_file_for_write()
-            file_cfg["channel_type"] = new_channel_type
-            _write_config_file_for_write(config_path, file_cfg)
+            with _config_write_guard():
+                file_cfg = _read_config_file_for_write()
+                file_cfg["channel_type"] = new_channel_type
+                _write_config_file_for_write(config_path, file_cfg)
             logger.info(
                 f"[WebChannel] Pruned legacy channel_type '{channel_name}', "
                 f"channel_type={new_channel_type}"
@@ -844,20 +886,7 @@ class WeixinQrHandler:
     @staticmethod
     def _qr_to_data_uri(data: str) -> str:
         """Generate a QR code as a PNG data URI."""
-        try:
-            import qrcode as qr_lib
-            import io
-            import base64
-            qr = qr_lib.QRCode(error_correction=qr_lib.constants.ERROR_CORRECT_L, box_size=6, border=2)
-            qr.add_data(data)
-            qr.make(fit=True)
-            img = qr.make_image(fill_color="black", back_color="white")
-            buf = io.BytesIO()
-            img.save(buf, format="PNG")
-            b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-            return f"data:image/png;base64,{b64}"
-        except ImportError:
-            return ""
+        return _qr_data_uri(data)
 
     # instance_id -> monotonic time of the last restart this handler kicked off,
     # so a card polling while the channel comes back up cannot restart it again.
@@ -1013,6 +1042,8 @@ class WeixinQrHandler:
             new_resp = api.fetch_qr_code()
             new_qrcode = new_resp.get("qrcode", "")
             new_qrcode_url = new_resp.get("qrcode_img_content", "")
+            if not new_qrcode:
+                return json.dumps({"status": "error", "message": "No QR code returned"})
             new_qr_image = self._qr_to_data_uri(new_qrcode_url)
             WeixinQrHandler._qr_state["qrcode"] = new_qrcode
             WeixinQrHandler._qr_state["qrcode_url"] = new_qrcode_url

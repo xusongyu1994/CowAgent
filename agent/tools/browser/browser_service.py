@@ -60,7 +60,7 @@ _SEMANTIC_TAGS = {
 _KEEP_TAGS = _INTERACTIVE_TAGS | _SEMANTIC_TAGS
 
 _SNAPSHOT_JS = """
-() => {
+(selector) => {
     const KEEP = new Set(%s);
     const INTERACTIVE = new Set(%s);
     const SKIP = new Set(["script","style","noscript","svg","path","meta","link","br","hr"]);
@@ -221,7 +221,9 @@ _SNAPSHOT_JS = """
         return obj;
     }
 
-    const result = walk(document.body);
+    const root = selector ? document.querySelector(selector) : document.body;
+    if (!root) throw new Error("Snapshot selector not found: " + selector);
+    const result = walk(root);
     window.__cowRefMap = refMap;
     return { tree: result, refCount: refCounter };
 }
@@ -236,7 +238,7 @@ _SNAPSHOT_JS = """
 # trip carries fixed overhead that is dramatically amplified in the frozen
 # bundle (a ~300-node tree can take 20s+). JSON.stringify in-page collapses it
 # to a single string transfer; Python then json.loads it. Behaviour identical.
-_SNAPSHOT_JS_STR = "() => JSON.stringify((%s)())" % _SNAPSHOT_JS.strip()
+_SNAPSHOT_JS_STR = "selector => JSON.stringify((%s)(selector))" % _SNAPSHOT_JS.strip()
 
 
 _BROWSER_DEAD_HINTS = (
@@ -410,6 +412,24 @@ def _flatten_tree(node, indent=0) -> List[str]:
     for child in children:
         lines.extend(_flatten_tree(child, indent + 2))
     return lines
+
+
+# How long _submit() waits for one action. Model-supplied timeouts stay a bit
+# below it so Playwright gives up before the caller does; to Playwright,
+# timeout=0 means "no timeout".
+_BROWSER_OP_BUDGET_S = 120
+_MODEL_TIMEOUT_CEILING_MS = (_BROWSER_OP_BUDGET_S - 5) * 1000
+
+
+def _clamp_timeout(timeout, default: int) -> int:
+    """Keep a model-supplied timeout within the budget _submit() waits for."""
+    try:
+        value = int(timeout)
+    except (TypeError, ValueError):
+        return default
+    if value <= 0:
+        return _MODEL_TIMEOUT_CEILING_MS
+    return min(value, _MODEL_TIMEOUT_CEILING_MS)
 
 
 class BrowserService:
@@ -599,31 +619,7 @@ class BrowserService:
                 continue
             if task is None:
                 break
-            fn, args, kwargs, result_slot = task
-            # Keep consuming instead of exiting, so no caller is left waiting on
-            # a queue nobody reads; close() on the next request does the teardown.
-            if self._driver_connection_lost():
-                result_slot["error"] = RuntimeError(
-                    "Browser connection lost; it will be relaunched on the next request."
-                )
-                result_slot["event"].set()
-                self._needs_restart = True
-                continue
-            try:
-                result_slot["value"] = fn(*args, **kwargs)
-            except Exception as e:
-                result_slot["error"] = e
-                if _is_browser_dead_error(e):
-                    self._needs_restart = True
-                    logger.warning(
-                        f"[Browser] Detected closed page/context ({e}); "
-                        "will relaunch on next request."
-                    )
-            finally:
-                result_slot["event"].set()
-            if self._driver_connection_lost():
-                self._needs_restart = True
-                logger.warning("[Browser] Driver connection lost; will relaunch on next request.")
+            self._run_task(task)
 
         if self._thread is me or self._thread is None:
             self._shutdown_browser()
@@ -633,6 +629,42 @@ class BrowserService:
             logger.info("[Browser] Abandoned thread skipped browser shutdown")
         self._drain_queue(RuntimeError("Browser thread stopped"), task_queue)
         logger.info("[Browser] Background thread exited")
+
+    def _run_task(self, task) -> None:
+        """Run one queued task and publish its outcome on the caller's slot."""
+        fn, args, kwargs, result_slot = task
+        if result_slot.get("abandoned"):
+            # The caller already hit its budget and was told the action failed.
+            # These calls are not idempotent — running a click or a form submit
+            # now would perform it a second time once the model retries.
+            logger.warning(
+                "[Browser] Dropping a task whose caller timed out before it started"
+            )
+            return
+        # Keep consuming instead of exiting, so no caller is left waiting on
+        # a queue nobody reads; close() on the next request does the teardown.
+        if self._driver_connection_lost():
+            result_slot["error"] = RuntimeError(
+                "Browser connection lost; it will be relaunched on the next request."
+            )
+            result_slot["event"].set()
+            self._needs_restart = True
+            return
+        try:
+            result_slot["value"] = fn(*args, **kwargs)
+        except Exception as e:
+            result_slot["error"] = e
+            if _is_browser_dead_error(e):
+                self._needs_restart = True
+                logger.warning(
+                    f"[Browser] Detected closed page/context ({e}); "
+                    "will relaunch on next request."
+                )
+        finally:
+            result_slot["event"].set()
+        if self._driver_connection_lost():
+            self._needs_restart = True
+            logger.warning("[Browser] Driver connection lost; will relaunch on next request.")
 
     def _driver_connection_lost(self) -> bool:
         """True once the connection to the Playwright driver has dropped.
@@ -742,9 +774,13 @@ class BrowserService:
         if extra_args:
             launch_args.extend(extra_args)
 
-        viewport_w = self._config.get("viewport_width", 1280)
-        viewport_h = self._config.get("viewport_height", 720)
-        viewport = {"width": viewport_w, "height": viewport_h}
+        # A fixed viewport would leave the rest of a headed window blank, so headed
+        # windows follow the window size unless a viewport is configured.
+        viewport_w = self._config.get("viewport_width")
+        viewport_h = self._config.get("viewport_height")
+        viewport: Optional[Dict[str, int]] = None
+        if self._headless or viewport_w or viewport_h:
+            viewport = {"width": viewport_w or 1280, "height": viewport_h or 720}
         user_agent = (
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
             "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -764,7 +800,14 @@ class BrowserService:
 
         logger.info("[Browser] Browser ready")
 
-    def _launch_fresh(self, launch_args: List[str], viewport: Dict[str, int], user_agent: str):
+    @staticmethod
+    def _viewport_kwargs(viewport: Optional[Dict[str, int]]) -> Dict[str, Any]:
+        """Context kwargs for a fixed viewport, or for following the window size."""
+        if viewport:
+            return {"viewport": viewport}
+        return {"no_viewport": True}
+
+    def _launch_fresh(self, launch_args: List[str], viewport: Optional[Dict[str, int]], user_agent: str):
         """Classic launch: brand new Chromium with an empty context.
 
         When `self._channel` is set (e.g. "chrome"/"msedge"), Playwright drives
@@ -780,8 +823,8 @@ class BrowserService:
             launch_kwargs["channel"] = self._channel
         self._browser = self._playwright.chromium.launch(**launch_kwargs)
         self._context = self._browser.new_context(
-            viewport=viewport,
             user_agent=user_agent,
+            **self._viewport_kwargs(viewport),
         )
         self._page = self._context.new_page()
         self._pages = [self._page]
@@ -789,7 +832,7 @@ class BrowserService:
         self._wire_close_listeners()
         self._wire_new_page_listener()
 
-    def _launch_persistent(self, launch_args: List[str], viewport: Dict[str, int], user_agent: str):
+    def _launch_persistent(self, launch_args: List[str], viewport: Optional[Dict[str, int]], user_agent: str):
         """Launch Chromium with a persistent user_data_dir so login state survives."""
         os.makedirs(self._user_data_dir, exist_ok=True)
         engine_label = f"system:{self._channel}" if self._channel else "chromium"
@@ -801,8 +844,8 @@ class BrowserService:
             "user_data_dir": self._user_data_dir,
             "headless": self._headless,
             "args": launch_args,
-            "viewport": viewport,
             "user_agent": user_agent,
+            **self._viewport_kwargs(viewport),
         }
         # When driving a system browser, let it use its real UA instead of the
         # spoofed Chromium one (avoids UA/engine mismatch on real Chrome/Edge).
@@ -831,7 +874,7 @@ class BrowserService:
         self._wire_close_listeners()
         self._wire_new_page_listener()
 
-    def _launch_system_cdp(self, launch_args: List[str], viewport: Dict[str, int]):
+    def _launch_system_cdp(self, launch_args: List[str], viewport: Optional[Dict[str, int]]):
         """Spawn the user's system Chrome/Edge with a debugging port, attach via CDP.
 
         This is the default for system browsers. Unlike launch(channel=...), it
@@ -866,16 +909,20 @@ class BrowserService:
         # The spawned Chrome opens its own default context (backed by
         # user_data_dir); reuse it so cookies / logins persist.
         contexts = self._browser.contexts
-        self._context = contexts[0] if contexts else self._browser.new_context(viewport=viewport)
+        self._context = (
+            contexts[0] if contexts
+            else self._browser.new_context(**self._viewport_kwargs(viewport))
+        )
         pages = self._context.pages
         self._page = pages[0] if pages else self._context.new_page()
-        try:
-            self._page.set_viewport_size(viewport)
-        except Exception:
-            pass
+        if viewport:
+            try:
+                self._page.set_viewport_size(viewport)
+            except Exception:
+                pass
         self._wire_close_listeners()
 
-    def _connect_cdp(self, viewport: Dict[str, int]):
+    def _connect_cdp(self, viewport: Optional[Dict[str, int]]):
         """Attach to an existing Chrome started with --remote-debugging-port."""
         endpoint = self._cdp_endpoint
         logger.info(f"[Browser] Connecting to existing Chrome via CDP: {endpoint}")
@@ -896,7 +943,7 @@ class BrowserService:
         if contexts:
             self._context = contexts[0]
         else:
-            self._context = self._browser.new_context(viewport=viewport)
+            self._context = self._browser.new_context(**self._viewport_kwargs(viewport))
 
         pages = self._context.pages
         self._page = pages[0] if pages else self._context.new_page()
@@ -1027,11 +1074,15 @@ class BrowserService:
         self._task_queue.put((fn, args, kwargs, result_slot))
 
         # Timeout prevents permanent hang if the background thread crashes
-        completed = result_slot["event"].wait(timeout=120)
+        completed = result_slot["event"].wait(timeout=_BROWSER_OP_BUDGET_S)
         if not completed:
+            # The task may still be sitting in the queue. It has not run yet, so
+            # let the worker skip it rather than performing an action we just
+            # reported as failed — a retry would otherwise submit/click twice.
+            result_slot["abandoned"] = True
             if self._driver_connection_lost():
                 self._needs_restart = True
-            raise TimeoutError("Browser operation timed out (120s)")
+            raise TimeoutError(f"Browser operation timed out ({_BROWSER_OP_BUDGET_S}s)")
 
         if "error" in result_slot:
             raise result_slot["error"]
@@ -1131,7 +1182,7 @@ class BrowserService:
     # ------------------------------------------------------------------
 
     def navigate(self, url: str, timeout: int = 30000) -> Dict[str, Any]:
-        return self._submit(self._do_navigate, url, timeout)
+        return self._submit(self._do_navigate, url, _clamp_timeout(timeout, 30000))
 
     def _do_navigate(self, url: str, timeout: int) -> Dict[str, Any]:
         page = self._page
@@ -1171,7 +1222,7 @@ class BrowserService:
             # Return a single JSON string (not a nested object) to avoid
             # Playwright's per-node serialization round trips, which are slow
             # in the frozen build. See _SNAPSHOT_JS_STR.
-            raw = page.evaluate(_SNAPSHOT_JS_STR)
+            raw = page.evaluate(_SNAPSHOT_JS_STR, selector)
             result = json.loads(raw) if isinstance(raw, str) else raw
         except Exception as e:
             return f"[Snapshot error: {e}]"
@@ -1212,7 +1263,7 @@ class BrowserService:
 
     def click(self, ref: Optional[int] = None, selector: Optional[str] = None,
               timeout: int = 5000) -> Dict[str, Any]:
-        return self._submit(self._do_click, ref, selector, timeout)
+        return self._submit(self._do_click, ref, selector, _clamp_timeout(timeout, 5000))
 
     @contextmanager
     def _ref_element(self, ref):
@@ -1246,7 +1297,7 @@ class BrowserService:
 
     def fill(self, text: str, ref: Optional[int] = None,
              selector: Optional[str] = None, timeout: int = 5000) -> Dict[str, Any]:
-        return self._submit(self._do_fill, text, ref, selector, timeout)
+        return self._submit(self._do_fill, text, ref, selector, _clamp_timeout(timeout, 5000))
 
     def _do_fill(self, text, ref, selector, timeout) -> Dict[str, Any]:
         page = self._page
@@ -1265,7 +1316,7 @@ class BrowserService:
 
     def select(self, value: str, ref: Optional[int] = None,
                selector: Optional[str] = None, timeout: int = 5000) -> Dict[str, Any]:
-        return self._submit(self._do_select, value, ref, selector, timeout)
+        return self._submit(self._do_select, value, ref, selector, _clamp_timeout(timeout, 5000))
 
     def _do_select(self, value, ref, selector, timeout) -> Dict[str, Any]:
         page = self._page
@@ -1312,7 +1363,7 @@ class BrowserService:
 
     def wait(self, selector: Optional[str] = None, timeout: int = 5000,
              state: str = "visible") -> Dict[str, Any]:
-        return self._submit(self._do_wait, selector, timeout, state)
+        return self._submit(self._do_wait, selector, _clamp_timeout(timeout, 5000), state)
 
     def _do_wait(self, selector, timeout, state) -> Dict[str, Any]:
         page = self._page
@@ -1452,8 +1503,6 @@ class BrowserService:
     # ------------------------------------------------------------------
 
     def _get_screenshot_dir(self, cwd: str = "") -> str:
-        if self._screenshot_dir and os.path.isdir(self._screenshot_dir):
-            return self._screenshot_dir
         base = cwd or os.getcwd()
         d = os.path.join(base, "tmp")
         os.makedirs(d, exist_ok=True)

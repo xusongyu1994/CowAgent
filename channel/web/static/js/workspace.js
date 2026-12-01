@@ -318,7 +318,7 @@ async function wsRenderPreview(meta, target) {
         // No allow-same-origin: the generated page runs in an opaque origin and
         // cannot reach the console's storage or auth cookie.
         frame.setAttribute('sandbox', 'allow-scripts allow-popups allow-forms allow-modals');
-        frame.src = previewUrl;
+        frame.src = instanceUrl(previewUrl);
         body.appendChild(frame);
         return;
     }
@@ -354,13 +354,16 @@ async function wsRenderPreview(meta, target) {
             const text = await res.text();
             if (kind === 'markdown') {
                 body.innerHTML = `<div class="ws-pad msg-content">${renderMarkdown(text)}</div>`;
-            } else if (kind === 'csv') {
-                body.innerHTML = `<pre>${escapeHtml(text)}</pre>`;
-            } else {
+                applyHighlighting(body);
+            } else if (kind === 'code') {
+                // The whole file is the view, so no code-block header around it.
                 const lang = (name.split('.').pop() || '').toLowerCase();
                 body.innerHTML = `<pre><code class="language-${escapeHtml(lang)}">${escapeHtml(text)}</code></pre>`;
+                const hljsLib = getHljs();
+                if (hljsLib.getLanguage && hljsLib.getLanguage(lang)) hljsLib.highlightElement(body.querySelector('code'));
+            } else {
+                body.innerHTML = `<pre>${escapeHtml(text)}</pre>`;
             }
-            applyHighlighting(body);
         } catch (e) {
             if (target) {
                 body.innerHTML = `<div class="workspace-empty">
@@ -402,7 +405,7 @@ function downloadPreviewFile() {
 
 /** Whether the server can open this machine's file manager for the user. */
 function wsCanReveal() {
-    return !!(typeof appConfig !== 'undefined' && appConfig && appConfig.can_reveal_files);
+    return !!(typeof appConfig !== 'undefined' && appConfig && appConfig.can_reveal_files) && !instanceActive();
 }
 
 /** Show a file in the system file manager. Resolves when the OS was asked to. */
@@ -762,18 +765,23 @@ document.addEventListener('click', async (e) => {
     // navigating between its own documents).
     if (e.defaultPrevented) return;
 
+    // The task page has no workspace panel and previews in a pane of its own.
+    const onTaskPage = !!e.target.closest('#view-task') && typeof openTaskFilePreview === 'function';
+    const preview = onTaskPage ? openTaskFilePreview : openInPreview;
+
     // Workspace-relative link inside rendered markdown.
     const wsLink = e.target.closest('a[data-ws-path]');
     if (wsLink) {
         e.preventDefault();
-        openWorkspaceLink(wsLink.dataset.wsPath);
+        if (onTaskPage) preview(wsLink.dataset.wsPath);
+        else openWorkspaceLink(wsLink.dataset.wsPath);
         return;
     }
 
     const chip = e.target.closest('.file-chip');
     if (chip && chip.dataset.path) {
         e.preventDefault();
-        openInPreview(chip.dataset.path);
+        preview(chip.dataset.path);
         return;
     }
 
@@ -781,7 +789,7 @@ document.addEventListener('click', async (e) => {
     const ref = e.target.closest('[data-ws-open]');
     if (ref) {
         e.preventDefault();
-        openInPreview(ref.dataset.wsOpen);
+        preview(ref.dataset.wsOpen);
         return;
     }
 
@@ -810,7 +818,7 @@ document.addEventListener('click', async (e) => {
         } catch (_) {}
         return;
     }
-    openInPreview(meta.preview_url ? meta : (meta.abs_path || meta.rel_path));
+    preview(meta.preview_url ? meta : (meta.abs_path || meta.rel_path));
 });
 
 // =====================================================================
@@ -821,9 +829,11 @@ const WS_PATH_EXTS = Object.values(WS_KIND_BY_EXT).flat().join('|');
 // (websites/report.html) paths, always anchored on a known file extension and
 // containing at least one separator, which keeps prose like "see report.html"
 // from turning into chips. Excluding `:` and `/` before the match is what stops
-// the tail of an http(s) URL from being picked up.
+// the tail of an http(s) URL from being picked up. Excluding every path char
+// (CJK included) means a match only starts where a path-like run starts; else
+// each CJK char is a start and long Chinese paragraphs scan in quadratic time.
 const WS_PATH_RE = new RegExp(
-    '(^|[^\\w/\\\\.~:-])((?:~\\/|\\/|[A-Za-z]:\\\\)?(?:[\\w.\\-\\u4e00-\\u9fa5]+[\\/\\\\])+[\\w.\\-\\u4e00-\\u9fa5]+\\.(?:'
+    '(^|[^\\w/\\\\.~:\\-\\u4e00-\\u9fa5])((?:~\\/|\\/|[A-Za-z]:\\\\)?(?:[\\w.\\-\\u4e00-\\u9fa5]+[\\/\\\\])+[\\w.\\-\\u4e00-\\u9fa5]+\\.(?:'
     + WS_PATH_EXTS + '))(?=$|[^\\w.\\-\\u4e00-\\u9fa5]|$)',
     'gi'
 );

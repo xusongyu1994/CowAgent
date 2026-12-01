@@ -52,6 +52,9 @@ const MODELS_PROVIDER_LOGO_DARK_INVERT = new Set([
 ]);
 
 let modelsState = { providers: [], capabilities: {} };
+let chatEffortConfig = null;
+let chatEffortDraft = '';
+
 
 // One-shot: { capabilityId, providerId } stashed before a Models reload,
 // consumed by renderCapabilityBody to preselect a just-configured vendor.
@@ -76,7 +79,8 @@ function loadModelsView(opts) {
     loading.classList.remove('hidden');
     content.classList.add('hidden');
 
-    fetch('/api/models').then(r => r.json()).then(data => {
+    Promise.all([fetch('/api/models').then(r => r.json()), fetch('/config').then(r => r.json()).catch(() => null)]).then(([data, config]) => {
+        chatEffortConfig = config;
         if (data.status !== 'success') {
             loading.innerHTML = `<span class="text-sm text-red-400">${escapeHtml(data.message || 'Failed to load')}</span>`;
             return;
@@ -114,7 +118,7 @@ function isCustomProviderCard(p) {
 
 function renderVendorsSection() {
     const wrap = document.createElement('div');
-    wrap.className = 'bg-white dark:bg-[#1A1A1A] rounded-xl border border-slate-200 dark:border-white/10 p-6';
+    wrap.className = 'bg-panel rounded-xl border border-slate-200 dark:border-white/10 p-6';
 
     // Custom providers always show once created (even without an api key,
     // e.g. a local vLLM/Ollama endpoint); built-in vendors show when configured.
@@ -214,7 +218,7 @@ function getCustomProviderCards() {
 function renderCapabilityCard(def) {
     const cap = modelsState.capabilities[def.id] || {};
     const wrap = document.createElement('div');
-    wrap.className = 'bg-white dark:bg-[#1A1A1A] rounded-xl border border-slate-200 dark:border-white/10 p-6';
+    wrap.className = 'bg-panel rounded-xl border border-slate-200 dark:border-white/10 p-6';
     wrap.id = `models-card-${def.id}`;
 
     const headerRight = renderCapabilityHeaderTag(def, cap);
@@ -538,7 +542,7 @@ function openChatFallbackModal() {
     overlay.id = 'chat-fallback-modal-overlay';
     overlay.className = 'fixed inset-0 z-50 flex items-center justify-center bg-black/40 px-4';
     overlay.innerHTML = `
-        <div class="w-full max-w-md rounded-2xl bg-white dark:bg-[#1A1A1A] border border-slate-200 dark:border-white/10 shadow-xl">
+        <div class="w-full max-w-md rounded-2xl bg-panel border border-slate-200 dark:border-white/10 shadow-xl">
             <div class="flex items-start gap-3 px-6 pt-6 pb-4 border-b border-slate-100 dark:border-white/5">
                 <div class="w-9 h-9 rounded-lg bg-primary-50 dark:bg-primary-900/30 flex items-center justify-center flex-shrink-0">
                     <i class="fas fa-shield-halved text-primary-500 text-sm"></i>
@@ -735,8 +739,10 @@ function _renderSearchSummary(body, cap) {
     if (!host) return;
     const providers = cap.providers || [];
     const configured = providers.filter(p => p.configured);
+    // Disabled = credential kept but switched off for search; shown greyed out.
+    const disabled = providers.filter(p => p.disabled);
 
-    const missing = providers.filter(p => !p.configured);
+    const missing = providers.filter(p => !p.configured && !p.disabled);
 
     const addBtn = missing.length
         ? `<button type="button" id="cap-search-add-btn"
@@ -747,7 +753,7 @@ function _renderSearchSummary(body, cap) {
            </button>`
         : '';
 
-    if (configured.length === 0) {
+    if (configured.length === 0 && disabled.length === 0) {
         host.innerHTML = `
             <div class="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
                 <i class="fas fa-circle-info text-[10px] text-amber-500"></i>
@@ -757,18 +763,36 @@ function _renderSearchSummary(body, cap) {
         `;
     } else {
         const chips = configured.map(p => `
-            <button type="button" data-search-edit-provider="${p.id}"
-                    title="${t('models_search_edit_hint')}"
+            <span class="inline-flex items-center rounded-md text-[11px]
+                         bg-emerald-50 dark:bg-emerald-900/30 text-emerald-600 dark:text-emerald-400">
+                <button type="button" data-search-edit-provider="${p.id}"
+                        title="${t('models_search_edit_hint')}"
+                        class="inline-flex items-center gap-1 pl-2 pr-1 py-0.5 rounded-l-md cursor-pointer
+                               hover:bg-emerald-100 dark:hover:bg-emerald-900/50 transition-colors">
+                    <i class="fas fa-check text-[10px]"></i>${escapeHtml(localizedLabel(p.label))}${p.anonymous ? ` · ${t('models_search_anonymous_badge')}` : ''}
+                </button>
+                <button type="button" data-search-disable-provider="${p.id}"
+                        title="${t('models_search_disable_hint')}"
+                        class="px-1.5 py-0.5 rounded-r-md cursor-pointer opacity-60 hover:opacity-100
+                               hover:bg-emerald-100 dark:hover:bg-emerald-900/50 transition-colors">
+                    <i class="fas fa-xmark text-[10px]"></i>
+                </button>
+            </span>
+        `).join('');
+        const disabledChips = disabled.map(p => `
+            <button type="button" data-search-enable-provider="${p.id}"
+                    title="${t('models_search_enable_hint')}"
                     class="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] rounded-md cursor-pointer
-                           bg-emerald-50 dark:bg-emerald-900/30 text-emerald-600 dark:text-emerald-400
-                           hover:bg-emerald-100 dark:hover:bg-emerald-900/50 transition-colors">
-                <i class="fas fa-check text-[10px]"></i>${escapeHtml(localizedLabel(p.label))}${p.anonymous ? ` · ${t('models_search_anonymous_badge')}` : ''}
+                           bg-slate-100 dark:bg-white/5 text-slate-400 dark:text-slate-500
+                           hover:bg-slate-200 dark:hover:bg-white/10 transition-colors">
+                ${escapeHtml(localizedLabel(p.label))}
             </button>
         `).join('');
         host.innerHTML = `
             <div class="flex items-center flex-wrap gap-2 text-xs text-slate-500 dark:text-slate-400">
                 <span>${t('models_search_available_label')}</span>
                 ${chips}
+                ${disabledChips}
                 ${addBtn}
             </div>
         `;
@@ -789,6 +813,34 @@ function _renderSearchSummary(body, cap) {
             _launchSearchProviderConfig(pid, meta);
         });
     });
+    host.querySelectorAll('[data-search-disable-provider]').forEach(el => {
+        el.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            _setSearchProviderEnabled(el.getAttribute('data-search-disable-provider'), false);
+        });
+    });
+    host.querySelectorAll('[data-search-enable-provider]').forEach(el => {
+        el.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            _setSearchProviderEnabled(el.getAttribute('data-search-enable-provider'), true);
+        });
+    });
+}
+
+// Toggle a provider in/out of search without touching its credential.
+function _setSearchProviderEnabled(providerId, enabled) {
+    fetch('/api/models', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'set_search_provider_enabled', provider: providerId, enabled }),
+    }).then(r => r.json()).then(data => {
+        if (data.status === 'success') {
+            loadModelsView({ preserveScroll: true });
+        } else {
+            console.log('[setSearchProviderEnabled] Error:', data.message);
+            showStatus('cap-search-status', 'models_save_failed', true);
+        }
+    }).catch(() => showStatus('cap-search-status', 'models_save_failed', true));
 }
 
 // Two-step add flow: click "+ 添加厂商" -> chooser dialog -> per-provider
@@ -818,11 +870,11 @@ function openSearchAddProviderPicker(missingProviders) {
     modal.id = 'search-add-modal';
     modal.className = 'fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm';
     modal.innerHTML = `
-        <div class="bg-white dark:bg-[#1A1A1A] rounded-xl border border-slate-200 dark:border-white/10
-                    w-full max-w-md mx-4 p-6 shadow-xl">
+        <div class="bg-panel rounded-xl border border-slate-200 dark:border-white/10
+                    w-full max-w-md mx-4 p-6 shadow-xl flex flex-col max-h-[calc(100dvh-2rem)]">
             <h3 class="text-lg font-semibold text-slate-800 dark:text-slate-100 mb-1">${t('models_search_add_provider')}</h3>
             <p class="text-xs text-slate-500 dark:text-slate-400 mb-4">${t('models_search_add_desc')}</p>
-            <div class="space-y-2">${rows}</div>
+            <div class="space-y-2 min-h-0 overflow-y-auto">${rows}</div>
             <div class="flex items-center justify-end mt-5">
                 <button type="button" onclick="document.getElementById('search-add-modal').remove()"
                         class="px-3 py-1.5 rounded-md text-sm text-slate-600 dark:text-slate-300
@@ -846,8 +898,10 @@ function _launchSearchProviderConfig(providerId, providerMeta) {
     // Providers that hold their own credential (dedicated key or, for SearXNG,
     // an instance URL) use the bespoke search-key modal. zhipu/qianfan/linkai
     // reuse a model-vendor key and go through the vendor modal instead.
-    if (['bocha', 'anysearch', 'serply', 'tavily', 'searxng', 'keenable'].includes(providerId)) {
+    if (['bocha', 'anysearch', 'serply', 'tavily', 'outcrawl', 'firecrawl', 'context', 'specstream', 'olostep', 'searchapi', 'searxng', 'keenable', 'serpapi'].includes(providerId)) {
         openSearchKeyModal(providerId, providerMeta);
+    } else if (providerId === 'deepseek') {
+        openDeepseekSearchModal();
     } else {
         openVendorModal(providerId, () => loadModelsView({ preserveScroll: true }));
     }
@@ -927,7 +981,7 @@ function openSearchKeyModal(providerId, providerMeta) {
     modal.className = 'fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm';
     modal.innerHTML = `
         <div id="search-key-modal-card"
-             class="bg-white dark:bg-[#1A1A1A] rounded-xl border border-slate-200 dark:border-white/10
+             class="bg-panel rounded-xl border border-slate-200 dark:border-white/10
                     w-full max-w-md mx-4 p-6 shadow-xl">
             <h3 class="text-lg font-semibold text-slate-800 dark:text-slate-100 mb-1">${t('models_search_' + providerId + '_title')}</h3>
             <p class="text-xs text-slate-500 dark:text-slate-400 mb-4">${descText}</p>
@@ -1065,6 +1119,103 @@ function _saveSearchKey(providerId) {
     });
 }
 
+// DeepSeek search shares the model vendor's key and base, so it saves through
+// set_provider. No clear button: clearing would also disable the chat model.
+function openDeepseekSearchModal() {
+    const existing = document.getElementById('search-key-modal');
+    if (existing) existing.remove();
+
+    const searchCap = (modelsState && modelsState.capabilities && modelsState.capabilities.search) || {};
+    const prov = (searchCap.providers || []).find(p => p.id === 'deepseek') || {};
+    const masked = prov.api_key_masked || '';
+    const inputCls = `w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-600
+                      bg-slate-50 dark:bg-white/5 text-sm text-slate-800 dark:text-slate-100
+                      focus:outline-none focus:border-primary-500 font-mono`;
+    const labelCls = 'block text-sm font-medium text-slate-600 dark:text-slate-400 mb-1.5';
+
+    const modal = document.createElement('div');
+    modal.id = 'search-key-modal';
+    modal.className = 'fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm';
+    modal.innerHTML = `
+        <div class="bg-panel rounded-xl border border-slate-200 dark:border-white/10
+                    w-full max-w-md mx-4 p-6 shadow-xl">
+            <h3 class="text-lg font-semibold text-slate-800 dark:text-slate-100 mb-1">${t('models_search_deepseek_title')}</h3>
+            <p class="text-xs text-slate-500 dark:text-slate-400 mb-4">${t('models_search_deepseek_desc')}</p>
+            <label class="${labelCls}">Base URL</label>
+            <input id="search-ds-base" type="text" autocomplete="off" class="${inputCls}"
+                   value="${escapeHtml(prov.api_base || '')}" placeholder="https://api.deepseek.com/v1" />
+            <label class="${labelCls} mt-4">API Key</label>
+            <input id="search-key-input" type="text" autocomplete="off" data-1p-ignore data-lpignore="true"
+                   class="${inputCls} ${masked ? 'cfg-key-masked' : ''}"
+                   value="${escapeHtml(masked)}" data-masked="${masked ? '1' : ''}" placeholder="sk-..." />
+            <div class="flex items-center justify-end gap-3 mt-5">
+                <button type="button" onclick="document.getElementById('search-key-modal').remove()"
+                        class="px-3 py-1.5 rounded-md text-sm text-slate-600 dark:text-slate-300
+                               hover:bg-slate-100 dark:hover:bg-white/5 transition-colors">
+                    ${t('cancel')}
+                </button>
+                <button type="button" onclick="_saveDeepseekSearch()"
+                        class="px-4 py-1.5 rounded-md bg-primary-500 hover:bg-primary-600 text-white text-sm font-medium
+                               cursor-pointer transition-colors">
+                    ${t('save')}
+                </button>
+            </div>
+        </div>
+    `;
+    document.body.appendChild(modal);
+
+    const input = document.getElementById('search-key-input');
+    const unmask = () => {
+        if (input.dataset.masked === '1') {
+            input.value = '';
+            input.dataset.masked = '';
+            input.classList.remove('cfg-key-masked');
+        }
+    };
+    input.addEventListener('keydown', (e) => {
+        if (e.key === 'Tab' || e.key === 'Escape') return;
+        unmask();
+    });
+    input.addEventListener('paste', unmask);
+    if (!masked) setTimeout(() => input.focus(), 50);
+
+    modal.addEventListener('mousedown', (e) => {
+        if (e.target === modal) modal.remove();
+    });
+    const onKey = (e) => {
+        if (e.key === 'Escape') {
+            modal.remove();
+            document.removeEventListener('keydown', onKey);
+        }
+    };
+    document.addEventListener('keydown', onKey);
+}
+
+function _saveDeepseekSearch() {
+    const input = document.getElementById('search-key-input');
+    const baseInput = document.getElementById('search-ds-base');
+    if (!input || !baseInput) return;
+    const keptKey = input.dataset.masked === '1';
+    const apiKey = keptKey ? '' : input.value.trim();
+    if (!keptKey && !apiKey) {
+        input.focus();
+        return;
+    }
+    const payload = { action: 'set_provider', provider_id: 'deepseek', api_base: baseInput.value.trim() };
+    if (apiKey) payload.api_key = apiKey;
+    fetch('/api/models', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+    }).then(r => r.json()).then(data => {
+        if (data.status === 'success') {
+            const modal = document.getElementById('search-key-modal');
+            if (modal) modal.remove();
+            loadModelsView({ preserveScroll: true });
+        }
+    });
+}
+
 function _clearSearchKey(providerId) {
     // SearXNG is cleared by emptying its instance URL, not an API key.
     const payload = (providerId === 'searxng')
@@ -1166,7 +1317,8 @@ function renderCapabilityBody(def, cap, body) {
     // wrapper carries its own `space-y-4` because the body's `space-y-4` only
     // applies to *direct* children: without it the provider/model rows would
     // collapse against each other (and against the label above them).
-    const pickersHtml = `<div id="cap-${def.id}-pickers" class="space-y-4">${providerHtml + modelHtml + dimHtml}</div>`;
+    const effortHtml = def.id === 'chat' ? `<div id="cap-chat-effort-wrap" class="hidden"><label class="block text-sm mb-1.5">${t('config_reasoning_effort')}</label><div id="cap-chat-effort" class="cfg-dropdown" tabindex="0"><div class="cfg-dropdown-selected"><span class="cfg-dropdown-text">--</span><i class="fas fa-chevron-down cfg-dropdown-arrow"></i></div><div class="cfg-dropdown-menu"></div></div></div>` : '';
+    const pickersHtml = `<div id="cap-${def.id}-pickers" class="space-y-4">${providerHtml + modelHtml + effortHtml + dimHtml}</div>`;
     body.innerHTML = toggleHtml + pickersHtml + footer;
 
     // TTS: mount reply-mode above provider; defer off-mode toggle to the end.
@@ -1266,10 +1418,13 @@ function renderCapabilityBody(def, cap, body) {
 
     if (def.needsModel) {
         rebuildCapabilityModelDropdown(def, initialProviderValue, cap.current_model || '', body);
-        // Embedding: hide model picker when no provider is selected.
-        const showModel = def.id === 'embedding' ? initialProviderValue !== '' :
-            (initialProviderValue !== '' || !capabilitySupportsAuto(def.id));
-        setCapabilityModelPickerVisible(def, showModel, body);
+        // No provider (auto or pending config) means there is no model to pick.
+        setCapabilityModelPickerVisible(def, initialProviderValue !== '', body);
+        if (def.id === 'chat') {
+            const input = body.querySelector('#cap-chat-model-custom');
+            if (input) input.addEventListener('input', () => syncChatEffort());
+            syncChatEffort(body);
+        }
     }
 
     if (def.id === 'tts') {
@@ -1610,6 +1765,7 @@ function rebuildCapabilityModelDropdown(def, providerId, selectedModel, scope) {
                 customWrap.classList.add('hidden');
             }
         }
+        if (def.id === 'chat') syncChatEffort();
         // TTS voice catalog may be scoped per engine model (aggregating
         // gateways). Rebuild the voice picker whenever the model changes.
         if (def.id === 'tts') {
@@ -1722,9 +1878,8 @@ function onCapabilityProviderChange(def, providerId, scope) {
         }
         capabilityLastProviderId[def.id] = providerId;
 
-        // Embedding: hide model picker when no provider is selected.
-        const showModel = def.id === 'embedding' ? providerId !== '' :
-            !(providerId === '' && capabilitySupportsAuto(def.id));
+        // No provider (auto or pending config) means there is no model to pick.
+        const showModel = providerId !== '';
         if (showModel) {
             // Restore a remembered custom model for this provider (if any) so
             // switching vendors and back does not drop it.
@@ -1733,6 +1888,7 @@ function onCapabilityProviderChange(def, providerId, scope) {
         }
         setCapabilityModelPickerVisible(def, showModel, scope);
     }
+    if (def.id === 'chat') syncChatEffort(scope);
     if (def.id === 'tts') {
         rebuildCapabilityVoiceDropdown(providerId, '', scope);
     }
@@ -1881,12 +2037,15 @@ function saveCapability(capId) {
         provider = '';
         model = '';
     }
-    _persistCapability(capId, provider, model, onAfterSuccess, { voice, enabled, chain });
+    const effortWrap = document.getElementById('cap-chat-effort-wrap');
+    const effort = capId === 'chat' && effortWrap && !effortWrap.classList.contains('hidden') ? chatEffortDraft : undefined;
+    _persistCapability(capId, provider, model, onAfterSuccess, { voice, enabled, chain, effort });
 }
 
 function _persistCapability(capId, provider, model, onAfterSuccess, extras) {
     const payload = { action: 'set_capability', capability: capId, provider_id: provider, model: model };
     if (extras && extras.voice !== undefined) payload.voice = extras.voice;
+    if (extras && extras.effort !== undefined) payload.reasoning_effort = extras.effort;
     // Opt-in capabilities (the chat fallback) carry their on/off switch.
     if (extras && extras.enabled !== undefined) payload.enabled = extras.enabled;
     // Only the chat fallback carries an ordered chain; every other capability
@@ -1971,7 +2130,9 @@ function openVendorModal(providerId, onSaved) {
         // "Custom" always behaves as an add-new action (multiple entries
         // allowed), so it shows a + mark instead of the configured ✓.
         pickerOpts.forEach(o => { if (o.value === 'custom') { o._isAddNew = true; o._configured = false; } });
-        const defaultId = unconfigured[0].id;
+        // Codex signs in with an account rather than a key, so it is never the
+        // vendor this picker opens on.
+        const defaultId = (unconfigured.find(p => p.id !== 'codex') || unconfigured[0]).id;
         pickerWrap.classList.remove('hidden');
         const pickerEl = document.getElementById('vendor-modal-picker');
         const onPick = (val) => {
@@ -2018,20 +2179,40 @@ function openVendorModal(providerId, onSaved) {
         }
     }
     overlay.addEventListener('click', onOverlayClick);
-    keyInput.focus();
+    if (vendorModalState.providerId !== 'codex') keyInput.focus();
 }
 
 function fillVendorModalForProvider(providerId) {
     const meta = modelsState.providers.find(p => p.id === providerId);
     if (!meta) return;
     document.getElementById('vendor-modal-title').textContent = localizedLabel(meta.label);
-    document.getElementById('vendor-modal-subtitle').textContent = meta.id;
+    const isCodex = providerId === 'codex';
+    document.getElementById('vendor-modal-subtitle').textContent = isCodex ? t('models_codex_subscription') : meta.id;
+    document.getElementById('vendor-modal-key-icon').classList.toggle('hidden', isCodex);
+    document.getElementById('vendor-modal-codex-icon').classList.toggle('hidden', !isCodex);
+    stopCodexSetup();
+    document.getElementById('vendor-modal-codex-login').classList.toggle('hidden', !isCodex);
+    document.getElementById('vendor-modal-api-fields').classList.toggle('hidden', isCodex);
+    document.getElementById('vendor-modal-catalog-wrap').classList.toggle('hidden', isCodex);
+    document.getElementById('vendor-modal-api-footer').classList.toggle('hidden', isCodex);
+    document.getElementById('vendor-modal-codex-footer').classList.toggle('hidden', !isCodex);
 
-    // LinkAI aggregates many vendors, so only for it do we surface a link to its
-    // console for creating/managing the aggregated key. Other providers manage
-    // their keys on their own sites.
+    if (isCodex) {
+        document.getElementById('vendor-modal-clear').classList.add('hidden');
+        vendorModalState.providerId = providerId;
+        openCodexSetup();
+        return;
+    }
+
+    // Aggregators get a link to the console that issues their key; other
+    // providers manage keys on their own sites. Providers with base presets
+    // link to the console of the selected preset (see syncVendorBasePresets).
     const manageKey = document.getElementById('vendor-modal-manage-key');
-    if (manageKey) manageKey.classList.toggle('hidden', meta.id !== 'linkai');
+    if (manageKey) {
+        if (!manageKey.dataset.defaultHref) manageKey.dataset.defaultHref = manageKey.href;
+        manageKey.href = manageKey.dataset.defaultHref;
+        manageKey.classList.toggle('hidden', meta.id !== 'linkai');
+    }
 
     // ----- API Base -----
     // Always reflect the *current effective* base as the input value so the
@@ -2050,6 +2231,7 @@ function fillVendorModalForProvider(providerId) {
         baseWrap.classList.add('hidden');
         baseInput.value = '';
     }
+    renderVendorBasePresets(meta);
 
     // ----- API Key -----
     // For configured vendors, surface the masked key as the input *value* so
@@ -2074,12 +2256,276 @@ function fillVendorModalForProvider(providerId) {
 
     // Model catalog rows belong to the provider, so they load with it.
     fillCatalogForProvider('vendor-modal', providerId);
+    bindCatalogControls('vendor-modal', providerId);
 
     vendorModalState.providerId = providerId;
 }
 
+// Base presets: one chip per preset (e.g. the China and global sites of the
+// same API) that fills the API Base input. A provider that is not configured
+// yet starts on the preset matching the UI language.
+function renderVendorBasePresets(meta) {
+    const wrap = document.getElementById('vendor-modal-base-presets');
+    const baseInput = document.getElementById('vendor-modal-base');
+    if (!wrap || !baseInput) return;
+    const presets = (meta.api_base_field && meta.api_base_presets) || [];
+    // Only the Chinese UI offers the site switch, China site first. Other
+    // languages get the global site (listed last) prefilled and no switch.
+    const showChips = currentLang === 'zh';
+    wrap.innerHTML = '';
+    wrap.classList.toggle('hidden', !(showChips && presets.length));
+    baseInput.oninput = null;
+    if (!presets.length) return;
+
+    if (!meta.configured && (!meta.api_base || meta.api_base === meta.api_base_default)) {
+        baseInput.value = presets[showChips ? 0 : presets.length - 1].value;
+    }
+    if (showChips) presets.forEach(preset => {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.dataset.value = preset.value;
+        chip.textContent = localizedLabel(preset.label);
+        chip.className = 'px-2 py-0.5 rounded-md text-xs border transition-colors cursor-pointer';
+        chip.addEventListener('click', () => {
+            baseInput.value = preset.value;
+            syncVendorBasePresets(presets);
+        });
+        wrap.appendChild(chip);
+    });
+    baseInput.oninput = () => syncVendorBasePresets(presets);
+    syncVendorBasePresets(presets);
+}
+
+// Sites are told apart by domain, so any host under cowagent.cn (staging
+// included) maps to the China site and its key console.
+function matchBasePreset(presets, base) {
+    const domain = (url) => {
+        try { return new URL(url).hostname.split('.').slice(-2).join('.'); } catch (e) { return ''; }
+    };
+    const d = domain((base || '').trim());
+    return d ? presets.find(p => domain(p.value) === d) : undefined;
+}
+
+function syncVendorBasePresets(presets) {
+    const wrap = document.getElementById('vendor-modal-base-presets');
+    const active = matchBasePreset(presets, document.getElementById('vendor-modal-base').value);
+    wrap.querySelectorAll('button').forEach(chip => {
+        const on = !!active && chip.dataset.value === active.value;
+        chip.classList.toggle('border-primary-500', on);
+        chip.classList.toggle('text-primary-500', on);
+        chip.classList.toggle('border-slate-200', !on);
+        chip.classList.toggle('dark:border-slate-600', !on);
+        chip.classList.toggle('text-slate-500', !on);
+    });
+    const manageKey = document.getElementById('vendor-modal-manage-key');
+    const keysUrl = active && active.keys_url;
+    if (manageKey) {
+        manageKey.classList.toggle('hidden', !keysUrl);
+        if (keysUrl) manageKey.href = keysUrl;
+    }
+}
+
 function closeVendorModal() {
+    stopCodexSetup();
     document.getElementById('vendor-modal-overlay').classList.add('hidden');
+}
+
+let codexSetupEpoch = 0;
+let codexSetupTimer;
+
+function stopCodexSetup() {
+    codexSetupEpoch += 1;
+    clearTimeout(codexSetupTimer);
+    document.getElementById('codex-device-code').value = '';
+    document.getElementById('codex-device-link').removeAttribute('href');
+}
+
+function openCodexSetup() {
+    const status = document.getElementById('codex-status-message');
+    const statusIcon = document.getElementById('codex-status-icon');
+    const catalog = document.getElementById('codex-models');
+    const list = document.getElementById('codex-model-list');
+    const modelCount = document.getElementById('codex-model-count');
+    const copy = document.getElementById('codex-copy');
+    const connect = document.getElementById('codex-connect');
+    const refresh = document.getElementById('codex-refresh');
+    const disconnect = document.getElementById('codex-disconnect');
+    const cancel = document.getElementById('codex-cancel');
+    const device = document.getElementById('codex-device');
+    const code = document.getElementById('codex-device-code');
+    const link = document.getElementById('codex-device-link');
+    const statusBox = document.getElementById('codex-status-box');
+    const intro = document.getElementById('codex-intro');
+    const introInstall = document.getElementById('codex-intro-install');
+    const progress = document.getElementById('codex-progress');
+    const progressBar = document.getElementById('codex-progress-bar');
+    const epoch = codexSetupEpoch;
+    let operation = '';
+    const phases = {
+        checking: 'models_codex_checking',
+        starting: 'models_codex_starting',
+        installing: 'models_codex_installing',
+        waiting: 'models_codex_waiting',
+        canceling: 'models_codex_canceling',
+        refreshing: 'models_codex_refreshing',
+        signing_out: 'models_codex_signing_out',
+    };
+
+    function showStatusLine(message, iconClass) {
+        statusBox.classList.remove('hidden');
+        status.textContent = message;
+        statusIcon.className = 'fas flex-shrink-0 ' + iconClass;
+    }
+
+    function busy(phase, state) {
+        [connect, refresh, disconnect].forEach(button => button.classList.add('hidden'));
+        intro.classList.add('hidden');
+        const waiting = phase === 'waiting';
+        cancel.classList.toggle('hidden', !waiting);
+        device.classList.toggle('hidden', !waiting);
+        link.classList.toggle('hidden', !waiting);
+        let message = t(phases[phase] || 'models_codex_starting');
+        const installing = phase === 'installing';
+        progress.classList.toggle('hidden', !installing);
+        if (installing) {
+            const done = (state && state.downloaded) || 0;
+            const total = (state && state.total) || 0;
+            const mb = bytes => (bytes / 1048576).toFixed(1);
+            if (done) message += total ? ` ${mb(done)} / ${mb(total)} MB` : ` ${mb(done)} MB`;
+            progressBar.style.width = total ? `${Math.min(100, done * 100 / total)}%` : '0';
+        }
+        showStatusLine(message,
+            waiting ? 'fa-hourglass-half text-primary-500' : 'fa-circle-notch fa-spin text-slate-400');
+    }
+
+    function accountLabel(account) {
+        const plan = account && account.plan ? account.plan.charAt(0).toUpperCase() + account.plan.slice(1) : '';
+        const who = (account && account.email) || 'ChatGPT';
+        return plan ? `${who} · ${plan}` : who;
+    }
+
+    function showModels(models) {
+        modelCount.textContent = String(models.length);
+        catalog.classList.toggle('hidden', !models.length);
+        list.replaceChildren(...models.map(model => {
+            const row = document.createElement('li');
+            row.className = 'px-3 py-2 break-all font-mono text-xs text-slate-700 dark:text-slate-200';
+            row.textContent = model;
+            return row;
+        }));
+    }
+
+    async function request(action, attempts = 0) {
+        if (epoch !== codexSetupEpoch) return;
+        if (action !== 'status') {
+            operation = action;
+            busy(action === 'cancel' ? 'canceling' : 'starting');
+        }
+        try {
+            const response = await fetch('/api/models', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'codex_' + action }),
+            });
+            const result = await response.json();
+            if (epoch !== codexSetupEpoch) return;
+            if (result.status !== 'success') {
+                showStatusLine(result.message_key ? t(result.message_key) : (result.message || t('models_save_failed')),
+                    'fa-circle-exclamation text-red-500');
+                return;
+            }
+            if (phases[result.phase]) {
+                busy(result.phase, result);
+                if (result.phase === 'waiting') {
+                    if (code.value !== result.user_code) copy.textContent = t('config_api_copy');
+                    code.value = result.user_code;
+                    link.href = result.verification_url;
+                    if (!operation) operation = 'login';
+                }
+                codexSetupTimer = setTimeout(() => request('status'), result.phase === 'installing' ? 500 : 1200);
+                return;
+            }
+            device.classList.add('hidden');
+            cancel.classList.add('hidden');
+            link.classList.add('hidden');
+            progress.classList.add('hidden');
+            code.value = '';
+            link.removeAttribute('href');
+            showModels(result.models || []);
+            const catalogChanged = result.models_ready !== !!modelsState.providers.find(p => p.id === 'codex')?.configured;
+            const done = result.phase === 'idle';
+            if (done && operation === 'login' && result.models_ready) {
+                const onSaved = vendorModalState.onSaved;
+                closeVendorModal();
+                if (onSaved) {
+                    onSaved('codex');
+                } else {
+                    // Offer Codex in the main model card; nothing is saved until the user does.
+                    pendingCapabilitySelection = { capabilityId: 'chat', providerId: 'codex' };
+                    loadModelsView({ preserveScroll: true });
+                }
+                return;
+            }
+            if (done && (catalogChanged || operation === 'refresh' || operation === 'logout')) {
+                loadModelsView({ preserveScroll: true });
+            }
+            intro.classList.toggle('hidden', result.signed_in);
+            introInstall.textContent = result.installed
+                ? t('models_codex_intro_installed').replace('{version}', result.cli_version || '')
+                : t('models_codex_intro_install');
+            if (!done) {
+                showStatusLine(result.message, 'fa-circle-exclamation text-red-500');
+            } else if (result.signed_in) {
+                const synced = operation === 'refresh' ? ` ${t('models_codex_models_synced')}` : '';
+                showStatusLine(t('models_codex_connected_as').replace('{account}', accountLabel(result.account)) + synced,
+                    'fa-circle-check text-primary-500');
+            } else {
+                // The intro already says what to do; the box returns for progress and errors.
+                statusBox.classList.add('hidden');
+            }
+            operation = '';
+            connect.textContent = t('models_codex_sign_in');
+            connect.classList.toggle('hidden', result.signed_in);
+            refresh.classList.toggle('hidden', !result.signed_in);
+            disconnect.classList.toggle('hidden', !result.signed_in);
+        } catch {
+            if (epoch !== codexSetupEpoch) return;
+            showStatusLine(t('models_codex_connection_error'), 'fa-circle-exclamation text-red-500');
+            if (attempts < 3) {
+                codexSetupTimer = setTimeout(() => request('status', attempts + 1), 1500);
+            }
+        }
+    }
+
+    catalog.open = false;
+    showModels([]);
+    copy.textContent = t('config_api_copy');
+    copy.onclick = async () => {
+        try {
+            await copyToClipboard(code.value);
+            if (epoch === codexSetupEpoch) copy.textContent = t('models_codex_copied');
+        } catch {
+            code.focus();
+            code.select();
+        }
+    };
+    // The link opens the page itself; copying on the same click saves a step.
+    link.onclick = () => {
+        if (!code.value) return;
+        copyToClipboard(code.value)
+            .then(() => { if (epoch === codexSetupEpoch) copy.textContent = t('models_codex_copied'); })
+            .catch(() => {});
+    };
+    document.getElementById('codex-close').onclick = closeVendorModal;
+    connect.onclick = () => request('login');
+    refresh.onclick = () => request('refresh');
+    disconnect.onclick = () => request('logout');
+    cancel.onclick = () => {
+        clearTimeout(codexSetupTimer);
+        request('cancel');
+    };
+    busy('checking');
+    request('status');
 }
 
 // ---------- Model catalog editor (advanced, optional) -------------------
@@ -2095,7 +2541,7 @@ function closeVendorModal() {
 
 // Mirrors models/model_catalog.py VALID_CAPABILITIES. "text" drives the main
 // model dropdown, the rest route a model into the matching tool position.
-const MODEL_CATALOG_CAPABILITIES = ['text', 'vision', 'video', 'image', 'embedding', 'asr', 'tts'];
+const MODEL_CATALOG_CAPABILITIES = ['text', 'vision', 'image', 'video', 'embedding', 'asr', 'tts'];
 
 const MODEL_CATALOG_TAG_KEYS = {
     text: 'models_tag_chat',
@@ -2130,6 +2576,8 @@ function renderCatalogRows(prefix) {
     const draft = _catalogRows(prefix);
     const rows = document.getElementById(prefix + '-catalog-rows');
     if (!rows) return;
+    // Display names are offered for custom providers only.
+    const withAlias = prefix === 'custom-provider';
     rows.innerHTML = draft.map((entry, idx) => `
         <div class="rounded-lg border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-white/5 p-2.5">
             <div class="flex items-center gap-2 mb-2">
@@ -2139,6 +2587,13 @@ function renderCatalogRows(prefix) {
                        class="flex-1 min-w-0 px-2 py-1.5 rounded border border-slate-200 dark:border-slate-600
                               bg-white dark:bg-white/5 text-xs text-slate-800 dark:text-slate-100
                               focus:outline-none focus:border-primary-500 font-mono transition-colors">
+                ${withAlias ? `<input type="text" value="${escapeHtml(entry.alias || '')}" maxlength="64"
+                       placeholder="${escapeHtml(t('models_catalog_alias_ph'))}"
+                       title="${escapeHtml(t('models_catalog_alias_tip'))}"
+                       oninput="updateCatalogRow('${prefix}', ${idx}, 'alias', this.value)"
+                       class="w-[38%] flex-shrink-0 px-2 py-1.5 rounded border border-slate-200 dark:border-slate-600
+                              bg-white dark:bg-white/5 text-xs text-slate-800 dark:text-slate-100
+                              focus:outline-none focus:border-primary-500 transition-colors">` : ''}
                 <button type="button" onclick="removeCatalogRow('${prefix}', ${idx})"
                         title="${escapeHtml(t('delete'))}"
                         class="flex-shrink-0 w-7 h-7 flex items-center justify-center rounded
@@ -2194,8 +2649,8 @@ function renderCatalogRows(prefix) {
 function updateCatalogRow(prefix, idx, field, rawValue) {
     const entry = _catalogRows(prefix)[idx];
     if (!entry) return;
-    if (field === 'name') {
-        entry.name = rawValue;
+    if (field === 'name' || field === 'alias') {
+        entry[field] = rawValue;
         return;
     }
     // Numeric fields: keep "" (meaning "unset") rather than storing NaN/0.
@@ -2277,6 +2732,7 @@ function collectCatalogPayload(prefix) {
             // to auto-detection", whereas 0 would be an invalid window.
             if (!Number.isNaN(cw) && cw > 0) out.context_window = cw;
             if (!Number.isNaN(mo) && mo > 0) out.max_output_tokens = mo;
+            _setCatalogAlias(out, e.alias);
             return out;
         });
 }
@@ -2303,7 +2759,11 @@ function fillCatalogForProvider(prefix, providerId) {
         capabilities: (e.capabilities || []).slice(),
         context_window: e.context_window || '',
         max_output_tokens: e.max_output_tokens || '',
+        alias: e.alias || '',
     }));
+    // The pick list lives in this modal for every vendor; drop the previous
+    // vendor's candidates so switching providers cannot leave them open.
+    cancelDiscoverPick(prefix);
     renderCatalogRows(prefix);
 
     // Always start collapsed so credentials stay the focus — the catalog is an
@@ -2325,8 +2785,15 @@ function _normalizeEntries(rows) {
             const mo = parseInt(e.max_output_tokens, 10);
             if (!Number.isNaN(cw) && cw > 0) out.context_window = cw;
             if (!Number.isNaN(mo) && mo > 0) out.max_output_tokens = mo;
+            _setCatalogAlias(out, e.alias);
             return out;
         });
+}
+
+/** Keep a display name only when it says something the model name doesn't. */
+function _setCatalogAlias(out, rawAlias) {
+    const alias = (rawAlias || '').trim();
+    if (alias && alias !== out.name) out.alias = alias;
 }
 
 function setCatalogSectionOpen(prefix, open) {
@@ -2344,11 +2811,191 @@ function toggleCatalogSection(prefix) {
 
 /** Wire the section to one modal. Assigned (not addEventListener) so a
  *  repeated open cannot stack duplicate handlers. */
+const catalogDiscoverPicks = {};
+
+function _discoverPickHost(prefix) {
+    let el = document.getElementById(prefix + '-catalog-discover-pick');
+    if (el) return el;
+    const body = document.getElementById(prefix + '-catalog-body');
+    if (!body) return null;
+    el = document.createElement('div');
+    el.id = prefix + '-catalog-discover-pick';
+    body.appendChild(el);
+    return el;
+}
+
+function _catalogEntryFromDiscovered(model) {
+    const name = (model && (model.name || model.id)) || '';
+    const capabilities = Array.isArray(model.capabilities) && model.capabilities.length
+        ? model.capabilities.slice() : ['text'];
+    return {
+        name,
+        capabilities,
+        context_window: model.context_window || '',
+        max_output_tokens: model.max_output_tokens || '',
+    };
+}
+
+function renderDiscoverPick(prefix) {
+    const host = _discoverPickHost(prefix);
+    if (!host) return;
+    const pick = catalogDiscoverPicks[prefix];
+    if (!pick || !pick.candidates.length) {
+        host.innerHTML = '';
+        return;
+    }
+    const selected = pick.selected;
+    host.innerHTML = `
+        <div class="mt-3 rounded-lg border border-slate-200 dark:border-white/10 p-2.5">
+            <div class="text-xs font-medium text-slate-600 dark:text-slate-300 mb-2">
+                ${escapeHtml(t('models_catalog_discover_pick'))}
+                <span class="font-normal text-slate-400"> · ${selected.size}/${pick.candidates.length}</span>
+            </div>
+            <div class="max-h-48 overflow-y-auto space-y-1 pr-0.5">
+                ${pick.candidates.map((model, idx) => {
+                    const checked = selected.has(model.name) ? 'checked' : '';
+                    const tags = (model.capabilities || []).map(cap =>
+                        `<span class="text-[10px] text-slate-400">${escapeHtml(t(MODEL_CATALOG_TAG_KEYS[cap] || 'models_tag_chat'))}</span>`
+                    ).join(' · ');
+                    return `<label class="flex items-start gap-2 py-1 cursor-pointer">
+                        <input type="checkbox" ${checked} onchange="toggleDiscoverPick('${prefix}', ${idx}, this.checked)"
+                               class="mt-0.5 cursor-pointer">
+                        <span class="min-w-0">
+                            <span class="block text-xs font-mono text-slate-700 dark:text-slate-200 break-all">${escapeHtml(model.name)}</span>
+                            <span class="block text-[10px] text-slate-400">${tags}</span>
+                        </span>
+                    </label>`;
+                }).join('')}
+            </div>
+            <div class="mt-2 flex items-center gap-2">
+                <button type="button" onclick="applyDiscoverPick('${prefix}')"
+                        class="inline-flex items-center px-2.5 py-1 rounded-lg text-xs font-medium
+                               bg-primary-50 dark:bg-primary-900/30 text-primary-600 dark:text-primary-400
+                               hover:bg-primary-100 dark:hover:bg-primary-900/50 cursor-pointer">
+                    ${escapeHtml(t('models_catalog_discover_apply'))}
+                </button>
+                <button type="button" onclick="cancelDiscoverPick('${prefix}')"
+                        class="inline-flex items-center px-2.5 py-1 rounded-lg text-xs
+                               text-slate-500 hover:bg-slate-100 dark:hover:bg-white/10 cursor-pointer">
+                    ${escapeHtml(t('models_catalog_discover_cancel'))}
+                </button>
+            </div>
+        </div>`;
+}
+
+function toggleDiscoverPick(prefix, idx, on) {
+    const pick = catalogDiscoverPicks[prefix];
+    if (!pick || !pick.candidates[idx]) return;
+    const name = pick.candidates[idx].name;
+    if (on) pick.selected.add(name);
+    else pick.selected.delete(name);
+    renderDiscoverPick(prefix);
+}
+
+function applyDiscoverPick(prefix) {
+    const pick = catalogDiscoverPicks[prefix];
+    const status = document.getElementById(prefix + '-status');
+    if (!pick) return;
+    const draft = _catalogRows(prefix);
+    const have = new Set(draft.map(e => (e.name || '').trim()).filter(Boolean));
+    let added = 0;
+    pick.candidates.forEach(model => {
+        if (!pick.selected.has(model.name) || have.has(model.name)) return;
+        have.add(model.name);
+        draft.push(model);
+        added += 1;
+    });
+    delete catalogDiscoverPicks[prefix];
+    renderDiscoverPick(prefix);
+    renderCatalogRows(prefix);
+    if (status) {
+        status.textContent = t('models_catalog_discovered').replace('{n}', added);
+        status.classList.remove('opacity-0', 'text-red-500');
+        status.classList.add('text-primary-500');
+    }
+}
+
+function cancelDiscoverPick(prefix) {
+    delete catalogDiscoverPicks[prefix];
+    renderDiscoverPick(prefix);
+}
+
+function discoverCatalogModels(prefix, providerId) {
+    const btn = document.getElementById(prefix + '-catalog-discover');
+    const status = document.getElementById(prefix + '-status');
+    const baseInput = document.getElementById(prefix + '-base');
+    const keyInput = document.getElementById(prefix + '-key');
+    const apiBase = baseInput ? baseInput.value.trim() : '';
+    let apiKey = keyInput ? keyInput.value.trim() : '';
+    if (keyInput && keyInput.dataset.masked === '1'
+        && apiKey === (keyInput.dataset.maskedVal || '')) {
+        apiKey = '';
+    }
+    if (!apiBase && !providerId) {
+        if (status) { status.textContent = t('models_custom_base_required'); status.classList.remove('opacity-0'); }
+        return;
+    }
+    const payload = { action: 'discover_models', provider_id: providerId || '', api_base: apiBase };
+    if (apiKey) payload.api_key = apiKey;
+    if (btn) btn.disabled = true;
+    if (status) {
+        status.textContent = t('models_catalog_discovering');
+        status.classList.remove('opacity-0', 'text-red-500');
+        status.classList.add('text-primary-500');
+    }
+    fetch('/api/models', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+    }).then(r => r.json()).then(data => {
+        if (btn) btn.disabled = false;
+        if (data.status !== 'success') {
+            if (status) {
+                status.textContent = data.message || t('models_save_failed');
+                status.classList.remove('opacity-0', 'text-primary-500');
+                status.classList.add('text-red-500');
+            }
+            return;
+        }
+        const have = new Set(_catalogRows(prefix).map(e => (e.name || '').trim()).filter(Boolean));
+        const candidates = (data.models || []).map(_catalogEntryFromDiscovered)
+            .filter(model => model.name && !have.has(model.name));
+        if (!candidates.length) {
+            delete catalogDiscoverPicks[prefix];
+            renderDiscoverPick(prefix);
+            if (status) {
+                status.textContent = t('models_catalog_discover_none');
+                status.classList.remove('opacity-0', 'text-red-500');
+                status.classList.add('text-primary-500');
+            }
+            return;
+        }
+        catalogDiscoverPicks[prefix] = {
+            candidates,
+            selected: new Set(candidates.filter(m => (m.capabilities || []).includes('text')).map(m => m.name)),
+        };
+        renderDiscoverPick(prefix);
+        if (status) {
+            status.textContent = '';
+            status.classList.add('opacity-0');
+        }
+    }).catch(() => {
+        if (btn) btn.disabled = false;
+        if (status) {
+            status.textContent = t('models_save_failed');
+            status.classList.remove('opacity-0', 'text-primary-500');
+            status.classList.add('text-red-500');
+        }
+    });
+}
+
 function bindCatalogControls(prefix, providerIdForSeed) {
     const toggle = document.getElementById(prefix + '-catalog-toggle');
     const add = document.getElementById(prefix + '-catalog-add');
     if (toggle) toggle.onclick = () => toggleCatalogSection(prefix);
     if (add) add.onclick = () => addCatalogRow(prefix);
+    const discover = document.getElementById(prefix + '-catalog-discover');
+    if (discover) discover.onclick = () => discoverCatalogModels(prefix, providerIdForSeed);
     const seed = document.getElementById(prefix + '-catalog-seed');
     if (seed) seed.onclick = () => seedCatalogFromPresets(prefix, providerIdForSeed);
 }
@@ -2490,3 +3137,23 @@ function clearVendorModal() {
     });
 }
 
+
+function syncChatEffort(scope) {
+    const root = scope || document;
+    const wrap = root.querySelector('#cap-chat-effort-wrap');
+    const dd = root.querySelector('#cap-chat-effort');
+    const pd = root.querySelector('#cap-chat-provider');
+    const md = root.querySelector('#cap-chat-model');
+    if (!wrap || !dd || !pd || !md || !chatEffortConfig) return;
+    const provider = getDropdownValue(pd);
+    let model = getDropdownValue(md);
+    if (model === '__custom__') model = root.querySelector('#cap-chat-model-custom')?.value.trim() || '';
+    const meta = chatEffortConfig.providers?.[provider]?.reasoning_by_model?.[model];
+    const options = meta?.supported ? meta.options || [] : [];
+    if (!options.length || (!meta.thinking_only && !chatEffortConfig.enable_thinking)) { wrap.classList.add('hidden'); return; }
+    wrap.classList.remove('hidden');
+    const saved = chatEffortConfig.reasoning_effort_by_model?.[`${provider}:${model.toLowerCase()}`]
+        || (meta.inherit_global === false ? '' : chatEffortConfig.reasoning_effort);
+    chatEffortDraft = options.some(o => o.value === saved) ? saved : meta.default || options[0].value;
+    initDropdown(dd, options, chatEffortDraft, value => { chatEffortDraft = value; });
+}

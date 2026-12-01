@@ -6,6 +6,8 @@
 用于在消息处理时检查用户是否有权访问知识库或使用金蝶。
 """
 
+from __future__ import annotations
+
 import json
 import logging
 import os

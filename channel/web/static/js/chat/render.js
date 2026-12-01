@@ -88,10 +88,10 @@ function createUserMessageEl(content, timestamp, attachments) {
                 ${attachHtml}${textHtml}
             </div>
             <div class="flex items-center justify-end gap-2 mt-1.5">
-                <button class="edit-msg-btn text-xs text-slate-300 dark:text-slate-600 hover:text-primary-400 dark:hover:text-primary-400 transition-colors cursor-pointer" title="${t('edit_message')}">
+                <button class="edit-msg-btn text-xs text-slate-300 dark:text-slate-600 hover:text-primary-400 dark:hover:text-primary-400 transition-colors cursor-pointer" data-tip-float data-tooltip="${t('edit_message')}">
                     <i class="fas fa-pen-to-square"></i>
                 </button>
-                <button class="delete-msg-btn text-xs text-slate-300 dark:text-slate-600 hover:text-red-500 dark:hover:text-red-400 transition-colors cursor-pointer" title="${t('delete_message_title')}">
+                <button class="delete-msg-btn text-xs text-slate-300 dark:text-slate-600 hover:text-red-500 dark:hover:text-red-400 transition-colors cursor-pointer" data-tip-float data-tooltip="${t('delete_message_title')}">
                     <i class="fas fa-trash"></i>
                 </button>
                 <span class="text-xs text-slate-400 dark:text-slate-500">${formatTime(timestamp)}</span>
@@ -104,30 +104,71 @@ function createUserMessageEl(content, timestamp, attachments) {
     return el;
 }
 
-function renderToolCallsHtml(toolCalls) {
-    if (!toolCalls || toolCalls.length === 0) return '';
-    return toolCalls.map(tc => {
-        const argsStr = formatToolArgs(tc.arguments || {});
-        const resultStr = tc.result ? escapeHtml(String(tc.result)) : '';
-        const hasResult = !!resultStr;
-        return `
-<div class="agent-step agent-tool-step">
-    <div class="tool-header" onclick="this.parentElement.classList.toggle('expanded')">
-        <i class="fas fa-check text-primary-400 flex-shrink-0 tool-icon"></i>
-        <span class="tool-name">${escapeHtml(tc.name || '')}</span>
-        <i class="fas fa-chevron-right tool-chevron"></i>
-    </div>
-    <div class="tool-detail">
+// Folded step bodies of replayed history are built on first expand. A page of
+// a tool-heavy session can carry hundreds of tool calls, and putting every
+// hidden Input/Output into the DOM up front stalls opening the session.
+const _lazyStepBodies = new Map();
+let _lazyStepSeq = 0;
+
+function lazyStepBodyAttr(build) {
+    const id = String(++_lazyStepSeq);
+    _lazyStepBodies.set(id, build);
+    return `data-lazy-body="${id}"`;
+}
+
+// Drop builders whose step is no longer on screen (a session switch clears
+// the message list without telling anyone). Steps render outside the chat too
+// (the task detail), so the whole page counts.
+function pruneLazyStepBodies() {
+    if (!_lazyStepBodies.size) return;
+    const live = new Set();
+    document.querySelectorAll('[data-lazy-body]').forEach(el => live.add(el.dataset.lazyBody));
+    for (const id of _lazyStepBodies.keys()) {
+        if (!live.has(id)) _lazyStepBodies.delete(id);
+    }
+}
+
+function toggleStepDetail(header) {
+    const body = header.nextElementSibling;
+    if (body && body.dataset.lazyBody) {
+        const id = body.dataset.lazyBody;
+        const build = _lazyStepBodies.get(id);
+        _lazyStepBodies.delete(id);
+        delete body.dataset.lazyBody;
+        if (build) body.innerHTML = build();
+    }
+    header.parentElement.classList.toggle('expanded');
+}
+
+function toolDetailBodyHtml(argsStr, labelText, outputHtml) {
+    return `
         <div class="tool-detail-section">
             <div class="tool-detail-label">Input</div>
             <pre class="tool-detail-content">${argsStr}</pre>
         </div>
-        ${hasResult ? `
+        ${outputHtml ? `
         <div class="tool-detail-section tool-output-section">
-            <div class="tool-detail-label">Output</div>
-            <pre class="tool-detail-content">${resultStr}</pre>
-        </div>` : ''}
+            <div class="tool-detail-label">${labelText}</div>
+            ${outputHtml}
+        </div>` : ''}`;
+}
+
+function renderToolCallsHtml(toolCalls) {
+    if (!toolCalls || toolCalls.length === 0) return '';
+    return toolCalls.map(tc => {
+        const body = lazyStepBodyAttr(() => toolDetailBodyHtml(
+            formatToolArgs(tc.arguments || {}),
+            'Output',
+            tc.result ? `<pre class="tool-detail-content">${escapeHtml(String(tc.result))}</pre>` : ''
+        ));
+        return `
+<div class="agent-step agent-tool-step">
+    <div class="tool-header" onclick="toggleStepDetail(this)">
+        <i class="fas fa-check text-primary-400 flex-shrink-0 tool-icon"></i>
+        <span class="tool-name">${escapeHtml(tc.name || '')}</span>
+        <i class="fas fa-chevron-right tool-chevron"></i>
     </div>
+    <div class="tool-detail" ${body}></div>
 </div>`;
     }).join('');
 }
@@ -172,14 +213,15 @@ function finalizeThinking(el, startTime, text) {
 function renderThinkingHtml(text) {
     if (!text || !text.trim()) return '';
     const full = text.trim();
+    const body = lazyStepBodyAttr(() => _renderReasoningBody(full));
     return `
 <div class="agent-step agent-thinking-step">
-    <div class="thinking-header" onclick="this.parentElement.classList.toggle('expanded')">
+    <div class="thinking-header" onclick="toggleStepDetail(this)">
         <i class="fas fa-lightbulb text-amber-400 flex-shrink-0"></i>
         <span class="thinking-summary">${t('thinking_done')}</span>
         <i class="fas fa-chevron-right thinking-chevron"></i>
     </div>
-    <div class="thinking-full">${_renderReasoningBody(full)}</div>
+    <div class="thinking-full" ${body}></div>
 </div>`;
 }
 
@@ -263,8 +305,6 @@ function renderStepsHtml(steps, keepContent, carded) {
                 html += `<div class="agent-step agent-content-step"><div class="agent-content-body">${renderMarkdown(step.content)}</div></div>`;
             }
         } else if (step.type === 'tool') {
-            const argsStr = formatToolArgs(step.arguments || {});
-            const resultStr = step.result ? escapeHtml(String(step.result)) : '';
             const isErr = step.is_error === true;
             // A hand-off is headed by who took the work, since its answer is
             // replayed as that teammate's own bubble just below. The card still
@@ -278,29 +318,24 @@ function renderStepsHtml(steps, keepContent, carded) {
                 : (step.name || '');
             // Same rule as the live stream: a tool that wrote its outcome for
             // a person shows that, not the form the model was handed.
-            const outputHtml = step.display
-                ? `<div class="tool-display-output has-content">${renderMarkdown(String(step.display))}</div>`
-                : (resultStr
-                    ? `<pre class="tool-detail-content${isErr ? ' tool-error-text' : ''}">${resultStr}</pre>`
-                    : '');
+            const body = lazyStepBodyAttr(() => {
+                const outputHtml = step.display
+                    ? `<div class="tool-display-output has-content">${renderMarkdown(String(step.display))}</div>`
+                    : (step.result
+                        ? `<pre class="tool-detail-content${isErr ? ' tool-error-text' : ''}">${escapeHtml(String(step.result))}</pre>`
+                        : '');
+                return toolDetailBodyHtml(
+                    formatToolArgs(step.arguments || {}), isErr ? 'Error' : 'Output', outputHtml
+                );
+            });
             html += `
 <div class="agent-step agent-tool-step${isErr ? ' tool-failed' : ''}${handoff ? ' agent-handoff-step' : ''}">
-    <div class="tool-header" onclick="this.parentElement.classList.toggle('expanded')">
+    <div class="tool-header" onclick="toggleStepDetail(this)">
         <i class="${iconClass}"></i>
         <span class="tool-name">${escapeHtml(toolLabel)}</span>
         <i class="fas fa-chevron-right tool-chevron"></i>
     </div>
-    <div class="tool-detail">
-        <div class="tool-detail-section">
-            <div class="tool-detail-label">Input</div>
-            <pre class="tool-detail-content">${argsStr}</pre>
-        </div>
-        ${outputHtml ? `
-        <div class="tool-detail-section tool-output-section">
-            <div class="tool-detail-label">${isErr ? 'Error' : 'Output'}</div>
-            ${outputHtml}
-        </div>` : ''}
-    </div>
+    <div class="tool-detail" ${body}></div>
 </div>`;
             // If this tool sent a file (send/read tool), render the media inline
             // so it persists across page refreshes (SSE-only file events are not stored).
@@ -333,6 +368,16 @@ function _renderSentFileFromToolResult(step, carded) {
     // Without a card (file gone, hidden, or not indexed) the link stays the
     // only trace of the delivery.
     if (carded && carded.has(payload.path)) return '';
+    // A local document gets the same card as the live stream shows, so it
+    // still previews after a reload, even when it also has a public link;
+    // remote URLs stay a download link.
+    const isRemote = /^https?:\/\//i.test(payload.path);
+    if (!isRemote && typeof renderFileCard === 'function') {
+        const kind = payload.kind || wsKindOf(fileName);
+        return `<div class="agent-step"><div class="file-card-list" data-artifact-path="${escapeHtml(payload.path)}">` +
+            renderFileCard({ file_name: fileName, rel_path: fileName, abs_path: payload.path, kind, raw_url: webUrl }) +
+            `</div></div>`;
+    }
     return `<div class="agent-step"><a href="${webUrl}" download="${escapeHtml(fileName)}" target="_blank" ` +
         `style="display:inline-flex;align-items:center;gap:6px;padding:8px 14px;margin:8px 0;border-radius:8px;` +
         `background:var(--bg-secondary,#f3f4f6);color:var(--text-primary,#374151);text-decoration:none;font-size:14px;` +
@@ -371,6 +416,124 @@ function evolutionContentKey(text) {
     return (text || '').replace(/\s+/g, ' ').trim();
 }
 
+// Per-reply provider usage, shown on hover so it stays out of the way. The
+// composer donut answers current-window usage; this answers "what did this
+// reply cost?" even after a reload.
+function renderMessageUsageHtml(usage) {
+    if (!usage || typeof usage !== 'object') return '';
+    const input = Math.max(0, Number(usage.prompt_tokens) || 0);
+    const output = Math.max(0, Number(usage.completion_tokens) || 0);
+    const total = Math.max(0, Number(usage.total_tokens) || (input + output));
+    if (!total && !input && !output) return '';
+    const cached = Math.max(0, Number(usage.prompt_cache_hit_tokens) || 0);
+    const calls = Math.max(1, Number(usage.calls) || 1);
+    const fmt = (n) => n.toLocaleString();
+    const parts = [
+        t('msg_usage_total') + ' ' + fmt(total),
+        t('msg_usage_in') + ' ' + fmt(input),
+        t('msg_usage_out') + ' ' + fmt(output),
+    ];
+    if (cached && input) parts.push(t('msg_usage_cached') + ' ' + Math.round(cached * 100 / input) + '%');
+    if (calls > 1) parts.push(t('msg_usage_calls').replace('{n}', calls));
+    return '<span class="message-usage text-xs text-slate-300 dark:text-slate-600 hover:text-slate-500 dark:hover:text-slate-400 transition-colors cursor-pointer"' +
+        ' data-message-usage="1" data-tip-float data-tooltip="' + escapeHtml(parts.join(' · ')) + '">' +
+        '<i class="fas fa-coins"></i></span>';
+}
+
+function attachMessageUsage(botEl, usage) {
+    if (!botEl || !usage) return;
+    const footer = botEl.querySelector('.bot-message-meta');
+    if (!footer) return;
+    const old = footer.querySelector('[data-message-usage]');
+    if (old) old.remove();
+    const html = renderMessageUsageHtml(usage);
+    if (!html) return;
+    const regen = footer.querySelector('.regenerate-msg-btn');
+    if (regen) regen.insertAdjacentHTML('beforebegin', html);
+    else footer.insertAdjacentHTML('beforeend', html);
+}
+
+// A reply that came from a background task links to it on the board: a
+// scheduled run, or the result of a task started from this chat.
+function msgTaskLinkHtml(taskId, fromChat) {
+    const id = parseInt(taskId, 10);
+    if (!id) return '';
+    const icon = fromChat ? 'fa-list-check' : 'fa-clock';
+    const label = t(fromChat ? 'msg_open_bg_task' : 'msg_open_task');
+    return `<button class="msg-task-link" data-task-id="${id}" data-tip-float data-tooltip="${escapeHtml(t('msg_open_task_tip'))}">
+                <i class="fas ${icon}"></i><span>${escapeHtml(label)} #${id}</span><i class="fas fa-chevron-right msg-task-link-arrow"></i>
+            </button>`;
+}
+
+// The linked heading a chat-started task's result opens with (done_heading in
+// agent/task/notify.py). The stored text keeps it, since a quoted reply names
+// the task by it; the bubble shows it as the link above instead.
+const TASK_DONE_HEADING = /^(?:【\[任务 #(\d+)\]\(#task-\1\) 已完成】|\[\[Task #(\d+)\]\(#task-\2\) done\])[^\n]*(?:\n+|$)/;
+
+function splitTaskDoneHeading(text) {
+    const m = TASK_DONE_HEADING.exec(text || '');
+    if (!m) return null;
+    return { taskId: m[1] || m[2], body: text.slice(m[0].length) };
+}
+
+// What the task tool shows once it started a background task (_create in
+// agent/tools/task/task.py): the turn ends with a card for it, so it does not
+// stay hidden in a folded step.
+const TASK_CREATED_DISPLAY = /^(?:已转到后台执行：|Running in the background: )\[#(\d+) ?([^\]]*)\]\(#task-\1\)\s*$/;
+
+function taskCardHtml(display) {
+    const m = TASK_CREATED_DISPLAY.exec(String(display || ''));
+    if (!m) return '';
+    return `<div class="msg-task-card" data-task-id="${m[1]}" role="button" tabindex="0" data-tip-float data-tooltip="${escapeHtml(t('msg_task_card_tip'))}">
+                <i class="fas fa-list-check msg-task-card-icon"></i>
+                <span class="msg-task-card-name">${escapeHtml(m[2] || t('msg_open_bg_task'))}</span>
+                <span class="msg-task-card-id">#${m[1]}</span>
+                <i class="fas fa-chevron-right msg-task-card-arrow"></i>
+            </div>`;
+}
+
+function stepTaskCardsHtml(steps) {
+    const seen = new Set();
+    return (steps || []).map(step => {
+        if (step.type !== 'tool' || step.name !== 'task' || step.is_error) return '';
+        const html = taskCardHtml(step.display);
+        const id = html && TASK_CREATED_DISPLAY.exec(step.display)[1];
+        if (!html || seen.has(id)) return '';
+        seen.add(id);
+        return html;
+    }).join('');
+}
+
+function appendTaskCard(container, display) {
+    const html = taskCardHtml(display);
+    if (!container || !html) return;
+    const id = TASK_CREATED_DISPLAY.exec(display)[1];
+    if (container.querySelector(`.msg-task-card[data-task-id="${id}"]`)) return;
+    container.insertAdjacentHTML('beforeend', html);
+}
+
+function attachMsgTaskLink(bubble, taskId) {
+    const content = bubble && bubble.querySelector('.msg-content');
+    if (!content || content.querySelector('.msg-task-link')) return;
+    const html = msgTaskLinkHtml(taskId);
+    if (html) content.insertAdjacentHTML('afterbegin', html);
+}
+
+document.addEventListener('click', (e) => {
+    const link = e.target.closest && e.target.closest('.msg-task-link, .msg-task-card');
+    if (!link || typeof openBoardDetail !== 'function') return;
+    e.preventDefault();
+    openBoardDetail(parseInt(link.dataset.taskId, 10));
+});
+
+document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const card = e.target.closest && e.target.closest('.msg-task-card');
+    if (!card || typeof openBoardDetail !== 'function') return;
+    e.preventDefault();
+    openBoardDetail(parseInt(card.dataset.taskId, 10));
+});
+
 function createBotMessageEl(content, timestamp, requestId, msg, peer) {
     const el = document.createElement('div');
     el.className = 'flex gap-3 px-4 sm:px-6 py-3 bot-message-group';
@@ -406,6 +569,13 @@ function createBotMessageEl(content, timestamp, requestId, msg, peer) {
         const toolCalls = msg && msg.tool_calls;
         const reasoning = msg && msg.reasoning;
         stepsHtml = renderThinkingHtml(reasoning) + renderToolCallsHtml(toolCalls);
+    }
+
+    let taskLinkHtml = msg && msg.task_id ? msgTaskLinkHtml(msg.task_id) : '';
+    const taskHeading = splitTaskDoneHeading(displayContent);
+    if (taskHeading) {
+        displayContent = taskHeading.body;
+        taskLinkHtml = msgTaskLinkHtml(taskHeading.taskId, true);
     }
 
     // Self-evolution bubbles get a small badge so the user can feel the agent
@@ -446,22 +616,24 @@ function createBotMessageEl(content, timestamp, requestId, msg, peer) {
         ${faceHtml}
         <div class="min-w-0 flex-1 max-w-[85%]">
             ${speakerName}
-            <div class="bg-white dark:bg-[#1A1A1A] border border-slate-200 dark:border-white/10 rounded-2xl px-4 py-3 text-sm leading-relaxed msg-content text-slate-700 dark:text-slate-200">
+            <div class="bg-panel border border-slate-200 dark:border-white/10 rounded-2xl px-4 py-3 text-sm leading-relaxed msg-content text-slate-700 dark:text-slate-200">
                 ${evolutionBadge}
+                ${taskLinkHtml}
                 ${stepsHtml ? `<div class="agent-steps">${stepsHtml}</div>` : ''}
                 <div class="answer-content">${renderMarkdown(displayContent)}</div>
-                <div class="media-content">${artifactsHtml}</div>
+                <div class="media-content">${artifactsHtml}${stepTaskCardsHtml(msg && msg.steps)}</div>
                 <div class="bot-audio-slot"></div>
             </div>
-            <div class="flex items-center gap-2 mt-1.5">
+            <div class="bot-message-meta flex items-center gap-2 mt-1.5 flex-wrap">
                 <span class="text-xs text-slate-400 dark:text-slate-500">${formatTime(timestamp)}</span>
-                <button class="copy-msg-btn text-xs text-slate-300 dark:text-slate-600 hover:text-slate-500 dark:hover:text-slate-400 transition-colors cursor-pointer" title="${currentLang === 'zh' ? '复制' : 'Copy'}">
+                <button class="copy-msg-btn text-xs text-slate-300 dark:text-slate-600 hover:text-slate-500 dark:hover:text-slate-400 transition-colors cursor-pointer" data-tip-float data-tooltip="${currentLang === 'zh' ? '复制' : 'Copy'}">
                     <i class="fas fa-copy"></i>
                 </button>
-                <button class="speak-msg-btn text-xs text-slate-300 dark:text-slate-600 hover:text-slate-500 dark:hover:text-slate-400 transition-colors cursor-pointer" title="${t('speak_msg')}" style="display:none;">
+                <button class="speak-msg-btn text-xs text-slate-300 dark:text-slate-600 hover:text-slate-500 dark:hover:text-slate-400 transition-colors cursor-pointer" data-tip-float data-tooltip="${t('speak_msg')}" style="display:none;">
                     <i class="fas fa-volume-up"></i>
                 </button>
-                ${peer ? '' : `<button class="regenerate-msg-btn text-xs text-slate-300 dark:text-slate-600 hover:text-primary-400 dark:hover:text-primary-400 transition-colors cursor-pointer" title="${t('regenerate_response')}">
+                ${renderMessageUsageHtml(msg && msg.usage)}
+                ${peer ? '' : `<button class="regenerate-msg-btn text-xs text-slate-300 dark:text-slate-600 hover:text-primary-400 dark:hover:text-primary-400 transition-colors cursor-pointer" data-tip-float data-tooltip="${t('regenerate_response')}">
                     <i class="fas fa-rotate-right"></i>
                 </button>`}
             </div>
@@ -650,10 +822,14 @@ function _triggerManualTts(btn, botEl, text) {
     const icon = btn.querySelector('i');
     const prev = icon ? icon.className : '';
     if (icon) icon.className = 'fas fa-spinner fa-spin';
+    const payload = { text, session_id: sessionId };
+    const rawSeq = botEl.dataset.seq;
+    const messageSeq = rawSeq === undefined || rawSeq === '' ? null : Number(rawSeq);
+    if (Number.isInteger(messageSeq) && messageSeq >= 0) payload.message_seq = messageSeq;
     fetch('/api/voice/tts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, session_id: sessionId }),
+        body: JSON.stringify(payload),
     })
         .then(r => r.json())
         .then(data => {
@@ -669,6 +845,7 @@ function _triggerManualTts(btn, botEl, text) {
 }
 
 function addUserMessage(content, timestamp, attachments) {
+    cancelChatScrollForNavigation();
     const el = createUserMessageEl(content, timestamp, attachments);
     messagesDiv.appendChild(el);
     _autoScrollEnabled = true;
@@ -678,12 +855,35 @@ function addUserMessage(content, timestamp, attachments) {
 function addBotMessage(content, timestamp, requestId) {
     const el = createBotMessageEl(content, timestamp, requestId);
     messagesDiv.appendChild(el);
-    scrollChatToBottom();
+    refreshChatScrollControls();
+    _updateScrollToBottomBtn();
 }
 
 // Bumped to call off the bottom re-pins of a first load that have not run yet,
 // when the view is sent elsewhere in the conversation (chat/timeline.js).
 let historyPinToken = 0;
+let historyPinSession = '';
+
+function cancelHistoryBottomPins() {
+    historyPinToken++;
+}
+
+function cancelChatScrollForNavigation() {
+    cancelHistoryBottomPins();
+    if (typeof cancelQueuedChatScroll === 'function') cancelQueuedChatScroll();
+    _autoScrollEnabled = false;
+    _updateScrollToBottomBtn();
+}
+
+// The follow-the-bottom state belongs to the conversation on screen: a reader
+// who scrolled up in one session must not leave the next one stuck mid-list.
+function resetChatScrollForSession() {
+    cancelHistoryBottomPins();
+    if (typeof cancelQueuedChatScroll === 'function') cancelQueuedChatScroll();
+    _autoScrollEnabled = true;
+    _lastScrollTop = 0;
+    _updateScrollToBottomBtn();
+}
 
 // Load conversation history from the server (page 1 = most recent messages).
 // Subsequent pages prepend older messages when the user scrolls to the top.
@@ -718,6 +918,7 @@ function loadHistory(page, untilSeq) {
             if (isFirstLoad) {
                 const ws = document.getElementById('welcome-screen');
                 if (ws) ws.remove();
+                pruneLazyStepBodies();
             }
 
             // Build a fragment of history message elements in chronological order
@@ -827,19 +1028,20 @@ function loadHistory(page, untilSeq) {
                 startSSE(
                     resume.request_id,
                     resumeEl ? null : addLoadingIndicator(),
-                    new Date(), null, null,
+                    new Date(), null,
                     { el: resumeEl, afterSeq: resume.after_seq || 0 }
                 );
             }
 
-            // Manage the "load more" sentinel at the very top
+            // Older pages load as the reader nears the top (chat/state.js);
+            // the sentinel only marks that more history exists.
             if (data.has_more) {
                 if (!document.getElementById('history-load-more')) {
-                    const btn = document.createElement('div');
-                    btn.id = 'history-load-more';
-                    btn.className = 'flex justify-center py-3';
-                    btn.innerHTML = `<button class="text-xs text-slate-400 dark:text-slate-500 hover:text-primary-400 transition-colors" onclick="loadHistory(historyPage + 1)">Load earlier messages</button>`;
-                    messagesDiv.insertBefore(btn, messagesDiv.firstChild);
+                    const sentinel = document.createElement('div');
+                    sentinel.id = 'history-load-more';
+                    sentinel.className = 'flex justify-center py-3 text-xs text-slate-400 dark:text-slate-500';
+                    sentinel.innerHTML = '<i class="fas fa-spinner fa-spin" aria-hidden="true"></i>';
+                    messagesDiv.insertBefore(sentinel, messagesDiv.firstChild);
                 }
             } else {
                 const sentinel = document.getElementById('history-load-more');
@@ -856,12 +1058,13 @@ function loadHistory(page, untilSeq) {
             }
 
             if (isFirstLoad) {
-                // Scroll to the very bottom after the DOM settles. A single
-                // rAF isn't enough: markdown/code-highlight/images keep growing
-                // scrollHeight after the first paint, leaving the last bubble's
-                // timestamp clipped. Re-pin a few times to catch late layout.
+                // Re-pin late media/layout only while the reader has not moved.
                 const pin = ++historyPinToken;
-                const repin = () => { if (pin === historyPinToken) scrollChatToBottom(true); };
+                historyPinSession = historySessionId;
+                const repin = () => {
+                    if (pin === historyPinToken && historyPinSession === sessionId && _autoScrollEnabled) scrollChatToBottom();
+                    else refreshChatScrollControls();
+                };
                 requestAnimationFrame(repin);
                 [120, 350, 700].forEach(d => setTimeout(repin, d));
             } else {
@@ -885,7 +1088,7 @@ function addLoadingIndicator() {
     // once the server says who actually took the turn (an addressed teammate).
     el.innerHTML = `
         <span class="bot-face">${agentAvatarHTML(findAgent(activeAgentId), 32)}</span>
-        <div class="bg-white dark:bg-[#1A1A1A] border border-slate-200 dark:border-white/10 rounded-2xl px-4 py-3">
+        <div class="bg-panel border border-slate-200 dark:border-white/10 rounded-2xl px-4 py-3">
             <div class="flex items-center gap-1.5">
                 <span class="w-2 h-2 rounded-full bg-primary-400 animate-pulse-dot" style="animation-delay: 0s"></span>
                 <span class="w-2 h-2 rounded-full bg-primary-400 animate-pulse-dot" style="animation-delay: 0.2s"></span>

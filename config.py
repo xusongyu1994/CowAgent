@@ -1,15 +1,19 @@
 # encoding:utf-8
 
 import ast
+import hashlib
 import json
 import logging
 import os
 import pickle
+import re
 import sys
 import time
 
 from common.log import logger
 from common import i18n
+from cli.config_json import deep_merge_dicts as _deep_merge_dicts, merge_duplicate_keys
+from common.deployment import is_app_bundled
 
 # All available config keys are listed in this dict (use lowercase keys).
 # The values here are placeholders only; the program does NOT read them.
@@ -234,6 +238,7 @@ available_setting = {
     "weixin_base_url": "https://ilinkai.weixin.qq.com",  # Weixin ilink API base URL
     "weixin_cdn_base_url": "https://novac2c.cdn.weixin.qq.com/c2c",  # CDN base URL
     "weixin_credentials_path": "~/.weixin_cow_credentials.json",  # credentials file path
+    "weixin_proxy": "",  # optional proxy for QR login, for networks that cannot log in directly
     # custom trigger words for chatgpt commands
     "clear_memory_commands": ["#清除记忆"],  # session-reset command; must start with #
     # channel config
@@ -261,6 +266,8 @@ available_setting = {
     "modelscope_base_url": "https://api-inference.modelscope.cn/v1/chat/completions",
     # LinkAI platform config
     "use_linkai": False,
+    "cowagent_api_key": "",
+    "cowagent_api_base": "",  # empty means const.COWAGENT_API_BASE_CN
     "linkai_api_key": "",
     "linkai_app_code": "",
     "linkai_api_base": "https://api.link-ai.tech",
@@ -278,9 +285,24 @@ available_setting = {
     "web_host": "",  # Web console bind address; empty means auto
     "web_port": 9899,
     "web_password": "",  # Web console password; empty means no authentication required
-    "external_api_token": "",  # Bearer token for the OpenAI-compatible /v1/chat/completions API; empty disables it
+    "web_allowed_hosts": [],  # When set and web_password is empty, only these host names (plus localhost, IPs and web_public_url) are served
+    "web_allowed_origins": [],  # Other sites allowed to send write requests, e.g. "https://my.dashboard.com"
+    "web_https_enabled": False,  # Serve the web console over HTTPS directly; needs web_ssl_certfile + web_ssl_keyfile
+    "web_ssl_certfile": "",  # PEM certificate file for direct HTTPS (full chain recommended)
+    "web_ssl_keyfile": "",  # PEM private key file for direct HTTPS
+    "external_api_enabled": False,  # serve the OpenAI-compatible /v1 chat API
+    "external_api_token": "",  # API key for the /v1 chat API; kept while the API is off
     "web_session_expire_days": 30,  # Auth session expiry in days
     "web_file_serve_root": "~",  # Root dir the /api/file endpoint may serve; "/" allows the whole filesystem
+    # Guest share: public chat pages (/share/<token>) backed by guest profiles in
+    # <workspace>/guests/. Off by default, and refused while web_password is
+    # empty, because the console on the same port would be open to visitors.
+    "guest_share": {
+        "enabled": False,
+    },
+    "web_public_url": "",  # Address shown in API examples, share links and embed code; empty uses the page's own
+    "device_name": "",  # Name other devices show for this one; empty uses the computer's name
+    "websites_base_url": "",  # Public URL prefix a static server exposes the Agent's websites/ dir at; empty disables published links
     "mcp_oauth_redirect_base": "",  # Base URL for MCP OAuth callback (e.g. http://your-ip:9899); empty uses local web console
     # 企微公网地址：既用于 OAuth 回调（如 "http://office.landshr.com:9898"），
     # 也用于拼 ECN 通知消息里的跳转链接（如 https://cow.example.com）
@@ -335,19 +357,33 @@ available_setting = {
     "agent_bindings": [],
     # Manual cap on the Agent-mode input budget, used to control cost / token
     # burn: history is compacted once the prompt reaches this many tokens, even
-    # when the model's window is far larger. Defaults to 64000. This value is
+    # when the model's window is far larger. Defaults to 200000. This value is
     # still clamped below the effective model's window (window - output
     # reserve), so a small-window model is never asked for more than it allows.
     # Set 0 to disable the manual cap and follow the model window instead.
-    "agent_max_context_tokens": 64000,
+    "agent_max_context_tokens": 200000,
     "agent_max_context_turns": 30,  # max context memory turns in Agent mode
-    "agent_max_steps": 30,  # max decision steps per run in Agent mode
+    "agent_max_steps": 100,  # max decision steps per run in Agent mode
     # Default permission mode for sessions that have not picked one of their own:
     # "read-only" | "workspace-write" | "full-access". Kept at full-access so an
     # existing install behaves exactly as before an upgrade. Only a fresh desktop
-    # client (COW_DESKTOP=1 with no config.json yet) is tightened to the stricter
+    # or mobile client (no config.json yet) is tightened to the stricter
     # workspace-write in load_config(); docker/source stay at full-access.
     "agent_permission_mode": "full-access",
+    # Optional hardening, all off so an upgrade changes nothing.
+    # mark_external_content: results of tools that read the outside world (web
+    # pages, search results, browser, MCP servers) reach the model inside a
+    # boundary that marks them as data, not instructions, followed by a reminder
+    # of the user's request for that turn.
+    # sandbox: in read-only and workspace-write sessions, shell commands run in
+    # an OS sandbox (macOS Seatbelt, Linux bubblewrap) that enforces the same
+    # write boundary. Where no sandbox is available commands run as before and
+    # the reason is logged. sandbox_network: false also blocks outbound network.
+    "agent_security": {
+        "mark_external_content": False,
+        "sandbox": False,
+        "sandbox_network": True,
+    },
     # In-process sub agents: the Agent hands a self-contained task to a
     # short-lived worker with its own context, and gets back only the result.
     # Set enabled to false to withhold the subagent tool entirely.
@@ -357,6 +393,14 @@ available_setting = {
         "max_depth": 1,          # 1 = only the main Agent may spawn (range 1-5)
         "max_concurrent": 3,     # parallel sub agents per spawn call (range 1-10)
         "timeout_seconds": 300,  # budget for one spawn call (range 10-3600)
+    },
+    # Background tasks with approvals: their tools, board, pages and notices.
+    # Set in this file only. With enabled false none of it is shown, nothing
+    # is stored and scheduled tasks run exactly as before.
+    "task": {
+        "enabled": False,
+        "max_concurrency": 2,     # tasks running at the same time (range 1-10); scheduled runs don't count
+        "notify_webhook": "",     # optional URL that receives a JSON POST per notice
     },
     # Delegation between configured agents. Unlike a sub agent, the target is a
     # standing peer that answers in its own workspace. The call is synchronous:
@@ -370,7 +414,7 @@ available_setting = {
         # the teammates in the current conversation.
         "allowed_targets": None,
         "max_depth": 3,               # delegation hops in one chain (range 1-8)
-        "timeout_seconds": 600,       # budget for one delegated run (range 0.01-600)
+        "timeout_seconds": 600,       # budget for one delegated run (range 0.01-3600)
         "max_message_chars": 8000,    # size limit for one delegated task
     },
     "enable_thinking": False,  # Enable deep-thinking mode for thinking-capable models
@@ -384,6 +428,11 @@ available_setting = {
     # Deep Dream: nightly memory distillation into MEMORY.md + dream diary.
     "deep_dream_enabled": True,             # scheduled deep dream switch; manual /memory dream is unaffected
     "skill": {},  # Per-skill runtime config; nested keys flatten to SKILL_<NAME>_<KEY> env vars at startup
+    # Registry that installs by bare name, skill search and skill list --remote
+    # use; empty means the default Skill Hub. It must speak the same API. The key,
+    # if set, is sent as a bearer token to this registry only.
+    "skill_hub_url": "",
+    "skill_hub_api_key": "",
     "mcp_servers": [],  # MCP server list; each entry supports type "stdio" (local process) or "sse" (remote URL)
     # On-demand MCP tool retrieval: when many MCP tools are connected, inject
     # only the most query-relevant ones instead of all of them. Built-in tools
@@ -454,9 +503,19 @@ class Config(dict):
         try:
             # SECURITY: pickle.dump output should only be loaded by this same
             # process. See note on load_user_datas() above.
-            with open(os.path.join(get_appdata_dir(), "user_datas.pkl"), "wb") as f:
-                pickle.dump(self.user_datas, f)
-                logger.info("[Config] User datas saved.")
+            #
+            # Serialize fully in memory and swap the file atomically. This
+            # runs on SIGTERM, and the update relay SIGKILLs the process a
+            # fixed grace period later (cli/commands/process.py) — a pickle
+            # truncated mid-dump would make load_user_datas fall back to {}
+            # on the next start and silently wipe all plugin/session user data.
+            from common.atomic_write import write_bytes_atomic
+
+            write_bytes_atomic(
+                os.path.join(get_appdata_dir(), "user_datas.pkl"),
+                pickle.dumps(self.user_datas),
+            )
+            logger.info("[Config] User datas saved.")
         except Exception as e:
             logger.info("[Config] User datas error: {}".format(e))
 
@@ -464,20 +523,29 @@ class Config(dict):
 config = Config()
 
 
-def _mask_value(val):
-    """Mask a sensitive string value, keeping first 3 and last 3 chars."""
-    if not isinstance(val, str) or len(val) <= 8:
+_SENSITIVE_KEY_PARTS = ("key", "secret", "token", "password", "passwd", "cookie", "authorization")
+_FULLY_MASKED_KEY_PARTS = ("password", "passwd")
+
+
+def _mask_value(val, full=False):
+    """Mask a sensitive string value, keeping first 3 and last 3 chars of a
+    long one. Short values and passwords are hidden entirely, since a few
+    characters of them is most of the secret."""
+    if not isinstance(val, str) or not val:
         return val
+    if full or len(val) <= 8:
+        return "*" * 8
     return val[0:3] + "*" * 5 + val[-3:]
 
 
 def _mask_sensitive_recursive(obj):
-    """Recursively mask values whose keys contain 'key' or 'secret'."""
+    """Recursively mask string values whose keys name a credential."""
     if isinstance(obj, dict):
         masked = {}
         for k, v in obj.items():
-            if ("key" in k or "secret" in k) and isinstance(v, str):
-                masked[k] = _mask_value(v)
+            name = str(k).lower()
+            if isinstance(v, str) and any(p in name for p in _SENSITIVE_KEY_PARTS):
+                masked[k] = _mask_value(v, full=any(p in name for p in _FULLY_MASKED_KEY_PARTS))
             else:
                 masked[k] = _mask_sensitive_recursive(v)
         return masked
@@ -521,6 +589,55 @@ def _quarantine_corrupted_config(config_path):
         logger.warning("[INIT] failed to back up corrupted config: {}".format(e))
 
 
+# Config keys mirrored into environment variables at startup so that
+# subprocesses (e.g. shell skill scripts) can read them directly.
+CONFIG_TO_ENV = {
+    "open_ai_api_key": "OPENAI_API_KEY",
+    "open_ai_api_base": "OPENAI_API_BASE",
+    "cowagent_api_key": "COWAGENT_API_KEY",
+    "cowagent_api_base": "COWAGENT_API_BASE",
+    "linkai_api_key": "LINKAI_API_KEY",
+    "linkai_api_base": "LINKAI_API_BASE",
+    "claude_api_key": "CLAUDE_API_KEY",
+    "claude_api_base": "CLAUDE_API_BASE",
+    "gemini_api_key": "GEMINI_API_KEY",
+    "gemini_api_base": "GEMINI_API_BASE",
+    "minimax_api_key": "MINIMAX_API_KEY",
+    "minimax_api_base": "MINIMAX_API_BASE",
+    "deepseek_api_key": "DEEPSEEK_API_KEY",
+    "deepseek_api_base": "DEEPSEEK_API_BASE",
+    "mimo_api_key": "MIMO_API_KEY",
+    "mimo_api_base": "MIMO_API_BASE",
+    "qianfan_api_key": "QIANFAN_API_KEY",
+    "qianfan_api_base": "QIANFAN_API_BASE",
+    "zhipu_ai_api_key": "ZHIPU_AI_API_KEY",
+    "zhipu_ai_api_base": "ZHIPU_AI_API_BASE",
+    "moonshot_api_key": "MOONSHOT_API_KEY",
+    "moonshot_api_base": "MOONSHOT_API_BASE",
+    "ark_api_key": "ARK_API_KEY",
+    "ark_api_base": "ARK_API_BASE",
+    "dashscope_api_key": "DASHSCOPE_API_KEY",
+    "dashscope_api_base": "DASHSCOPE_API_BASE",
+    # Channel credentials (used by skills that check env vars)
+    "feishu_app_id": "FEISHU_APP_ID",
+    "feishu_app_secret": "FEISHU_APP_SECRET",
+    "dingtalk_client_id": "DINGTALK_CLIENT_ID",
+    "dingtalk_client_secret": "DINGTALK_CLIENT_SECRET",
+    "wechatmp_app_id": "WECHATMP_APP_ID",
+    "wechatmp_app_secret": "WECHATMP_APP_SECRET",
+    "wechatcomapp_agent_id": "WECHATCOMAPP_AGENT_ID",
+    "wechatcomapp_secret": "WECHATCOMAPP_SECRET",
+    "wechatcom_corp_id": "WECHATCOM_CORP_ID",
+    "wechat_kf_corp_id": "WECHAT_KF_CORP_ID",
+    "wechat_kf_secret": "WECHAT_KF_SECRET",
+    "wechat_kf_token": "WECHAT_KF_TOKEN",
+    "wechat_kf_aes_key": "WECHAT_KF_AES_KEY",
+    "qq_app_id": "QQ_APP_ID",
+    "qq_app_secret": "QQ_APP_SECRET",
+    "weixin_token": "WEIXIN_TOKEN",
+}
+
+
 def load_config():
     global config
 
@@ -549,18 +666,18 @@ def load_config():
     # otherwise silently drop all but the last occurrence.
     #
     # Self-heal a corrupted user config.json instead of crashing on startup —
-    # but ONLY for the packaged desktop client (COW_DESKTOP=1). A truncated or
+    # but ONLY for the packaged desktop and mobile clients. A truncated or
     # invalid file (e.g. a bad write during a previous update) would otherwise
-    # make json.loads raise and strand the desktop app on "Initialization
+    # make json.loads raise and strand the app on "Initialization
     # Failed" forever, with no way for an end user to recover short of manually
     # deleting the file. Source deployments deliberately keep the original
     # behavior (raise): a developer editing config.json wants a clear error to
     # fix, not to have their file silently backed up and replaced by defaults.
-    desktop_mode = os.environ.get("COW_DESKTOP") == "1"
+    bundled_mode = is_app_bundled()
     try:
         config = Config(json.loads(config_str, object_pairs_hook=_merge_duplicate_keys))
     except ValueError as parse_err:
-        if not desktop_mode or config_path != user_config_path:
+        if not bundled_mode or config_path != user_config_path:
             # Source run, or the bundled template itself is broken (a packaging
             # bug we can't heal by falling back further) — surface it.
             raise
@@ -591,7 +708,7 @@ def load_config():
     # upgrade, so normalize it into the current shape before anything reads it.
     _migrate_chat_fallback(config)
 
-    # Fresh desktop installs default to the stricter "workspace-write"; every
+    # Fresh desktop and mobile installs default to the stricter "workspace-write"; every
     # other case keeps the template's "full-access". A packaged client only
     # lacks config.json on its very first launch (config_path fell back to the
     # bundled template) — once the user configures anything (e.g. a model) the
@@ -599,7 +716,7 @@ def load_config():
     # never silently tightened by an upgrade. Non-desktop (docker, source) is
     # untouched. Placed before the env override so AGENT_PERMISSION_MODE still
     # wins if explicitly set.
-    if os.environ.get("COW_DESKTOP") == "1" and config_path != user_config_path:
+    if is_app_bundled() and config_path != user_config_path:
         config["agent_permission_mode"] = "workspace-write"
 
     # override config with environment variables.
@@ -608,6 +725,10 @@ def load_config():
         name = name.lower()
         # skip comment fields starting with an underscore
         if name.startswith("_"):
+            continue
+        # A blank value is a placeholder (docker-compose lists every key as
+        # ''), not a request to wipe what the user saved in config.json.
+        if value == "":
             continue
         if name in available_setting:
             logger.info("[INIT] override config by environ args: {}={}".format(
@@ -633,6 +754,12 @@ def load_config():
                         name, type(available_setting[name]).__name__))
                 else:
                     config[name] = value
+
+    # An endpoint with a default is never meant to be empty: some readers
+    # fill an empty base from another vendor's.
+    for name, default in available_setting.items():
+        if name.endswith("_api_base") and isinstance(default, str) and default and config.get(name) == "":
+            config[name] = default
 
     if config.get("debug", False):
         logger.setLevel(logging.DEBUG)
@@ -682,56 +809,20 @@ def load_config():
     # Sync selected config values to environment variables so that
     # subprocesses (e.g. shell skill scripts) can access them directly.
     # Existing env vars are NOT overwritten (env takes precedence).
-    _CONFIG_TO_ENV = {
-        "open_ai_api_key": "OPENAI_API_KEY",
-        "open_ai_api_base": "OPENAI_API_BASE",
-        "linkai_api_key": "LINKAI_API_KEY",
-        "linkai_api_base": "LINKAI_API_BASE",
-        "claude_api_key": "CLAUDE_API_KEY",
-        "claude_api_base": "CLAUDE_API_BASE",
-        "gemini_api_key": "GEMINI_API_KEY",
-        "gemini_api_base": "GEMINI_API_BASE",
-        "minimax_api_key": "MINIMAX_API_KEY",
-        "minimax_api_base": "MINIMAX_API_BASE",
-        "deepseek_api_key": "DEEPSEEK_API_KEY",
-        "deepseek_api_base": "DEEPSEEK_API_BASE",
-        "mimo_api_key": "MIMO_API_KEY",
-        "mimo_api_base": "MIMO_API_BASE",
-        "qianfan_api_key": "QIANFAN_API_KEY",
-        "qianfan_api_base": "QIANFAN_API_BASE",
-        "zhipu_ai_api_key": "ZHIPU_AI_API_KEY",
-        "zhipu_ai_api_base": "ZHIPU_AI_API_BASE",
-        "moonshot_api_key": "MOONSHOT_API_KEY",
-        "moonshot_api_base": "MOONSHOT_API_BASE",
-        "ark_api_key": "ARK_API_KEY",
-        "ark_api_base": "ARK_API_BASE",
-        "dashscope_api_key": "DASHSCOPE_API_KEY",
-        "dashscope_api_base": "DASHSCOPE_API_BASE",
-        # Channel credentials (used by skills that check env vars)
-        "feishu_app_id": "FEISHU_APP_ID",
-        "feishu_app_secret": "FEISHU_APP_SECRET",
-        "dingtalk_client_id": "DINGTALK_CLIENT_ID",
-        "dingtalk_client_secret": "DINGTALK_CLIENT_SECRET",
-        "wechatmp_app_id": "WECHATMP_APP_ID",
-        "wechatmp_app_secret": "WECHATMP_APP_SECRET",
-        "wechatcomapp_agent_id": "WECHATCOMAPP_AGENT_ID",
-        "wechatcomapp_secret": "WECHATCOMAPP_SECRET",
-        "wechatcom_corp_id": "WECHATCOM_CORP_ID",
-        "wechat_kf_corp_id": "WECHAT_KF_CORP_ID",
-        "wechat_kf_secret": "WECHAT_KF_SECRET",
-        "wechat_kf_token": "WECHAT_KF_TOKEN",
-        "wechat_kf_aes_key": "WECHAT_KF_AES_KEY",
-        "qq_app_id": "QQ_APP_ID",
-        "qq_app_secret": "QQ_APP_SECRET",
-        "weixin_token": "WEIXIN_TOKEN",
-    }
     injected = 0
-    for conf_key, env_key in _CONFIG_TO_ENV.items():
-        if env_key not in os.environ:
+    for conf_key, env_key in CONFIG_TO_ENV.items():
+        if not os.environ.get(env_key):
             val = config.get(conf_key, "")
             if val:
                 os.environ[env_key] = str(val)
                 injected += 1
+
+    # Skill scripts only see the environment, so hand them the same base the
+    # runtime falls back to when cowagent_api_base is unset.
+    if config.get("cowagent_api_key") and not os.environ.get("COWAGENT_API_BASE"):
+        from models.cowagent_provider import default_cowagent_api_base
+        os.environ["COWAGENT_API_BASE"] = default_cowagent_api_base()
+        injected += 1
 
     injected += _sync_skill_config_to_env(config.get("skills", {}))
     injected += sync_image_generation_custom_provider_env(config)
@@ -742,45 +833,16 @@ def load_config():
     config.load_user_datas()
 
 
-def _deep_merge_dicts(base: dict, incoming: dict) -> dict:
-    """Recursively merge ``incoming`` into ``base`` (incoming wins on leaves)."""
-    for key, val in incoming.items():
-        if (
-            key in base
-            and isinstance(base[key], dict)
-            and isinstance(val, dict)
-        ):
-            _deep_merge_dicts(base[key], val)
-        else:
-            base[key] = val
-    return base
-
-
 def _merge_duplicate_keys(pairs):
-    """object_pairs_hook for json.loads: deep-merge duplicate top-level keys
-    (lists concat, dicts merge, scalars take the latter) instead of dropping."""
-    out = {}
-    duplicates = []
-    for key, val in pairs:
-        if key not in out:
-            out[key] = val
-            continue
-        duplicates.append(key)
-        prev = out[key]
-        if isinstance(prev, dict) and isinstance(val, dict):
-            _deep_merge_dicts(prev, val)
-        elif isinstance(prev, list) and isinstance(val, list):
-            prev.extend(val)
-        else:
-            out[key] = val
-    if duplicates:
+    """Merge duplicate keys with the app's existing diagnostic behavior."""
+    def report_duplicates(unique):
         # logger may not be wired yet — fall back to print so we never lose the warning.
-        unique = sorted(set(duplicates))
         try:
             logger.warning("[INIT] config.json has duplicate keys (merged): %s", unique)
         except Exception:
             print("[INIT] config.json has duplicate keys (merged):", unique)
-    return out
+
+    return merge_duplicate_keys(pairs, on_duplicates=report_duplicates)
 
 
 def _migrate_chat_fallback(cfg) -> None:
@@ -986,6 +1048,49 @@ def get_data_root():
     return get_root()
 
 
+def get_device_base_dir() -> str:
+    """Where every instance on this machine keeps its device directory."""
+    return os.path.join(os.path.expanduser(os.environ.get("COW_DATA_DIR") or "~/.cow"), "device")
+
+
+def source_instance_key(root: str) -> str:
+    """Folder name for a source deployment at ``root``: readable, and unique
+    to the path."""
+    real = os.path.realpath(root)
+    name = re.sub(r"[^A-Za-z0-9._-]", "", os.path.basename(real))[:40] or "cow"
+    digest = hashlib.sha256(real.encode("utf-8", "surrogatepass")).hexdigest()[:8]
+    return f"{name}-{digest}"
+
+
+def get_device_dir(create: bool = True):
+    """Directory for who this install is and who may sign in to it: its device
+    id, the paired devices, the session key and the running console's local key.
+
+    It sits under COW_DATA_DIR when set. A source deployment keeps it out of the
+    project directory, under ~/.cow/device, in a folder of its own per project:
+    two checkouts, or a checkout beside the desktop app, are separate instances
+    with their own devices and keys.
+    """
+    data_dir = os.environ.get("COW_DATA_DIR")
+    if data_dir:
+        path = os.path.join(os.path.expanduser(data_dir), "device")
+    else:
+        path = os.path.join(get_device_base_dir(), source_instance_key(get_root()))
+    if create:
+        # An unwritable home must not stop the server: what lives here then
+        # stays in memory until a restart.
+        try:
+            os.makedirs(path, mode=0o700, exist_ok=True)
+        except OSError as e:
+            if path not in _unwritable_device_dirs:
+                _unwritable_device_dirs.add(path)
+                logger.warning(f"[Config] Could not create device directory {path}: {e}")
+    return path
+
+
+_unwritable_device_dirs = set()
+
+
 def read_file(path):
     with open(path, mode="r", encoding="utf-8-sig") as f:
         return f.read()
@@ -999,7 +1104,7 @@ def get_appdata_dir():
     data_path = os.path.join(get_data_root(), conf().get("appdata_dir", ""))
     if not os.path.exists(data_path):
         logger.info("[INIT] data path not exists, create it: {}".format(data_path))
-        os.makedirs(data_path)
+        os.makedirs(data_path, exist_ok=True)
     return data_path
 
 
@@ -1030,7 +1135,8 @@ def get_weixin_credentials_path(instance_id: str = ""):
 
 
 def subscribe_msg():
-    trigger_prefix = conf().get("single_chat_prefix", [""])[0]
+    prefixes = conf().get("single_chat_prefix") or [""]
+    trigger_prefix = prefixes[0]
     msg = conf().get("subscribe_msg", "")
     return msg.format(trigger_prefix=trigger_prefix)
 

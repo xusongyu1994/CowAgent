@@ -9,7 +9,7 @@ import json
 import re
 import threading
 import time
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from agent.protocol import Agent
 from agent.tools import ToolManager
@@ -193,6 +193,25 @@ def _interruption_note(tool_uses: List[dict]) -> str:
     )
 
 
+def configured_runtime_limits() -> Tuple[int, Optional[int]]:
+    """Read (max_steps, max_context_tokens) from config.
+
+    The context budget is normally derived from the effective model's context
+    window (see Agent._get_model_context_window). agent_max_context_tokens is
+    an optional manual override: 0/unset means "derive from the model", a
+    positive value forces that input ceiling (still clamped below the model
+    window in _trim_messages) for gateways / self-hosted models whose real
+    window we can't infer.
+    """
+    from config import conf
+    max_steps = conf().get("agent_max_steps", 100)
+    try:
+        max_context_tokens = int(conf().get("agent_max_context_tokens", 0) or 0)
+    except (TypeError, ValueError):
+        max_context_tokens = 0
+    return max_steps, (max_context_tokens if max_context_tokens > 0 else None)
+
+
 class AgentInitializer:
     """
     Handles agent initialization including:
@@ -305,20 +324,8 @@ class AgentInitializer:
             runtime_info=runtime_info,
         )
         
-        # Get cost control parameters. The context budget is normally derived
-        # from the effective model's context window (see
-        # Agent._get_model_context_window). agent_max_context_tokens is an
-        # optional manual override: 0/unset means "derive from the model", a
-        # positive value forces that input ceiling (still clamped below the
-        # model window in _trim_messages) for gateways / self-hosted models
-        # whose real window we can't infer.
         from config import conf
-        max_steps = conf().get("agent_max_steps", 20)
-        try:
-            max_context_tokens = int(conf().get("agent_max_context_tokens", 0) or 0)
-        except (TypeError, ValueError):
-            max_context_tokens = 0
-        max_context_tokens = max_context_tokens if max_context_tokens > 0 else None
+        max_steps, max_context_tokens = configured_runtime_limits()
 
         # Create agent
         agent = self.agent_bridge.create_agent(
@@ -401,7 +408,7 @@ class AgentInitializer:
             store = get_conversation_store(
                 transcript_workspace or agent.workspace_dir
             )
-            max_turns = conf().get("agent_max_context_turns", 20)
+            max_turns = conf().get("agent_max_context_turns", 30)
             # Restore honours the session's context boundary (cleared history is
             # never brought back). Regular chats restore about a third of the
             # runtime budget so a dialogue feels continuous after a restart
@@ -961,8 +968,26 @@ class AgentInitializer:
         try:
             from agent.memory import MemoryManager, MemoryConfig, register_memory_config
             from agent.tools import MemorySearchTool, MemoryGetTool
+            from config import conf
 
-            memory_config = MemoryConfig(workspace_root=workspace_root)
+            # Opt-in via config.json: memory.hit_boost turns the retrieval-hit
+            # boost on, hit_boost_weight / hit_boost_max tune it. Off, ranking
+            # is unchanged and searches write nothing.
+            memory_settings = conf().get("memory")
+            if not isinstance(memory_settings, dict):
+                memory_settings = {}
+            enabled = bool(memory_settings.get("hit_boost"))
+            try:
+                weight = float(memory_settings.get("hit_boost_weight", 0.05 if enabled else 0.0))
+                cap = float(memory_settings.get("hit_boost_max", 1.25))
+            except (TypeError, ValueError):
+                logger.warning("[AgentInitializer] Invalid memory.hit_boost_* values, boost disabled")
+                weight, cap = 0.0, 1.25
+            memory_config = MemoryConfig(
+                workspace_root=workspace_root,
+                hit_boost_weight=weight,
+                hit_boost_max=cap,
+            )
             # Publish per workspace, not process-wide: this runs once per Agent,
             # and a single global slot would leave the last one to initialize
             # owning where every Agent's memory is written.
@@ -1125,7 +1150,7 @@ class AgentInitializer:
                     # config.json's `tools.<name>` section) instead of replacing
                     # it, otherwise per-tool user configs (e.g. browser.cdp_endpoint)
                     # would be silently dropped.
-                    if tool_name in ['read', 'write', 'edit', 'bash', 'search_files', 'ls', 'web_fetch', 'send', 'browser']:
+                    if tool_name in ['read', 'write', 'edit', 'bash', 'python', 'search_files', 'ls', 'web_fetch', 'send', 'browser']:
                         merged_config = dict(getattr(tool, 'config', None) or {})
                         merged_config.update(file_config)
                         tool.config = merged_config
@@ -1165,6 +1190,13 @@ class AgentInitializer:
                 logger.info(
                     f"[AgentInitializer] Added {len(names)} MCP tool(s): {names}"
                 )
+
+        # Add tools provided by enabled plugins
+        from agent import plugin
+        plugin_tools = plugin.plugin_tools()
+        if plugin_tools:
+            known = {t.name for t in tools}
+            tools.extend(t for t in plugin_tools if t.name not in known)
 
         # Add memory tools
         if memory_tools:

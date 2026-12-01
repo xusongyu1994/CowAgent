@@ -4,7 +4,7 @@ Scheduler tool for creating and managing scheduled tasks
 
 import uuid
 from datetime import datetime, timedelta
-from typing import Any, Dict, Optional
+from typing import Optional
 
 from croniter import croniter
 from agent.tools.scheduler.time_utils import (
@@ -19,9 +19,12 @@ from agent.tools.scheduler.time_utils import (
 )
 
 from agent.tools.base_tool import BaseTool, ToolResult
-from bridge.context import Context, ContextType
-from bridge.reply import Reply, ReplyType
+from bridge.context import Context
 from common.log import logger
+
+
+class _SchedulerError(str):
+    """A refused operation, retaining the helpers' existing text interface."""
 
 
 class SchedulerTool(BaseTool):
@@ -137,27 +140,23 @@ class SchedulerTool(BaseTool):
         try:
             if action == "create":
                 result = self._create_task(**kwargs)
-                return ToolResult.success(result)
             elif action == "list":
                 result = self._list_tasks(**kwargs)
-                return ToolResult.success(result)
             elif action == "list_recipients":
                 result = self._list_recipients(**kwargs)
-                return ToolResult.success(result)
             elif action == "get":
                 result = self._get_task(**kwargs)
-                return ToolResult.success(result)
             elif action == "delete":
                 result = self._delete_task(**kwargs)
-                return ToolResult.success(result)
             elif action == "enable":
                 result = self._enable_task(**kwargs)
-                return ToolResult.success(result)
             elif action == "disable":
                 result = self._disable_task(**kwargs)
-                return ToolResult.success(result)
             else:
                 return ToolResult.fail(f"未知操作: {action}")
+            if isinstance(result, _SchedulerError):
+                return ToolResult.fail(str(result))
+            return ToolResult.success(result)
         except Exception as e:
             logger.error(f"[SchedulerTool] Error: {e}")
             return ToolResult.fail(f"操作失败: {str(e)}")
@@ -173,27 +172,27 @@ class SchedulerTool(BaseTool):
         
         # Validate required fields
         if not name:
-            return "错误: 缺少任务名称 (name)"
+            return _SchedulerError("错误: 缺少任务名称 (name)")
         
         # Check that exactly one of message/ai_task is provided
         if not message and not ai_task:
-            return "错误: 必须提供 message（固定消息）或 ai_task（AI任务）之一"
+            return _SchedulerError("错误: 必须提供 message（固定消息）或 ai_task（AI任务）之一")
         if message and ai_task:
-            return "错误: message 和 ai_task 只能提供其中一个"
+            return _SchedulerError("错误: message 和 ai_task 只能提供其中一个")
         
         if not schedule_type:
-            return "错误: 缺少调度类型 (schedule_type)"
+            return _SchedulerError("错误: 缺少调度类型 (schedule_type)")
         if not schedule_value:
-            return "错误: 缺少调度值 (schedule_value)"
+            return _SchedulerError("错误: 缺少调度值 (schedule_value)")
         
         # Validate schedule
         schedule = self._parse_schedule(schedule_type, schedule_value, timezone_name)
         if not schedule:
-            return f"错误: 无效的调度配置 - type: {schedule_type}, value: {schedule_value}"
+            return _SchedulerError(f"错误: 无效的调度配置 - type: {schedule_type}, value: {schedule_value}")
         
         # Get context info for receiver
         if not self.current_context:
-            return "错误: 无法获取当前对话上下文"
+            return _SchedulerError("错误: 无法获取当前对话上下文")
         
         context = self.current_context
 
@@ -206,14 +205,14 @@ class SchedulerTool(BaseTool):
         target = None
         if target_channel or target_receiver:
             if context.get("channel_type") != "web":
-                return "Error: cross-channel recipients can only be selected from the Web console"
+                return _SchedulerError("Error: cross-channel recipients can only be selected from the Web console")
             if not target_channel or not target_receiver:
-                return "Error: channel_type and receiver must be provided together"
+                return _SchedulerError("Error: channel_type and receiver must be provided together")
             if not self.recipient_store:
-                return "Error: trusted recipient directory is unavailable"
+                return _SchedulerError("Error: trusted recipient directory is unavailable")
             target = self.recipient_store.get(target_instance, target_receiver)
             if not target:
-                return "Error: target is not in the trusted recipient directory; use list_recipients"
+                return _SchedulerError("Error: target is not in the trusted recipient directory; use list_recipients")
         
         # Create task
         task_id = str(uuid.uuid4())[:8]
@@ -255,6 +254,12 @@ class SchedulerTool(BaseTool):
                 "channel_type": channel_type,
                 "instance_id": instance_id,
                 "notify_session_id": notify_session_id,
+                # Each run gets its own session with no permission override, so
+                # record the conversation the task came from and the mode it had:
+                # a run must never be allowed more than that conversation.
+                "origin_session_id": context.get("session_id") or "",
+                "origin_agent_id": context.get("agent_id") or "",
+                "permission_mode": self._creator_permission_mode(context),
             }
             # silent only applies to ai_task; fixed messages always deliver
             if kwargs.get("silent", False):
@@ -284,6 +289,24 @@ class SchedulerTool(BaseTool):
         # Calculate initial next_run_at
         next_run = self._calculate_next_run(task_data)
         if next_run:
+            # A one-time task whose run time has already passed would be
+            # stored all the same, then deleted on the service's first
+            # tick once the catch-up window has passed
+            # (SchedulerService._is_task_due): the reminder never fires
+            # and only a server-side log says why. Refuse it here, where
+            # the caller can still pick another time - the service's own
+            # _calculate_next_run answers a past run_at with no next run.
+            # Compared in the task's own mode (aware UTC for a declared
+            # zone, naive local otherwise) so a zoned task cannot raise
+            # a naive/aware TypeError.
+            if schedule.get("type") == "once" and next_run <= scheduled_reference_time(
+                task_data, datetime.now()
+            ):
+                return _SchedulerError(
+                    f"错误: 定时时间已过去 - {schedule.get('run_at')}。"
+                    "一次性任务只能安排在将来的时间，请改用一个将来的时间"
+                    "或 +10m 这类相对时间。"
+                )
             task_data["next_run_at"] = next_run.isoformat()
         
         # Save task
@@ -311,9 +334,43 @@ class SchedulerTool(BaseTool):
             f"🕐 下次执行: {next_run.astimezone().strftime('%Y-%m-%d %H:%M:%S') if next_run else '未知'}"
         )
     
+    def _caller_agent_id(self) -> str:
+        """The Agent this turn runs as, or "" when it cannot be determined.
+
+        Resolved in the same order as a new task's owner, so an Agent can
+        always list and delete what it created. A bare tool (CLI, unit tests)
+        knows no identity and stays unscoped.
+        """
+        agent_id = ((self.current_context or {}).get("agent_id") or "").strip()
+        if not agent_id:
+            try:
+                from common.runtime_identity import current_identity
+
+                agent_id = (current_identity().agent_id or "").strip()
+            except Exception:
+                agent_id = ""
+        return agent_id or ((self.config or {}).get("agent_id") or "").strip()
+
+    def _owned_task(self, task_id: str):
+        """Fetch a task the calling Agent owns, or the error to report.
+
+        Another Agent's task is indistinguishable from a missing one: the
+        caller learns nothing about a roster it is not part of, and cannot
+        read, disable or delete what it does not own.
+        """
+        from agent.tools.scheduler.integration import effective_task_agent_id
+
+        task = self.task_store.get_task(task_id)
+        if not task:
+            return None, _SchedulerError(f"错误: 任务 '{task_id}' 不存在")
+        owner = self._caller_agent_id()
+        if owner and effective_task_agent_id(task) != owner:
+            return None, _SchedulerError(f"错误: 任务 '{task_id}' 不存在")
+        return task, None
+
     def _list_tasks(self, **kwargs) -> str:
-        """List all tasks"""
-        tasks = self.task_store.list_tasks()
+        """List the calling Agent's tasks"""
+        tasks = self.task_store.list_tasks(agent_id=self._caller_agent_id() or None)
         
         if not tasks:
             return "📋 暂无定时任务"
@@ -336,9 +393,9 @@ class SchedulerTool(BaseTool):
     def _list_recipients(self, **kwargs) -> str:
         """List trusted targets available to the Web scheduler."""
         if not self.current_context or self.current_context.get("channel_type") != "web":
-            return "Error: trusted recipients can only be listed from the Web console"
+            return _SchedulerError("Error: trusted recipients can only be listed from the Web console")
         if not self.recipient_store:
-            return "Error: trusted recipient directory is unavailable"
+            return _SchedulerError("Error: trusted recipient directory is unavailable")
         recipients = self.recipient_store.list()
         if not recipients:
             return "No trusted recipients yet. A recipient must contact CowAgent first."
@@ -356,12 +413,12 @@ class SchedulerTool(BaseTool):
         """Get task details"""
         task_id = kwargs.get("task_id")
         if not task_id:
-            return "错误: 缺少任务ID (task_id)"
-        
-        task = self.task_store.get_task(task_id)
-        if not task:
-            return f"错误: 任务 '{task_id}' 不存在"
-        
+            return _SchedulerError("错误: 缺少任务ID (task_id)")
+
+        task, error = self._owned_task(task_id)
+        if error:
+            return error
+
         status = "启用" if task.get("enabled", True) else "禁用"
         schedule_desc = self._format_schedule_description(task.get("schedule", {}))
         action = task.get("action", {})
@@ -388,12 +445,12 @@ class SchedulerTool(BaseTool):
         """Delete a task"""
         task_id = kwargs.get("task_id")
         if not task_id:
-            return "错误: 缺少任务ID (task_id)"
-        
-        task = self.task_store.get_task(task_id)
-        if not task:
-            return f"错误: 任务 '{task_id}' 不存在"
-        
+            return _SchedulerError("错误: 缺少任务ID (task_id)")
+
+        task, error = self._owned_task(task_id)
+        if error:
+            return error
+
         self.task_store.delete_task(task_id)
         return f"✅ 任务 '{task['name']}' ({task_id}) 已删除"
     
@@ -401,12 +458,12 @@ class SchedulerTool(BaseTool):
         """Enable a task"""
         task_id = kwargs.get("task_id")
         if not task_id:
-            return "错误: 缺少任务ID (task_id)"
-        
-        task = self.task_store.get_task(task_id)
-        if not task:
-            return f"错误: 任务 '{task_id}' 不存在"
-        
+            return _SchedulerError("错误: 缺少任务ID (task_id)")
+
+        task, error = self._owned_task(task_id)
+        if error:
+            return error
+
         self.task_store.enable_task(task_id, True)
         return f"✅ 任务 '{task['name']}' ({task_id}) 已启用"
     
@@ -414,12 +471,12 @@ class SchedulerTool(BaseTool):
         """Disable a task"""
         task_id = kwargs.get("task_id")
         if not task_id:
-            return "错误: 缺少任务ID (task_id)"
-        
-        task = self.task_store.get_task(task_id)
-        if not task:
-            return f"错误: 任务 '{task_id}' 不存在"
-        
+            return _SchedulerError("错误: 缺少任务ID (task_id)")
+
+        task, error = self._owned_task(task_id)
+        if error:
+            return error
+
         self.task_store.enable_task(task_id, False)
         return f"✅ 任务 '{task['name']}' ({task_id}) 已禁用"
     
@@ -449,7 +506,10 @@ class SchedulerTool(BaseTool):
                 # Support relative times such as "+5s", "+10m", "+1h", "+1d".
                 if schedule_value.startswith("+"):
                     import re
-                    match = re.match(r'\+(\d+)([smhd])', schedule_value)
+                    # fullmatch, not match: a prefix match silently truncated
+                    # "+1h30m" to "+1h" (firing an hour early) and "+30minutes"
+                    # to "+30m"; malformed input must fail loudly instead.
+                    match = re.fullmatch(r'\+(\d+)([smhd])', schedule_value)
                     if not match:
                         logger.error(
                             f"[SchedulerTool] Invalid relative time format: {schedule_value}"
@@ -515,8 +575,13 @@ class SchedulerTool(BaseTool):
 
         return None
 
-    def _format_schedule_description(self, schedule: dict) -> str:
+    def _format_schedule_description(self, schedule) -> str:
         """Format schedule as human-readable description"""
+        if not isinstance(schedule, dict):
+            # A stored schedule that is not a mapping declares no schedule. Every
+            # read path has to survive it: one hand-edited task must not take the
+            # whole list/get down, or the user cannot even find it to delete it.
+            return "未知"
         schedule_type = schedule.get("type")
         
         if schedule_type == "cron":
@@ -609,3 +674,21 @@ class SchedulerTool(BaseTool):
             return get_agent_registry().default_agent_id
         except Exception:
             return ""
+
+    @staticmethod
+    def _creator_permission_mode(context: Context) -> str:
+        """The permission mode in force in the conversation creating the task.
+
+        Mirrors how the bridge resolves a turn's mode: a delegated turn carries
+        the delegating conversation's mode, otherwise the session's own
+        override, otherwise the instance-wide default.
+        """
+        from agent.permission import global_mode, normalize_mode
+        from agent.workspace import session_prefs
+
+        fallback = global_mode()
+        mode = context.get("delegated_permission_mode")
+        if not mode:
+            prefs = session_prefs.get_prefs(context.get("session_id"), context.get("agent_id"))
+            mode = prefs.get("permission")
+        return normalize_mode(mode, fallback) if mode else fallback

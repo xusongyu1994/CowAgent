@@ -1,7 +1,7 @@
 # encoding:utf-8
 """
-Unit tests for the web_search tool, focused on the AnySearch, Serply and
-Keenable backends.
+Unit tests for the web_search tool, focused on the AnySearch, Serply,
+Keenable and SearchApi backends.
 
 Covers key resolution (config file + environment fallback), the canonical
 provider fallback order, result normalization into the unified output shape,
@@ -82,14 +82,13 @@ class TestAnySearchKeyResolution(unittest.TestCase):
 
 
 class TestProviderOrder(unittest.TestCase):
-    """New providers are appended after the originals, leaving existing routing
-    untouched: anysearch, serply, tavily, searxng, then keenable last (its
-    keyless tier must come after every provider the user may have paid for)."""
+    """New backends must not displace previously configured providers."""
 
-    def test_provider_order_appends_new_providers_last(self):
+    def test_provider_order(self):
         self.assertEqual(
             web_search_module.PROVIDER_ORDER,
-            ("bocha", "qianfan", "zhipu", "linkai", "anysearch", "serply", "tavily", "searxng", "keenable"),
+            ("deepseek", "bocha", "qianfan", "zhipu", "cowagent", "linkai", "anysearch", "serply", "tavily", "outcrawl", "firecrawl", "context",
+             "specstream", "olostep", "searchapi", "searxng", "keenable", "serpapi"),
         )
 
     def test_web_console_provider_list_stays_in_sync(self):
@@ -114,6 +113,32 @@ class TestProviderOrder(unittest.TestCase):
         self.assertEqual(ModelsHandler._search_provider_key("keenable", cfg), "console-key")
         with patch.dict(os.environ, {"KEENABLE_API_KEY": "env-key"}):
             self.assertEqual(ModelsHandler._search_provider_key("keenable", {}), "env-key")
+
+        cfg = {"tools": {"web_search": {"outcrawl_api_key": "console-key"}}}
+        self.assertEqual(ModelsHandler._search_provider_key("outcrawl", cfg), "console-key")
+        with patch.dict(os.environ, {"OUTCRAWL_API_KEY": "env-key"}):
+            self.assertEqual(ModelsHandler._search_provider_key("outcrawl", {}), "env-key")
+
+        cfg = {"tools": {"web_search": {"firecrawl_api_key": "console-key"}}}
+        self.assertEqual(ModelsHandler._search_provider_key("firecrawl", cfg), "console-key")
+        with patch.dict(os.environ, {"FIRECRAWL_API_KEY": "env-key"}):
+            self.assertEqual(ModelsHandler._search_provider_key("firecrawl", {}), "env-key")
+
+        cfg = {"tools": {"web_search": {"specstream_api_key": "console-key"}}}
+        self.assertEqual(ModelsHandler._search_provider_key("specstream", cfg), "console-key")
+        with patch.dict(os.environ, {"SPECSTREAM_API_KEY": "env-key"}):
+            self.assertEqual(ModelsHandler._search_provider_key("specstream", {}), "env-key")
+
+        cfg = {"tools": {"web_search": {"olostep_api_key": "console-key"}}}
+        self.assertEqual(ModelsHandler._search_provider_key("olostep", cfg), "console-key")
+        with patch.dict(os.environ, {"OLOSTEP_API_KEY": "env-key"}):
+            self.assertEqual(ModelsHandler._search_provider_key("olostep", {}), "env-key")
+        cfg = {"tools": {"web_search": {"searchapi_api_key": "console-key"}}}
+        self.assertEqual(ModelsHandler._search_provider_key("searchapi", cfg), "console-key")
+        with patch.dict(os.environ, {"SEARCHAPI_API_KEY": "env-key"}):
+            self.assertEqual(ModelsHandler._search_provider_key("searchapi", {}), "env-key")
+        with patch.dict(os.environ, {"SEARCHAPI_API_KEY": ""}):
+            self.assertEqual(ModelsHandler._search_provider_key("searchapi", {}), "")
 
     def test_web_console_mirrors_keenable_opt_in(self):
         """The Search panel agrees with the tool: keenable is not configured
@@ -148,15 +173,15 @@ class TestProviderOrder(unittest.TestCase):
 
 _ALL_SEARCH_ENV = (
     "BOCHA_API_KEY", "ZHIPUAI_API_KEY", "QIANFAN_API_KEY", "LINKAI_API_KEY",
-    "ANYSEARCH_API_KEY", "SERPLY_API_KEY", "KEENABLE_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "ANYSEARCH_API_KEY", "SERPLY_API_KEY", "SEARCHAPI_API_KEY", "KEENABLE_API_KEY", "SERPAPI_API_KEY",
 )
 
 
 class TestKeenableOptIn(unittest.TestCase):
     """Keenable's keyless tier is opt-in, mirroring anysearch_anonymous: a
     fresh install configures nothing and the tool is not registered; with
-    keenable_anonymous (or a key) keenable is configured. A keyed provider
-    still wins because keenable sits last in PROVIDER_ORDER."""
+    keenable_anonymous (or a key) keenable is configured."""
 
     def test_fresh_install_leaves_keenable_unconfigured(self):
         with patch.object(web_search_module, "conf", lambda: {}), \
@@ -813,6 +838,149 @@ class TestTavilyKeyResolution(unittest.TestCase):
             self.assertEqual(web_search_module._get_api_key("tavily"), "")
 
 
+class TestOutcrawlKeyResolution(unittest.TestCase):
+    """The outcrawl key lives under tools.web_search, falling back to env."""
+
+    def setUp(self):
+        self._prev_env = os.environ.get("OUTCRAWL_API_KEY")
+        os.environ.pop("OUTCRAWL_API_KEY", None)
+
+    def tearDown(self):
+        if self._prev_env is None:
+            os.environ.pop("OUTCRAWL_API_KEY", None)
+        else:
+            os.environ["OUTCRAWL_API_KEY"] = self._prev_env
+
+    def test_outcrawl_key_from_tools_config(self):
+        """tools.web_search.outcrawl_api_key is resolved, and wins over env."""
+        cfg = {"tools": {"web_search": {"outcrawl_api_key": "test-key-123"}}}
+        with patch.object(web_search_module, "conf", lambda: cfg):
+            self.assertEqual(web_search_module._get_api_key("outcrawl"), "test-key-123")
+            with patch.dict(os.environ, {"OUTCRAWL_API_KEY": "env-key-456"}):
+                self.assertEqual(web_search_module._get_api_key("outcrawl"), "test-key-123")
+
+    def test_outcrawl_key_env_fallback(self):
+        """Without a config value, OUTCRAWL_API_KEY is used; both empty -> ''."""
+        with patch.object(web_search_module, "conf", lambda: {}):
+            with patch.dict(os.environ, {"OUTCRAWL_API_KEY": "env-key-456"}):
+                self.assertEqual(web_search_module._get_api_key("outcrawl"), "env-key-456")
+            self.assertEqual(web_search_module._get_api_key("outcrawl"), "")
+
+
+class TestFirecrawlKeyResolution(unittest.TestCase):
+    """The firecrawl key lives under tools.web_search, falling back to env."""
+
+    def setUp(self):
+        self._prev_env = os.environ.get("FIRECRAWL_API_KEY")
+        os.environ.pop("FIRECRAWL_API_KEY", None)
+
+    def tearDown(self):
+        if self._prev_env is None:
+            os.environ.pop("FIRECRAWL_API_KEY", None)
+        else:
+            os.environ["FIRECRAWL_API_KEY"] = self._prev_env
+
+    def test_firecrawl_key_from_tools_config(self):
+        """tools.web_search.firecrawl_api_key is resolved, and wins over env."""
+        cfg = {"tools": {"web_search": {"firecrawl_api_key": "test-key-123"}}}
+        with patch.object(web_search_module, "conf", lambda: cfg):
+            self.assertEqual(web_search_module._get_api_key("firecrawl"), "test-key-123")
+            with patch.dict(os.environ, {"FIRECRAWL_API_KEY": "env-key-456"}):
+                self.assertEqual(web_search_module._get_api_key("firecrawl"), "test-key-123")
+
+    def test_firecrawl_key_env_fallback(self):
+        """Without a config value, FIRECRAWL_API_KEY is used; both empty -> ''."""
+        with patch.object(web_search_module, "conf", lambda: {}):
+            with patch.dict(os.environ, {"FIRECRAWL_API_KEY": "env-key-456"}):
+                self.assertEqual(web_search_module._get_api_key("firecrawl"), "env-key-456")
+            self.assertEqual(web_search_module._get_api_key("firecrawl"), "")
+
+
+class TestSpecstreamKeyResolution(unittest.TestCase):
+    """The specstream key lives under tools.web_search, falling back to env."""
+
+    def setUp(self):
+        self._prev_env = os.environ.get("SPECSTREAM_API_KEY")
+        os.environ.pop("SPECSTREAM_API_KEY", None)
+
+    def tearDown(self):
+        if self._prev_env is None:
+            os.environ.pop("SPECSTREAM_API_KEY", None)
+        else:
+            os.environ["SPECSTREAM_API_KEY"] = self._prev_env
+
+    def test_specstream_key_from_tools_config(self):
+        """tools.web_search.specstream_api_key is resolved, and wins over env."""
+        cfg = {"tools": {"web_search": {"specstream_api_key": "test-key-123"}}}
+        with patch.object(web_search_module, "conf", lambda: cfg):
+            self.assertEqual(web_search_module._get_api_key("specstream"), "test-key-123")
+            with patch.dict(os.environ, {"SPECSTREAM_API_KEY": "env-key-456"}):
+                self.assertEqual(web_search_module._get_api_key("specstream"), "test-key-123")
+
+    def test_specstream_key_env_fallback(self):
+        """Without a config value, SPECSTREAM_API_KEY is used; both empty -> ''."""
+        with patch.object(web_search_module, "conf", lambda: {}):
+            with patch.dict(os.environ, {"SPECSTREAM_API_KEY": "env-key-456"}):
+                self.assertEqual(web_search_module._get_api_key("specstream"), "env-key-456")
+            self.assertEqual(web_search_module._get_api_key("specstream"), "")
+
+
+class TestOlostepKeyResolution(unittest.TestCase):
+    """The olostep key lives under tools.web_search, falling back to env."""
+
+    def setUp(self):
+        self._prev_env = os.environ.get("OLOSTEP_API_KEY")
+        os.environ.pop("OLOSTEP_API_KEY", None)
+
+    def tearDown(self):
+        if self._prev_env is None:
+            os.environ.pop("OLOSTEP_API_KEY", None)
+        else:
+            os.environ["OLOSTEP_API_KEY"] = self._prev_env
+
+    def test_olostep_key_from_tools_config(self):
+        """tools.web_search.olostep_api_key is resolved, and wins over env."""
+        cfg = {"tools": {"web_search": {"olostep_api_key": "test-key-123"}}}
+        with patch.object(web_search_module, "conf", lambda: cfg):
+            self.assertEqual(web_search_module._get_api_key("olostep"), "test-key-123")
+            with patch.dict(os.environ, {"OLOSTEP_API_KEY": "env-key-456"}):
+                self.assertEqual(web_search_module._get_api_key("olostep"), "test-key-123")
+
+    def test_olostep_key_env_fallback(self):
+        """Without a config value, OLOSTEP_API_KEY is used; both empty -> ''."""
+        with patch.object(web_search_module, "conf", lambda: {}):
+            with patch.dict(os.environ, {"OLOSTEP_API_KEY": "env-key-456"}):
+                self.assertEqual(web_search_module._get_api_key("olostep"), "env-key-456")
+            self.assertEqual(web_search_module._get_api_key("olostep"), "")
+class TestSearchapiKeyResolution(unittest.TestCase):
+    """The searchapi key lives under tools.web_search, falling back to env."""
+
+    def setUp(self):
+        self._prev_env = os.environ.get("SEARCHAPI_API_KEY")
+        os.environ.pop("SEARCHAPI_API_KEY", None)
+
+    def tearDown(self):
+        if self._prev_env is None:
+            os.environ.pop("SEARCHAPI_API_KEY", None)
+        else:
+            os.environ["SEARCHAPI_API_KEY"] = self._prev_env
+
+    def test_searchapi_key_from_tools_config(self):
+        """tools.web_search.searchapi_api_key is resolved, and wins over env."""
+        cfg = {"tools": {"web_search": {"searchapi_api_key": "test-key-123"}}}
+        with patch.object(web_search_module, "conf", lambda: cfg):
+            self.assertEqual(web_search_module._get_api_key("searchapi"), "test-key-123")
+            with patch.dict(os.environ, {"SEARCHAPI_API_KEY": "env-key-456"}):
+                self.assertEqual(web_search_module._get_api_key("searchapi"), "test-key-123")
+
+    def test_searchapi_key_env_fallback(self):
+        """Without a config value, SEARCHAPI_API_KEY is used; both empty -> ''."""
+        with patch.object(web_search_module, "conf", lambda: {}):
+            with patch.dict(os.environ, {"SEARCHAPI_API_KEY": "env-key-456"}):
+                self.assertEqual(web_search_module._get_api_key("searchapi"), "env-key-456")
+            self.assertEqual(web_search_module._get_api_key("searchapi"), "")
+
+
 class TestKeenableBackend(unittest.TestCase):
     """Behaviour of WebSearch._search_keenable with a stubbed HTTP layer."""
 
@@ -983,6 +1151,388 @@ class TestTavilyBackend(unittest.TestCase):
                 self.assertIn(fragment, result.result)
 
 
+class TestOutcrawlBackend(unittest.TestCase):
+    """Behaviour of WebSearch._search_outcrawl with a stubbed HTTP layer."""
+
+    def setUp(self):
+        self.tool = web_search_module.WebSearch()
+
+    def test_search_outcrawl_maps_results(self):
+        """Outcrawl's hits map to the unified output shape, the key travels as
+        a Bearer token and the query in the POST json body."""
+        payload = {
+            "hits": [
+                {"url": "https://a.example/1", "title": "T1", "snippet": "s1", "rank": 1},
+                {"url": "https://a.example/2", "title": "T2", "rank": 2},
+            ],
+            "usage": {"credits": "1"},
+        }
+        with patch.object(web_search_module, "_get_api_key", return_value="test-key-123"), \
+                patch.object(web_search_module.requests, "post",
+                             return_value=_fake_response(200, payload)) as mock_post:
+            result = self.tool._search_outcrawl("cowagent", 10)
+
+        self.assertEqual(result.status, "success")
+        self.assertEqual(result.result["backend"], "outcrawl")
+        self.assertEqual(result.result["total"], 2)
+        first, second = result.result["results"]
+        self.assertEqual(first["title"], "T1")
+        self.assertEqual(first["url"], "https://a.example/1")
+        self.assertEqual(first["snippet"], "s1")
+        self.assertEqual(second["snippet"], "")
+        self.assertEqual(mock_post.call_args[0][0], "https://api.outcrawl.ai/v1/search")
+        self.assertEqual(mock_post.call_args[1]["headers"]["Authorization"], "Bearer test-key-123")
+        body = mock_post.call_args[1]["json"]
+        self.assertEqual(body, {"query": "cowagent", "limit": 10})
+
+    def test_search_outcrawl_clamps_count(self):
+        """count is clamped into 1-20 and sent as limit; falsy -> 10."""
+        with patch.object(web_search_module, "_get_api_key", return_value="k"), \
+                patch.object(web_search_module.requests, "post",
+                             return_value=_fake_response(200, {"hits": []})) as mock_post:
+            for count, expected in ((20, 20), (99, 20), (0, 10), (None, 10), (5, 5)):
+                with self.subTest(count=count):
+                    self.tool._search_outcrawl("q", count)
+                    self.assertEqual(mock_post.call_args[1]["json"]["limit"], expected)
+
+    def test_search_outcrawl_error_status_mapping(self):
+        """401/429 map to specific messages; other statuses are generic."""
+        cases = {
+            401: "Invalid Outcrawl API key",
+            429: "rate limit reached",
+            402: "HTTP 402",
+            500: "HTTP 500",
+        }
+        for status_code, fragment in cases.items():
+            with self.subTest(status_code=status_code):
+                with patch.object(web_search_module, "_get_api_key", return_value="k"), \
+                        patch.object(web_search_module.requests, "post",
+                                     return_value=_fake_response(status_code)):
+                    result = self.tool._search_outcrawl("q", 10)
+                self.assertEqual(result.status, "error")
+                self.assertIn(fragment, result.result)
+
+
+class TestFirecrawlBackend(unittest.TestCase):
+    """Behaviour of WebSearch._search_firecrawl with a stubbed HTTP layer."""
+
+    def setUp(self):
+        self.tool = web_search_module.WebSearch()
+
+    def test_search_firecrawl_maps_results(self):
+        """Firecrawl's data.web items map to the unified output shape, the key
+        travels as a Bearer token and the query in the POST json body."""
+        payload = {
+            "success": True,
+            "data": {
+                "web": [
+                    {"url": "https://a.example/1", "title": "T1", "description": "s1", "position": 1},
+                    {"url": "https://a.example/2", "title": "T2", "position": 2},
+                ],
+            },
+            "creditsUsed": 2,
+        }
+        with patch.object(web_search_module, "_get_api_key", return_value="test-key-123"), \
+                patch.object(web_search_module.requests, "post",
+                             return_value=_fake_response(200, payload)) as mock_post:
+            result = self.tool._search_firecrawl("cowagent", 10)
+
+        self.assertEqual(result.status, "success")
+        self.assertEqual(result.result["backend"], "firecrawl")
+        self.assertEqual(result.result["total"], 2)
+        first, second = result.result["results"]
+        self.assertEqual(first, {"title": "T1", "url": "https://a.example/1", "snippet": "s1"})
+        self.assertEqual(second["snippet"], "")
+        self.assertEqual(mock_post.call_args[0][0], "https://api.firecrawl.dev/v2/search")
+        self.assertEqual(mock_post.call_args[1]["headers"]["Authorization"], "Bearer test-key-123")
+        body = mock_post.call_args[1]["json"]
+        self.assertEqual(body, {"query": "cowagent", "limit": 10, "origin": "cowagent"})
+
+    def test_search_firecrawl_clamps_count(self):
+        """count is clamped into 1-20 and sent as limit; falsy -> 10."""
+        with patch.object(web_search_module, "_get_api_key", return_value="k"), \
+                patch.object(web_search_module.requests, "post",
+                             return_value=_fake_response(200, {"success": True, "data": {"web": []}})) as mock_post:
+            for count, expected in ((20, 20), (99, 20), (0, 10), (None, 10), (5, 5)):
+                with self.subTest(count=count):
+                    self.tool._search_firecrawl("q", count)
+                    self.assertEqual(mock_post.call_args[1]["json"]["limit"], expected)
+
+    def test_search_firecrawl_error_status_mapping(self):
+        """401/402/429 map to specific messages; other statuses are generic."""
+        cases = {
+            401: "Invalid Firecrawl API key",
+            402: "credits exhausted",
+            429: "rate limit reached",
+            500: "HTTP 500",
+        }
+        for status_code, fragment in cases.items():
+            with self.subTest(status_code=status_code):
+                with patch.object(web_search_module, "_get_api_key", return_value="k"), \
+                        patch.object(web_search_module.requests, "post",
+                                     return_value=_fake_response(status_code)):
+                    result = self.tool._search_firecrawl("q", 10)
+                self.assertEqual(result.status, "error")
+                self.assertIn(fragment, result.result)
+
+    def test_search_firecrawl_unsuccessful_body(self):
+        """A 200 response with success=false surfaces the API's error."""
+        payload = {"success": False, "error": "Query is required"}
+        with patch.object(web_search_module, "_get_api_key", return_value="k"), \
+                patch.object(web_search_module.requests, "post",
+                             return_value=_fake_response(200, payload)):
+            result = self.tool._search_firecrawl("q", 10)
+        self.assertEqual(result.status, "error")
+        self.assertIn("Query is required", result.result)
+
+
+class TestSpecstreamBackend(unittest.TestCase):
+    """Behaviour of WebSearch._search_specstream with a stubbed HTTP layer."""
+
+    def setUp(self):
+        self.tool = web_search_module.WebSearch()
+
+    def test_search_specstream_maps_sources(self):
+        """data.sources items map to the unified output shape, the key travels
+        as a Bearer token and the query as the q parameter of a GET."""
+        payload = {
+            "data": {
+                "kind": "answer",
+                "answer": None,
+                "rows": [],
+                "sources": [
+                    {"url": "https://a.example/1", "title": "T1", "site": "a.example",
+                     "snippet": "s1", "published": "2026-01-02", "cited": True},
+                    {"url": "https://a.example/2", "title": "T2", "site": "a.example",
+                     "snippet": None, "published": None, "cited": False},
+                ],
+            },
+        }
+        with patch.object(web_search_module, "_get_api_key", return_value="test-key-123"), \
+                patch.object(web_search_module.requests, "get",
+                             return_value=_fake_response(200, payload)) as mock_get:
+            result = self.tool._search_specstream("cowagent", 10)
+
+        self.assertEqual(result.status, "success")
+        self.assertEqual(result.result["backend"], "specstream")
+        self.assertEqual(result.result["total"], 2)
+        first, second = result.result["results"]
+        self.assertEqual(first, {
+            "title": "T1", "url": "https://a.example/1", "snippet": "s1",
+            "siteName": "a.example", "datePublished": "2026-01-02",
+        })
+        self.assertEqual(second["snippet"], "")
+        self.assertEqual(second["datePublished"], "")
+        self.assertEqual(mock_get.call_args[0][0], "https://api.specstream.ai/v1/web-search")
+        self.assertEqual(mock_get.call_args[1]["headers"]["Authorization"], "Bearer test-key-123")
+        self.assertEqual(mock_get.call_args[1]["params"], {"q": "cowagent"})
+
+    def test_search_specstream_trims_to_count(self):
+        """The API has no count parameter: count is clamped into 1-20 and the
+        source list is cut locally; falsy -> 10."""
+        sources = [{"url": f"https://a.example/{i}", "title": f"T{i}"} for i in range(30)]
+        payload = {"data": {"sources": sources}}
+        with patch.object(web_search_module, "_get_api_key", return_value="k"), \
+                patch.object(web_search_module.requests, "get",
+                             return_value=_fake_response(200, payload)):
+            for count, expected in ((20, 20), (99, 20), (0, 10), (None, 10), (5, 5)):
+                with self.subTest(count=count):
+                    result = self.tool._search_specstream("q", count)
+                    self.assertEqual(len(result.result["results"]), expected)
+
+    def test_search_specstream_empty_sources(self):
+        """A reply without sources is an empty success, not an error."""
+        with patch.object(web_search_module, "_get_api_key", return_value="k"), \
+                patch.object(web_search_module.requests, "get",
+                             return_value=_fake_response(200, {"data": {"kind": "answer", "sources": []}})):
+            result = self.tool._search_specstream("q", 10)
+        self.assertEqual(result.status, "success")
+        self.assertEqual(result.result["results"], [])
+
+    def test_search_specstream_error_status_mapping(self):
+        """401/402/503 map to specific messages; other statuses are generic."""
+        cases = {
+            401: "Invalid SpecStream API key",
+            402: "balance is empty",
+            503: "temporarily unavailable",
+            500: "HTTP 500",
+        }
+        for status_code, fragment in cases.items():
+            with self.subTest(status_code=status_code):
+                with patch.object(web_search_module, "_get_api_key", return_value="k"), \
+                        patch.object(web_search_module.requests, "get",
+                                     return_value=_fake_response(status_code)):
+                    result = self.tool._search_specstream("q", 10)
+                self.assertEqual(result.status, "error")
+                self.assertIn(fragment, result.result)
+
+    def test_search_specstream_503_reports_retry_after(self):
+        """The Retry-After header of a 503 reaches the message."""
+        with patch.object(web_search_module, "_get_api_key", return_value="k"), \
+                patch.object(web_search_module.requests, "get",
+                             return_value=_fake_response(503, headers={"Retry-After": "7"})):
+            result = self.tool._search_specstream("q", 10)
+        self.assertEqual(result.status, "error")
+        self.assertIn("Retry after 7 seconds", result.result)
+
+
+class TestOlostepBackend(unittest.TestCase):
+    """Behaviour of WebSearch._search_olostep with a stubbed HTTP layer."""
+class TestSearchapiBackend(unittest.TestCase):
+    """Behaviour of WebSearch._search_searchapi with a stubbed HTTP layer."""
+
+    def setUp(self):
+        self.tool = web_search_module.WebSearch()
+
+    def test_search_olostep_maps_links(self):
+        """result.links items map to the unified output shape, the key travels
+        as a Bearer token and the query in the POST json body."""
+        payload = {
+            "id": "search_test",
+            "object": "search",
+            "query": "cowagent",
+            "result": {
+                "links": [
+                    {"url": "https://a.example/1", "title": "T1", "description": "s1"},
+                    {"url": "https://a.example/2", "title": "T2", "description": None},
+                ],
+            },
+        }
+        with patch.object(web_search_module, "_get_api_key", return_value="test-key-123"), \
+                patch.object(web_search_module.requests, "post",
+                             return_value=_fake_response(200, payload)) as mock_post:
+            result = self.tool._search_olostep("cowagent", 10)
+
+        self.assertEqual(result.status, "success")
+        self.assertEqual(result.result["backend"], "olostep")
+        self.assertEqual(result.result["total"], 2)
+        first, second = result.result["results"]
+        self.assertEqual(first, {"title": "T1", "url": "https://a.example/1", "snippet": "s1"})
+        self.assertEqual(second["snippet"], "")
+        self.assertEqual(mock_post.call_args[0][0], "https://api.olostep.com/v1/searches")
+        self.assertEqual(mock_post.call_args[1]["headers"]["Authorization"], "Bearer test-key-123")
+        self.assertEqual(mock_post.call_args[1]["json"], {"query": "cowagent", "limit": 10})
+
+    def test_search_olostep_clamps_count(self):
+        """count is clamped into 1-25 (the API rejects more) and sent as
+        limit; falsy -> 10."""
+        with patch.object(web_search_module, "_get_api_key", return_value="k"), \
+                patch.object(web_search_module.requests, "post",
+                             return_value=_fake_response(200, {"result": {"links": []}})) as mock_post:
+            for count, expected in ((25, 25), (50, 25), (0, 10), (None, 10), (5, 5)):
+                with self.subTest(count=count):
+                    self.tool._search_olostep("q", count)
+                    self.assertEqual(mock_post.call_args[1]["json"]["limit"], expected)
+
+    def test_search_olostep_empty_links(self):
+        """A reply without links is an empty success, not an error."""
+        with patch.object(web_search_module, "_get_api_key", return_value="k"), \
+                patch.object(web_search_module.requests, "post",
+                             return_value=_fake_response(200, {"result": {"links": []}})):
+            result = self.tool._search_olostep("q", 10)
+        self.assertEqual(result.status, "success")
+        self.assertEqual(result.result["results"], [])
+
+    def test_search_olostep_error_status_mapping(self):
+        """401/402/429 map to specific messages; other statuses are generic."""
+        cases = {
+            401: "Invalid Olostep API key",
+            402: "out of credits",
+            429: "rate limit reached",
+            500: "HTTP 500",
+        }
+        for status_code, fragment in cases.items():
+            with self.subTest(status_code=status_code):
+                with patch.object(web_search_module, "_get_api_key", return_value="k"), \
+                        patch.object(web_search_module.requests, "post",
+                                     return_value=_fake_response(status_code)):
+                    result = self.tool._search_olostep("q", 10)
+                self.assertEqual(result.status, "error")
+                self.assertIn(fragment, result.result)
+
+    def test_search_searchapi_maps_organic_results(self):
+        """organic_results items map to the unified output shape; the key
+        travels only as a Bearer token and the GET sends engine=google plus q
+        (no num: Google ignores it, the count is applied locally)."""
+        payload = {
+            "search_metadata": {"id": "search_test", "status": "Success"},
+            "search_parameters": {"engine": "google", "q": "cowagent", "hl": "en", "gl": "us"},
+            "search_information": {"query_displayed": "cowagent", "total_results": 94},
+            "organic_results": [
+                {"position": 1, "title": "T1", "link": "https://a.example/1", "source": "a.example",
+                 "domain": "a.example", "snippet": "s1", "date": "Feb 2, 2026"},
+                {"position": 2, "title": "T2", "link": "https://a.example/2", "source": "a.example",
+                 "domain": "a.example"},
+            ],
+            "related_searches": [],
+            "pagination": {"current": 1, "next": "https://www.searchapi.io/api/v1/search?engine=google&page=2&q=cowagent"},
+        }
+        with patch.object(web_search_module, "_get_api_key", return_value="test-key-123"), \
+                patch.object(web_search_module.requests, "get",
+                             return_value=_fake_response(200, payload)) as mock_get:
+            result = self.tool._search_searchapi("cowagent", 10)
+
+        self.assertEqual(result.status, "success")
+        self.assertEqual(result.result["backend"], "searchapi")
+        self.assertEqual(result.result["total"], 2)
+        self.assertEqual(result.result["count"], 2)
+        first, second = result.result["results"]
+        self.assertEqual(first, {
+            "title": "T1", "url": "https://a.example/1", "snippet": "s1",
+            "siteName": "a.example", "datePublished": "Feb 2, 2026",
+        })
+        self.assertEqual(second["snippet"], "")
+        self.assertEqual(second["datePublished"], "")
+        self.assertEqual(mock_get.call_args[0][0], "https://www.searchapi.io/api/v1/search")
+        headers = mock_get.call_args[1]["headers"]
+        self.assertEqual(headers["Authorization"], "Bearer test-key-123")
+        params = mock_get.call_args[1]["params"]
+        self.assertEqual(params, {"engine": "google", "q": "cowagent"})
+        self.assertNotIn("num", params)
+        self.assertNotIn("api_key", params)
+        self.assertNotIn("test-key-123", mock_get.call_args[0][0])
+
+    def test_search_searchapi_trims_to_count(self):
+        """Google ignores a result-count parameter: count is clamped into 1-50
+        and the organic list is cut locally; falsy -> 10."""
+        organic = [{"position": i + 1, "title": f"T{i}", "link": f"https://a.example/{i}"} for i in range(60)]
+        payload = {"organic_results": organic}
+        with patch.object(web_search_module, "_get_api_key", return_value="k"), \
+                patch.object(web_search_module.requests, "get",
+                             return_value=_fake_response(200, payload)):
+            for count, expected in ((50, 50), (99, 50), (0, 10), (None, 10), (5, 5)):
+                with self.subTest(count=count):
+                    result = self.tool._search_searchapi("q", count)
+                    self.assertEqual(len(result.result["results"]), expected)
+
+    def test_search_searchapi_empty_organic_results(self):
+        """A reply without organic_results is an empty success, not an error."""
+        payload = {"search_information": {"has_no_results_for": True}, "organic_results": []}
+        with patch.object(web_search_module, "_get_api_key", return_value="k"), \
+                patch.object(web_search_module.requests, "get",
+                             return_value=_fake_response(200, payload)):
+            result = self.tool._search_searchapi("q", 10)
+        self.assertEqual(result.status, "success")
+        self.assertEqual(result.result["results"], [])
+
+    def test_search_searchapi_error_status_mapping(self):
+        """401/429 map to specific messages; other statuses are generic and
+        carry the API's error body."""
+        cases = {
+            401: ({"error": "Invalid API key."}, "Invalid SearchApi API key"),
+            429: ({"error": "Too many requests."}, "rate limit reached"),
+            500: ({"error": "Internal server error."}, "HTTP 500"),
+        }
+        for status_code, (body, fragment) in cases.items():
+            with self.subTest(status_code=status_code):
+                with patch.object(web_search_module, "_get_api_key", return_value="k"), \
+                        patch.object(web_search_module.requests, "get",
+                                     return_value=_fake_response(status_code, body)):
+                    result = self.tool._search_searchapi("q", 10)
+                self.assertEqual(result.status, "error")
+                self.assertIn(fragment, result.result)
+
+
 class TestSearxngUrlResolution(unittest.TestCase):
     """SearXNG resolves an instance URL (not an API key) from config or env."""
 
@@ -1087,6 +1637,184 @@ class TestSearxngBackend(unittest.TestCase):
                     result = self.tool._search_searxng("q", 10)
                 self.assertEqual(result.status, "error")
                 self.assertIn(fragment, result.result)
+
+
+def _deepseek_payload(results):
+    """Build a DeepSeek /v1/tools/search response body in the documented shape."""
+    return {"results": results}
+
+
+def _deepseek_result(**overrides):
+    item = {
+        "rerank_score": 2.4,
+        "title": "DeepSeek V4 model released",
+        "url": "https://example.com/deepseek-v4",
+        "snippet": "DeepSeek V4 is now available.",
+        "summary": "DeepSeek has released the V4 model with improved tool calling.",
+        "content": "",
+        "site_name": "Example News",
+        "site_icon": "https://example.com/favicon.ico",
+        "date": "2026-06-01T00:00:00+00:00",
+        "authority": 3,
+    }
+    item.update(overrides)
+    return item
+
+
+class TestDeepSeekKeyResolution(unittest.TestCase):
+    """The deepseek key is the shared DeepSeek model credential (config or env)."""
+
+    def test_model_key_fallback(self):
+        cfg = {"deepseek_api_key": "model-key"}
+        with patch.object(web_search_module, "conf", lambda: cfg), \
+                patch.dict(os.environ, {"DEEPSEEK_API_KEY": ""}):
+            self.assertEqual(web_search_module._get_api_key("deepseek"), "model-key")
+
+    def test_env_fallback(self):
+        with patch.object(web_search_module, "conf", lambda: {}), \
+                patch.dict(os.environ, {"DEEPSEEK_API_KEY": "env-key"}):
+            self.assertEqual(web_search_module._get_api_key("deepseek"), "env-key")
+
+    def test_no_key_anywhere(self):
+        with patch.object(web_search_module, "conf", lambda: {}), \
+                patch.dict(os.environ, {"DEEPSEEK_API_KEY": ""}):
+            self.assertEqual(web_search_module._get_api_key("deepseek"), "")
+
+
+class TestDeepSeekBackend(unittest.TestCase):
+    """Behaviour of WebSearch._search_deepseek with a stubbed HTTP layer."""
+
+    def setUp(self):
+        self.tool = web_search_module.WebSearch()
+
+    def test_search_deepseek_maps_results(self):
+        """title/url/snippet/site_name/date map to the unified shape; the
+        long summary is only surfaced when summary=True; authority and
+        rerank_score ride along as DeepSeek-specific signals."""
+        payload = _deepseek_payload([_deepseek_result(), _deepseek_result(title="T2", summary="")])
+        with patch.object(web_search_module, "_get_api_key", return_value="test-key-123"), \
+                patch.object(web_search_module.requests, "post",
+                             return_value=_fake_response(200, payload)) as mock_post:
+            result = self.tool._search_deepseek("cowagent", 10, "noLimit", True)
+
+        self.assertEqual(result.status, "success")
+        self.assertEqual(result.result["backend"], "deepseek")
+        self.assertEqual(result.result["count"], 2)
+        first, second = result.result["results"]
+        self.assertEqual(first["title"], "DeepSeek V4 model released")
+        self.assertEqual(first["url"], "https://example.com/deepseek-v4")
+        self.assertEqual(first["snippet"], "DeepSeek V4 is now available.")
+        self.assertEqual(first["siteName"], "Example News")
+        self.assertEqual(first["datePublished"], "2026-06-01T00:00:00+00:00")
+        self.assertEqual(first["authority"], 3)
+        self.assertEqual(first["rerank_score"], 2.4)
+        self.assertIn("summary", first)
+        self.assertNotIn("summary", second)
+        # Bearer auth against the documented endpoint.
+        self.assertEqual(mock_post.call_args[0][0], "https://api.deepseek.com/v1/tools/search")
+        self.assertEqual(mock_post.call_args[1]["headers"]["Authorization"], "Bearer test-key-123")
+        self.assertEqual(mock_post.call_args[1]["json"]["query"], "cowagent")
+        self.assertEqual(mock_post.call_args[1]["json"]["count"], 10)
+
+    def test_search_deepseek_summary_flag_off(self):
+        """summary=False keeps the long per-result summary out of the payload."""
+        payload = _deepseek_payload([_deepseek_result()])
+        with patch.object(web_search_module, "_get_api_key", return_value="k"), \
+                patch.object(web_search_module.requests, "post",
+                             return_value=_fake_response(200, payload)):
+            result = self.tool._search_deepseek("q", 10, "noLimit", False)
+        self.assertEqual(result.status, "success")
+        self.assertNotIn("summary", result.result["results"][0])
+
+    def test_search_deepseek_clamps_count(self):
+        """count is clamped into 1-50; a falsy count falls back to 10."""
+        with patch.object(web_search_module, "_get_api_key", return_value="k"), \
+                patch.object(web_search_module.requests, "post",
+                             return_value=_fake_response(200, _deepseek_payload([]))) as mock_post:
+            for count, expected in ((50, 50), (99, 50), (0, 10), (None, 10), (10, 10)):
+                with self.subTest(count=count):
+                    self.tool._search_deepseek("q", count, "noLimit", False)
+                    self.assertEqual(mock_post.call_args[1]["json"]["count"], expected)
+
+    def test_search_deepseek_freshness_becomes_query_operators(self):
+        """DeepSeek has no freshness parameter: the shared vocabulary is
+        translated into the documented after:/before: query operators."""
+        with patch.object(web_search_module, "_get_api_key", return_value="k"), \
+                patch.object(web_search_module.requests, "post",
+                             return_value=_fake_response(200, _deepseek_payload([]))) as mock_post:
+            self.tool._search_deepseek("q", 10, "noLimit", False)
+            self.assertEqual(mock_post.call_args[1]["json"]["query"], "q")
+
+            self.tool._search_deepseek("q", 10, "2025-01-01..2025-06-01", False)
+            sent = mock_post.call_args[1]["json"]["query"]
+            self.assertIn("after:2025-01-01", sent)
+            self.assertIn("before:2025-06-01", sent)
+
+            self.tool._search_deepseek("q", 10, "oneWeek", False)
+            sent = mock_post.call_args[1]["json"]["query"]
+            self.assertRegex(sent, r"^q after:\d{4}-\d{2}-\d{2}$")
+
+    def test_search_deepseek_error_status_mapping(self):
+        """401/402/429 map to specific messages; other statuses are generic."""
+        cases = {
+            401: "Invalid DeepSeek API key",
+            402: "insufficient balance",
+            429: "rate limit reached",
+            500: "HTTP 500",
+        }
+        for status_code, fragment in cases.items():
+            with self.subTest(status_code=status_code):
+                with patch.object(web_search_module, "_get_api_key", return_value="k"), \
+                        patch.object(web_search_module.requests, "post",
+                                     return_value=_fake_response(status_code)):
+                    result = self.tool._search_deepseek("q", 10, "noLimit", False)
+                self.assertEqual(result.status, "error")
+                self.assertIn(fragment, result.result)
+
+    def test_search_deepseek_business_error_envelope(self):
+        """Even on HTTP 200, the OpenAI-compatible {"error": ...} envelope is
+        surfaced instead of degrading to empty results."""
+        payload = {"error": {"message": "'count' must be between 1 and 50",
+                             "type": "invalid_request_error", "param": None,
+                             "code": "invalid_request_error"}}
+        with patch.object(web_search_module, "_get_api_key", return_value="k"), \
+                patch.object(web_search_module.requests, "post",
+                             return_value=_fake_response(200, payload)):
+            result = self.tool._search_deepseek("q", 10, "noLimit", False)
+        self.assertEqual(result.status, "error")
+        self.assertIn("invalid_request_error", result.result)
+
+    def test_deepseek_in_configured_providers(self):
+        """A DeepSeek key alone makes the provider resolvable and selectable."""
+        cfg = {"deepseek_api_key": "model-key"}
+        with patch.object(web_search_module, "conf", lambda: cfg), \
+                patch.dict(os.environ, {k: "" for k in _ALL_SEARCH_ENV}):
+            self.assertEqual(web_search_module.configured_providers(), ["deepseek"])
+            self.assertEqual(self.tool._resolve_provider(None), "deepseek")
+            self.assertEqual(self.tool._resolve_provider("deepseek"), "deepseek")
+
+    def test_web_console_lists_deepseek(self):
+        """The Search panel mirrors the tool: order, labels, and key
+        resolution all track the new backend."""
+        from channel.web.api.models import ModelsHandler
+
+        self.assertEqual(ModelsHandler._SEARCH_PROVIDERS, web_search_module.PROVIDER_ORDER)
+        self.assertIn("deepseek", ModelsHandler._SEARCH_PROVIDER_LABELS)
+
+        cfg = {"deepseek_api_key": "model-key"}
+        with patch.dict(os.environ, {"DEEPSEEK_API_KEY": ""}):
+            self.assertEqual(ModelsHandler._search_provider_key("deepseek", cfg), "model-key")
+        with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "env-key"}):
+            self.assertEqual(ModelsHandler._search_provider_key("deepseek", {}), "env-key")
+
+        with patch.dict(os.environ, {k: "" for k in _ALL_SEARCH_ENV}):
+            fresh = ModelsHandler._search_capability({})
+            self.assertNotIn("deepseek", fresh["configured_providers"])
+            keyed = ModelsHandler._search_capability({"deepseek_api_key": "sk-test"})
+            self.assertIn("deepseek", keyed["configured_providers"])
+            self.assertEqual(keyed["current_provider"], "deepseek")
+            meta = next(p for p in keyed["providers"] if p["id"] == "deepseek")
+            self.assertEqual(meta["api_base"], "https://api.deepseek.com/v1")
 
 
 if __name__ == "__main__":

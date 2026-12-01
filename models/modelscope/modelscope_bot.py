@@ -5,12 +5,18 @@ import time
 import requests
 
 from models.bot import Bot
+from models.openai_compatible_bot import OpenAICompatibleBot
 from models.session_manager import SessionManager
 from bridge.context import ContextType
 from bridge.reply import Reply, ReplyType
 from common.log import logger
 from config import conf, load_config
 from .modelscope_session import ModelScopeSession
+
+# An overloaded endpoint can hold the stream open with only ": keep-alive"
+# comments. Each one resets the socket read timeout, so without this cap a
+# queued request can hang for many minutes.
+STREAM_KEEPALIVE_MAX_SECONDS = 180
 
 
 class ModelScopeBot(Bot):
@@ -127,10 +133,19 @@ class ModelScopeBot(Bot):
             
             if res.status_code == 200:
                 response = res.json()
+                # The caller rebuilds an OpenAI-shaped reply from these keys; a
+                # tool-call turn has `content: null` and the calls under
+                # `message.tool_calls`, so both have to come back or the calls
+                # are lost on the floor.
+                choice = (response.get("choices") or [{}])[0]
+                message = choice.get("message") or {}
+                usage = response.get("usage") or {}
                 return {
-                    "total_tokens": response.get("usage", {}).get("total_tokens", 0),
-                    "completion_tokens": response.get("usage", {}).get("completion_tokens", 0),
-                    "content": response["choices"][0]["message"]["content"] if response.get("choices") else ""
+                    "total_tokens": usage.get("total_tokens", 0),
+                    "completion_tokens": usage.get("completion_tokens", 0),
+                    "content": message.get("content") or "",
+                    "tool_calls": message.get("tool_calls"),
+                    "finish_reason": choice.get("finish_reason"),
                 }
             else:
                 response = res.json()
@@ -194,11 +209,25 @@ class ModelScopeBot(Bot):
                 total_tokens = completion_tokens = 0
                 finish_reason = None
                 
+                last_data_at = time.time()
                 for line in res.iter_lines():
                     if not line:
                         continue
                     
                     decoded_line = line.decode('utf-8')
+                    if decoded_line.startswith(':'):
+                        if time.time() - last_data_at > STREAM_KEEPALIVE_MAX_SECONDS:
+                            logger.error(
+                                f"[MODELSCOPE] Stream timeout: only keep-alive received for "
+                                f"{STREAM_KEEPALIVE_MAX_SECONDS}s"
+                            )
+                            return {
+                                "total_tokens": 0,
+                                "completion_tokens": 0,
+                                "content": f"请求超时：服务端 {STREAM_KEEPALIVE_MAX_SECONDS}s 内只返回 keep-alive 心跳，请稍后重试",
+                            }
+                        continue
+                    last_data_at = time.time()
                     if not decoded_line.startswith("data: "):
                         continue
                     
@@ -213,11 +242,16 @@ class ModelScopeBot(Bot):
                             total_tokens = json_data["usage"].get("total_tokens", 0)
                             completion_tokens = json_data["usage"].get("completion_tokens", 0)
 
-                        delta = json_data.get("choices", [{}])[0].get("delta", {})
+                        # Usage-only chunks may carry an empty choices list.
+                        choices = json_data.get("choices") or []
+                        if not choices:
+                            continue
+
+                        delta = choices[0].get("delta", {})
                         if delta and delta.get("content"):
                             content += delta["content"]
 
-                        choice = json_data.get("choices", [{}])[0]
+                        choice = choices[0]
                         if choice.get("finish_reason"):
                             finish_reason = choice["finish_reason"]
                             
@@ -449,6 +483,16 @@ class ModelScopeBot(Bot):
             # No drawing intent, proceed with normal tool call flow
             session_id = kwargs.get('session_id', 'default_session')
             session = self.sessions.session_query("", session_id)
+
+            # The agent passes its system prompt as `system=`; put it in the
+            # message list instead of sending it as an unknown request field.
+            system_prompt = kwargs.pop("system", None)
+            messages = list(messages)
+            if system_prompt:
+                if not messages or messages[0].get("role") != "system":
+                    messages.insert(0, {"role": "system", "content": system_prompt})
+                else:
+                    messages[0] = {"role": "system", "content": system_prompt}
             session.messages = messages
             
             args = self.args.copy()
@@ -512,7 +556,10 @@ class ModelScopeBot(Bot):
                     "content": content,
                     "tool_calls": tool_calls
                 },
-                "finish_reason": "stop"
+                # Pass the provider's verdict through: the agent reads
+                # "length" as "cut off at the output limit" and a hard-coded
+                # "stop" would make a truncated answer look complete.
+                "finish_reason": result.get("finish_reason") or ("tool_calls" if tool_calls else "stop")
             }],
             "usage": {
                 "prompt_tokens": 0,
@@ -552,11 +599,29 @@ class ModelScopeBot(Bot):
             finish_reason = None
             stream_usage = None  # Provider-reported token usage
             
+            last_data_at = time.time()
             for line in response.iter_lines():
                 if not line:
                     continue
                 
                 line = line.decode("utf-8")
+                if line.startswith(":"):
+                    if time.time() - last_data_at > STREAM_KEEPALIVE_MAX_SECONDS:
+                        logger.error(
+                            f"[MODELSCOPE] Stream timeout: only keep-alive received for "
+                            f"{STREAM_KEEPALIVE_MAX_SECONDS}s"
+                        )
+                        yield {
+                            "error": True,
+                            "message": f"Stream timeout: only keep-alive received for {STREAM_KEEPALIVE_MAX_SECONDS}s",
+                            "status_code": 504,
+                        }
+                        return
+                    # Empty chunk lets the caller check for cancel while the server is queueing
+                    yield {}
+                    continue
+                last_data_at = time.time()
+
                 if not line.startswith("data: ") or line[6:].strip() == "[DONE]":
                     continue
                 
@@ -747,45 +812,10 @@ class ModelScopeBot(Bot):
     # ==================== Format Conversion ====================
 
     def _convert_messages_for_modelscope(self, messages):
-        if not messages:
-            return []
-        converted = []
-        for msg in messages:
-            role = msg.get("role")
-            content = msg.get("content")
-            if isinstance(content, str):
-                converted.append(msg)
-                continue
-            if isinstance(content, list):
-                new_content = []
-                for block in content:
-                    if not isinstance(block, dict):
-                        new_content.append(block)
-                        continue
-                    block_type = block.get("type")
-                    if block_type == "tool_result":
-                        tool_content = block.get("content", "")
-                        if not isinstance(tool_content, str):
-                            tool_content = json.dumps(tool_content, ensure_ascii=False)
-                        new_content.append({
-                            "type": "text",
-                            "text": "[工具执行结果]: {}".format(tool_content)
-                        })
-                    elif block_type == "tool_use":
-                        tool_name = block.get("name", "unknown")
-                        tool_input = block.get("input", {})
-                        if not isinstance(tool_input, str):
-                            tool_input = json.dumps(tool_input, ensure_ascii=False)
-                        new_content.append({
-                            "type": "text",
-                            "text": "[工具调用]: {}({})".format(tool_name, tool_input)
-                        })
-                    else:
-                        new_content.append(block)
-                converted.append({"role": role, "content": new_content})
-            else:
-                converted.append(msg)
-        return converted
+        # ModelScope speaks the OpenAI protocol: tool calls must go back as
+        # assistant tool_calls and role "tool" results, or the model loses the
+        # link between a call and its result on the next agent step.
+        return OpenAICompatibleBot._convert_messages_to_openai_format(self, messages)
 
     def _convert_tools_to_openai_format(self, tools):
         if not tools:

@@ -35,9 +35,17 @@ def create_bot(bot_type, credential_bot_type=None):
         from models.mimo.mimo_bot import MimoBot
         return MimoBot()
 
+    elif bot_type == const.CODEX:
+        from models.codex.codex_bot import CodexBot
+        return CodexBot()
+
     elif bot_type in (const.OPENAI, const.CHATGPT, const.CUSTOM) or bot_type.startswith("custom:"):  # OpenAI-compatible API
         from models.chatgpt.chat_gpt_bot import ChatGPTBot
         return ChatGPTBot(credential_bot_type)
+
+    elif bot_type == const.COWAGENT:  # OpenAI-compatible, with its own credentials
+        from models.chatgpt.chat_gpt_bot import ChatGPTBot
+        return ChatGPTBot(credential_bot_type or const.COWAGENT)
 
     elif bot_type == const.OPEN_AI:
         # OpenAI 官方对话模型API
@@ -86,5 +94,10 @@ def create_bot(bot_type, credential_bot_type=None):
     elif bot_type == const.DOUBAO:
         from models.doubao.doubao_bot import DoubaoBot
         return DoubaoBot()
+
+    from agent import plugin
+    factory = plugin.provider_factory(bot_type)
+    if factory is not None:
+        return factory()
 
     raise RuntimeError

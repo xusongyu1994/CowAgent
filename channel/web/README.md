@@ -41,14 +41,16 @@ The code sits in two packages, mirroring the frontend's `core/` and `views/`:
 | `sessions.py` | `/api/sessions/*`, `/api/history`, per-session settings and context |
 | `artifacts.py` | `/api/artifacts`, `/api/artifacts/add`, `/api/artifacts/pin`, `/api/artifacts/rename`, `/api/artifacts/delete`: the cross-Agent index of files the conversations produced |
 | `menu.py` | `/api/menu`: the menu the user arranged, shared with the desktop client; its custom pages open at `/m/<id>` |
+| `themes.py` | `/api/themes`, `/api/themes/asset`, `/api/themes/import`: color themes in `<workspace>/system/themes` (`~/cow/system/themes` by default), the folder the desktop client reads too |
 | `agents.py` | `/api/agents/*`, core files, avatars |
-| `config.py` | `/api/config` |
+| `config.py` | `/api/config`, `/api/external_api` (turn the chat API on or off, issue its key) |
 | `models.py` | `/api/models` |
 | `channels.py` | `/api/channels`, the WeChat QR and Feishu registration flows |
 | `scheduler.py` | `/api/scheduler/*` |
+| `tasks.py` | `/api/tasks/*`, `/api/approvals/*`: background tasks, the approvals they wait on, and the bell's summary |
 | `skills.py`, `memory.py`, `knowledge.py`, `logs.py` | The remaining management views |
 | `update.py` | `/VERSION`, `/api/update/*` |
-| `openai_compat.py` | `/v1/chat/completions` |
+| `openai_compat.py` | `/v1/chat/completions`, `/v1/models` |
 
 Two things to know before moving code between these modules:
 
@@ -117,14 +119,14 @@ Two rules for includes:
 | File | Contents |
 |---|---|
 | `layout/login.html` | Login overlay |
-| `layout/sidebar.html` | Left navigation (`data-view` names the target; this is the default menu, redrawn by `core/menu.js` once a saved one loads), the update menu on the version row, the rail toggle, mobile overlay |
+| `layout/sidebar.html` | Left navigation (`data-view` names the target; this is the default menu, redrawn by `core/menu.js` once a saved one loads), the footer menu on the version row (update, theme list), the rail toggle, mobile overlay |
 | `layout/session-panel.html` | Session history side panel |
 | `layout/header.html` | Top bar: panel toggle, breadcrumb (with an open-outside button for menu pages), language/theme switches, logout |
 | `views/chat.html` | Chat view: message list, composer card, workspace panel |
 | `views/artifacts.html` | Artifacts view: day-grouped gallery and preview pane |
 | `views/agents.html` | Agent team: list, detail drawer, create form |
 | `views/config.html` | Settings view with the "basic" and "models" tabs |
-| `views/skills.html` | Skill list and skill definition viewer |
+| `views/skills.html` | Skill list, and the viewer for one skill: its file tree beside the file on screen (adding one is `modals/skill-add.html`) |
 | `views/memory.html` | Memory list and file viewer |
 | `views/knowledge.html` | Knowledge base: documents panel and relation graph panel |
 | `views/channels.html` | Channels view (content injected by JS) |
@@ -133,6 +135,7 @@ Two rules for includes:
 | `views/custom.html` | A page the user put in the menu: an embedded web page or artifact, at `/m/<id>` |
 | `modals/team-chat.html` | New multi-agent conversation |
 | `modals/knowledge-dialog.html` | Knowledge create/rename/delete dialog |
+| `modals/skill-add.html` | Add skill: install from a market or an upload after a preview, or write a new one from a form (attachments picked as files or as a folder) |
 | `modals/confirm-dialog.html` | Static confirm dialog |
 | `modals/rename-dialog.html` | Channel instance rename |
 | `modals/folder-picker.html` | Project folder picker |
@@ -141,6 +144,7 @@ Two rules for includes:
 | `modals/task-edit.html` | Scheduled task create/edit |
 | `modals/run-detail.html` | Run record detail |
 | `modals/menu-editor.html` | Menu editor frame |
+| `modals/theme-add.html` | Custom theme: import a package, or have the Agent make one |
 
 Names that are easy to misread:
 
@@ -233,7 +237,9 @@ and the word "tasks" is needed elsewhere; `/tasks` is left free for it.
 
 **A view's default tab does not appear in the path**, see
 `ROUTE_DEFAULT_TABS`: `/scheduler` is the task list, not `/scheduler/tasks`;
-only a non-default tab adds a segment, as in `/scheduler/records`,
+while background tasks are on, the view lands on the board instead, so
+`/scheduler` is the board and the list is `/scheduler/tasks` (see
+`routeDefaultTab`). Only a non-default tab adds a segment, as in `/scheduler/records`,
 `/settings/models`, `/knowledge/graph`. The converse matters just as much: no
 tab segment **means** the default tab rather than "leave the tab alone". Going
 Back from `/scheduler/records` to `/scheduler` has to switch the task tab back
@@ -297,6 +303,7 @@ auth), see `tests/test_web_console_routing.py`.
 | `core/version.js` | Version label (filled from the backend's `/VERSION`) and the one-click update menu on the version row |
 | `core/i18n.js` | Translation table and `t()` / `applyI18n()` / `setLanguage()` |
 | `core/theme.js` | Light/dark theme switch |
+| `core/themes.js` | Color themes: built-in palettes and the ones in `<workspace>/system/themes` (`~/cow/system/themes` by default), mapped onto the `--cw-*` variables; wallpaper, new-chat logo, the theme list in the sidebar footer menu, custom theme dialog |
 | `core/utils.js` | `escapeHtml`, time formatting, scroll helpers, tool argument summaries |
 | `core/markdown.js` | markdown-it setup; image, video and code block rendering |
 | `core/confirm.js` | Scripted confirm dialog shared by the views |
@@ -304,6 +311,7 @@ auth), see `tests/test_web_console_routing.py`.
 | `core/nav.js` | `navigateTo` view switching and each view's lazy-load hook |
 | `core/menu.js` | The sidebar drawn from the default or saved menu (a group header's pencil opens the editor), and the custom pages it opens |
 | `core/router.js` | Address-bar routing: parsing and writing `/view/tab`, Back/Forward; see above |
+| `core/instances.js` | Other CowAgent devices this browser can switch to: the device switcher at the top of the sidebar (hideable from the menu editor, never while a remote device is in use), the connect dialog with its failure diagnosis, the problem overlay. A remote device is reached through the `static/instance-sw.js` worker, which forwards backend calls with that device's token only after its discovery id matches the one stored at pairing; `instanceUrl()` / `instanceOrigin()` give the address for links and iframes |
 | `core/auth.js` | Login screen, logout, the 401 interceptor on `fetch`, the auth gate for background pollers. **Loads last, see below** |
 
 ### chat/ -- the chat view
@@ -321,6 +329,7 @@ auth), see `tests/test_web_console_routing.py`.
 | `chat/render.js` | Message DOM: user/bot bubbles, steps, voice pills, history rendering |
 | `chat/timeline.js` | Message navigator: header button listing the conversation's questions, click one to jump to it |
 | `chat/new-chat.js` | New conversation and multi-agent conversation |
+| `chat/session-status.js` | Per-session composer drafts, unread tracking, and the running / unread / draft status on session rows |
 
 ### views/ -- the management pages
 
@@ -337,13 +346,18 @@ auth), see `tests/test_web_console_routing.py`.
 | `views/channels-feishu.js` | Feishu one-click app registration |
 | `views/tasks.js` | Scheduled tasks and run records |
 | `views/tasks-modal.js` | Scheduled task create/edit dialog |
-| `views/skills.js` | Built-in tools and installed skills |
+| `views/tasks-calendar.js` | Week view of scheduled tasks: hour rows with empty hours folded, a line (or a card) per slot with its status, run now, create from a slot |
+| `views/task-board.js` | Background task board: lanes, create, all-tasks list, approval rules |
+| `views/task-detail.js` | Task detail: the run as a chat transcript with its live stream, the follow-up composer, facts and decisions |
+| `chat/approvals.js` | Header approval inbox, its polling and notices, the inline approval card in chat |
+| `views/skills.js` | Built-in tools, installed skills, the viewer for a skill's files, and creating a skill from a form or an upload |
 | `views/memory.js` | Memory file list |
-| `views/doc-viewers.js` | Viewer/editor for memory files and skill definitions |
-| `views/knowledge.js` | Knowledge tree, import, relation graph |
+| `views/doc-viewers.js` | Viewer/editor for memory files, and the pieces the skill viewer shares with it |
+| `views/knowledge.js` | Knowledge tree, import, document editor, relation graph |
 | `views/logs.js` | Live log stream |
 | `views/artifacts.js` | Artifacts view: gallery, thumbnails, preview pane, jump back to the producing turn |
 | `views/menu-editor.js` | Menu editor: groups, drag ordering, names and icons, hiding, adding artifacts, links and pages |
+| `views/devices.js` | Settings > Devices: the device in use and its name (`PATCH /api/device`), the devices this browser connects to, and the devices connected to the one in use (pairing code, authorized list) |
 | `boot.js` | Startup: apply theme and language, auth gate, first fetch of config and history |
 
 ### Three load-order constraints that must not move
@@ -365,6 +379,8 @@ changing them produces runtime errors:
    one, so the 401 check sees the caller's original URL. The auth gate
    (`requestAuthGatedStart` / `openAuthGate`) is in this file too; the only
    top-level caller is `boot.js`, which loads later, so no TDZ is hit.
+   `core/themes.js` loads earlier and calls it from a `DOMContentLoaded`
+   handler instead.
 3. **`boot.js` must precede `workspace.js`**, which is where `console.js` used
    to be. `applyI18n()` probes `relocalizeWorkspacePanel` with a `typeof`
    guard, and it has always run before `workspace.js` defines that function;
@@ -378,8 +394,9 @@ changing them produces runtime errors:
 `workspace.js` and `doc-editor.js` are unchanged; they were separate files to
 begin with. Their positions are constrained:
 
-- `doc-editor.js` **must load first**, because `views/doc-viewers.js` calls
-  `createDocEditor()` at top level to build `memoryEditor` and `skillEditor`.
+- `doc-editor.js` **must load first**, because `views/doc-viewers.js`,
+  `views/skills.js` and `views/knowledge.js` call `createDocEditor()` at top
+  level to build `memoryEditor`, `skillEditor` and `knowledgeEditor`.
 - `workspace.js` **must load last**; it consumes `t`, `escapeHtml`,
   `renderMarkdown`, `showConfirmDialog`, `_wsToast`, `sessionId`,
   `activeAgentId` and a number of other globals.
@@ -420,12 +437,19 @@ section before reordering or inserting a file.**
 | `agents.css` | Agent cards, detail drawer, composer identity badge |
 | `artifacts.css` | Artifacts view, and the lit state of the header's view buttons |
 | `menu.css` | Custom sidebar labels, custom pages, menu editor |
+| `themes.css` | Theme list flyout and custom theme dialog, wallpaper and glass, theme logo |
+| `devices.css` | Device switcher and its menu, Settings > Devices, pairing code panel |
+| `tasks.css` | Task board lanes and cards, approval inbox, inline approval card |
 
-Two things to watch when moving rules:
+Things to watch when moving rules:
 
-- **Dark mode does not use CSS variables.** Rules are written in light/dark
-  pairs with a `.dark` ancestor selector. Move both halves of a pair together or
-  dark mode silently breaks.
+- **Colors come from `--cw-*` variables** (`base.css`), which the Tailwind
+  config in `chat.html` reads too; a color theme repaints by overriding them
+  on `<html>`. Write `rgb(var(--cw-slate-200))`, not a hex value, or the color
+  ignores themes.
+- **Light/dark is still a `.dark` ancestor selector.** Rules are written in
+  light/dark pairs. Move both halves of a pair together or dark mode silently
+  breaks.
 - `sessions.css` must precede `components.css`: both size `.agent-avatar` at
   the same specificity, and flipping the order gives the session list the wrong
   avatar size.

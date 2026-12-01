@@ -145,19 +145,22 @@ def sanitize_claude_messages(messages: List[Dict]) -> int:
     # 1. Adjacency repair (Anthropic: tool_result must be in the next user message)
     adj_repairs = _repair_tool_use_adjacency(messages)
 
-    # 2. Remove leading orphaned tool_result user messages
+    # 2. Remove leading orphaned tool_result blocks, retaining user content.
     while messages:
         first = messages[0]
         if first.get("role") != "user":
             break
         content = first.get("content", [])
-        if isinstance(content, list) and _has_block_type(content, "tool_result") \
-                and not _has_block_type(content, "text"):
-            logger.warning("⚠️ Removing leading orphaned tool_result user message")
-            messages.pop(0)
-            removed += 1
-        else:
+        if not isinstance(content, list) or not _has_block_type(content, "tool_result"):
             break
+        remaining = [b for b in content if not (isinstance(b, dict) and b.get("type") == "tool_result")]
+        logger.warning("⚠️ Removing leading orphaned tool_result block(s)")
+        if remaining:
+            first["content"] = remaining
+            removed += len(content) - len(remaining)
+            break
+        messages.pop(0)
+        removed += 1
 
     # 3. Iteratively remove unmatched tool_use / tool_result until stable.
     #    Removing one broken message can orphan others (e.g. an assistant msg
@@ -194,7 +197,7 @@ def sanitize_claude_messages(messages: List[Dict]) -> int:
                 isinstance(b, dict) and b.get("type") == "tool_use"
                 and b.get("id") in bad_use for b in content
             ):
-                logger.warning(f"⚠️ Removing assistant msg with unmatched tool_use")
+                logger.warning("⚠️ Removing assistant msg with unmatched tool_use")
                 messages.pop(i)
                 pass_removed += 1
                 continue
@@ -205,19 +208,17 @@ def sanitize_claude_messages(messages: List[Dict]) -> int:
                     and b.get("tool_use_id") in bad_result for b in content
                 )
                 if has_bad:
-                    if not _has_block_type(content, "text"):
-                        logger.warning(f"⚠️ Removing user msg with unmatched tool_result")
+                    before = len(content)
+                    msg["content"] = [
+                        b for b in content
+                        if not (isinstance(b, dict) and b.get("type") == "tool_result"
+                                and b.get("tool_use_id") in bad_result)
+                    ]
+                    pass_removed += before - len(msg["content"])
+                    if not msg["content"]:
+                        logger.warning("⚠️ Removing empty user msg after unmatched tool_result")
                         messages.pop(i)
-                        pass_removed += 1
                         continue
-                    else:
-                        before = len(content)
-                        msg["content"] = [
-                            b for b in content
-                            if not (isinstance(b, dict) and b.get("type") == "tool_result"
-                                    and b.get("tool_use_id") in bad_result)
-                        ]
-                        pass_removed += before - len(msg["content"])
 
             i += 1
 
@@ -257,7 +258,7 @@ def drop_orphaned_tool_results_openai(messages: List[Dict]) -> List[Dict]:
 
         if msg.get("role") == "tool":
             ref_id = msg.get("tool_call_id", "")
-            if ref_id and ref_id not in known_ids:
+            if not ref_id or ref_id not in known_ids:
                 logger.warning(
                     f"[MessageSanitizer] Dropping orphaned tool result "
                     f"(tool_call_id={ref_id} not in known ids)"
@@ -300,10 +301,15 @@ def compress_turn_to_text_only(turn: Dict) -> Dict:
     This preserves the conversational context (what the user asked and what the
     agent concluded) while stripping out the bulky intermediate tool interactions.
 
+    The names of the tools called are kept as a one-line note on the assistant
+    message: with no trace of its own tool use, a model tends to answer later
+    turns with invented "already done" claims instead of calling a tool.
+
     Returns a new turn dict with a ``messages`` list; the original is not mutated.
     """
     user_text = ""
     last_assistant_text = ""
+    called_tools: List[str] = []
 
     for msg in turn["messages"]:
         role = msg.get("role")
@@ -319,6 +325,14 @@ def compress_turn_to_text_only(turn: Dict) -> Dict:
             text = _extract_text_from_content(content)
             if text:
                 last_assistant_text = text
+            if isinstance(content, list):
+                for block in content:
+                    if (isinstance(block, dict)
+                            and block.get("type") == "tool_use"
+                            and block.get("name")):
+                        name = block["name"]
+                        if name not in called_tools:
+                            called_tools.append(name)
 
     compressed_messages = []
     if user_text:
@@ -327,9 +341,16 @@ def compress_turn_to_text_only(turn: Dict) -> Dict:
             "content": [{"type": "text", "text": user_text}]
         })
     if last_assistant_text:
+        assistant_content = [{"type": "text", "text": last_assistant_text}]
+        if called_tools:
+            assistant_content.append({
+                "type": "text",
+                "text": "[Context compressed: tools already called this turn: "
+                        + ", ".join(called_tools) + "]"
+            })
         compressed_messages.append({
             "role": "assistant",
-            "content": [{"type": "text", "text": last_assistant_text}]
+            "content": assistant_content
         })
 
     return {"messages": compressed_messages}
@@ -407,3 +428,40 @@ def find_first_user_text_block(turns: List[Dict]):
                     if isinstance(block, dict) and block.get("type") == "text":
                         return block
     return None
+
+
+def merge_run_history(base: List[Dict], current: List[Dict], run_messages: List[Dict]) -> List[Dict]:
+    """Return the history an Agent keeps when a run ends.
+
+    *base* is ``agent.messages`` as the run copied it, *current* is
+    ``agent.messages`` now, and *run_messages* is the executor's history
+    (possibly trimmed, plus this run's messages).
+
+    The run works on a copy, so other writers can change ``agent.messages``
+    while it is in flight. ``AgentBridge.remember_scheduled_output`` appends a
+    scheduled task's output and then prunes older scheduler pairs. Replacing
+    the history with *run_messages* alone would drop the new output.
+
+    Messages are compared by identity:
+
+    - a message in *current* but not in *base* arrived during the run and is
+      kept after the run's own messages;
+    - a message in *base* but no longer in *current* was removed during the
+      run and is dropped from the run's messages too;
+    - a new message placed ahead of every surviving one (the note a manual
+      compaction prepends when it has no user text to fold the summary into)
+      stays in front.
+
+    When *current* shares no message with a non-empty *base*, the history was
+    rewritten as a whole (cleared, or reloaded from the store as new dicts),
+    so the run's history is kept, as before.
+    """
+    base_ids = {id(m) for m in base}
+    current_ids = {id(m) for m in current}
+    if base and not base_ids & current_ids:
+        return list(run_messages)
+    removed = base_ids - current_ids
+    first_kept = next((i for i, m in enumerate(current) if id(m) in base_ids), 0)
+    arrived = [m for m in current[first_kept:] if id(m) not in base_ids]
+    kept = [m for m in run_messages if id(m) not in removed]
+    return current[:first_kept] + kept + arrived

@@ -2,6 +2,12 @@
 // Electron bridge
 // ============================================================
 
+export type ThemeImportResult =
+  | { status: 'ok'; id: string; name: string }
+  | { status: 'exists'; id: string; name: string; path: string }
+  | { status: 'canceled' }
+  | { status: 'error'; code: 'no_theme' | 'bad_json' | 'bad_zip' | 'too_large' | 'failed' }
+
 export interface ElectronAPI {
   getBackendPort: () => Promise<number | null>
   getBackendStatus: () => Promise<string>
@@ -13,6 +19,10 @@ export interface ElectronAPI {
   getDesktopToken?: () => Promise<string>
   /** On-disk path of a picked/dropped File; '' when it has none (pasted image). */
   getPathForFile?: (file: File) => string
+  /** This machine's IPv4 addresses on private networks. */
+  getLanAddresses?: () => Promise<string[]>
+  /** The computer's name, used to label this app in other instances' device lists. */
+  getHostName?: () => Promise<string>
   restartBackend: () => Promise<boolean>
   selectDirectory: () => Promise<string | null>
   selectFile: (filters?: { name: string; extensions: string[] }[]) => Promise<string | null>
@@ -39,12 +49,18 @@ export interface ElectronAPI {
   setLoginItemEnabled?: (
     enabled: boolean
   ) => Promise<{ ok: boolean; enabled: boolean; error: string }>
-  // Themes (bundled + user themes from ~/.cow/themes), images inlined.
+  // Themes (bundled + user themes from <workspace>/system/themes), images inlined.
   listThemes?: () => Promise<Record<string, unknown>[]>
   getThemesDir?: () => Promise<string>
+  importTheme?: (opts: {
+    path?: string
+    title?: string
+    overwrite?: boolean
+    reserved?: string[]
+  }) => Promise<ThemeImportResult>
   // Optional app config: first-run default theme + display name. Null when
   // the build ships no app config (standard build).
-  getAppConfig?: () => Promise<{ defaultTheme?: string; appName?: string } | null>
+  getAppConfig?: () => Promise<{ defaultTheme?: string; hiddenThemes?: string[]; appName?: string } | null>
   // Generic HTTPS relay via the main process (bypasses renderer CORS).
   httpRelay?: (req: {
     url: string
@@ -68,6 +84,9 @@ export interface ElectronAPI {
   // onOpenSession with the session id.
   notify?: (payload: { title?: string; body?: string; sessionId?: string; silent?: boolean; force?: boolean }) => Promise<boolean>
   onOpenSession?: (callback: (sessionId: string) => void) => () => void
+  // Number of conversations with unseen results, shown as a badge on the
+  // taskbar (Windows) / Dock (macOS) icon; 0 clears it.
+  setUnreadBadge?: (count: number) => void
   platform: string
   // OS UI language (e.g. "zh-CN"); used to default the language on first run.
   systemLocale?: string
@@ -165,10 +184,22 @@ export interface MessageStep {
 }
 
 /** Local UI message model (superset of backend history message). */
+/** Provider-reported token usage summed over one reply's model calls. */
+export interface MessageUsage {
+  prompt_tokens?: number
+  completion_tokens?: number
+  total_tokens?: number
+  prompt_cache_hit_tokens?: number
+  prompt_cache_miss_tokens?: number
+  calls?: number
+}
+
 export interface ChatMessage {
   id: string
   role: Role
   content: string
+  /** Shown in place of `content` on a user turn; the agent still gets `content`. */
+  display?: string
   /** Unix seconds. Backend history uses `created_at`; we normalize to `timestamp`. */
   timestamp: number
   attachments?: Attachment[]
@@ -183,6 +214,7 @@ export interface ChatMessage {
   /** Sequence numbers from backend (for delete/regenerate). */
   userSeq?: number
   botSeq?: number
+  usage?: MessageUsage
   /** Self-evolution bubble flag; 'divider' renders a context-cleared separator. */
   kind?: 'evolution' | 'divider'
   extras?: Record<string, unknown>
@@ -462,6 +494,8 @@ export interface StreamEvent {
   timestamp?: number
   user_seq?: number
   bot_seq?: number
+  /** `done`: usage of the reply just persisted. */
+  usage?: MessageUsage
   message?: string
 }
 
@@ -513,6 +547,8 @@ export interface SessionModelProvider {
   id: string
   label: string | { zh: string; en: string }
   models: string[]
+  // Display names for some of `models` (custom providers only).
+  labels?: Record<string, string>
 }
 
 export interface SessionSettingsState {
@@ -549,6 +585,8 @@ export interface SessionTeam {
 export interface HistoryMessage {
   role: Role
   content: string
+  /** User turns sent with a display text. */
+  display?: string
   created_at: number
   steps?: MessageStep[]
   tool_calls?: Array<{ id?: string; name: string; arguments?: Record<string, unknown>; result?: string }>
@@ -559,6 +597,7 @@ export interface HistoryMessage {
   artifacts?: Artifact[]
   /** Per-message sequence number used by delete/regenerate APIs. */
   _seq?: number
+  usage?: MessageUsage
   /** Set on an assistant turn whose run stopped short of its answer. */
   run_state?: RunState
 }
@@ -643,6 +682,8 @@ export interface ProviderMeta {
 export interface ConfigData {
   use_agent: boolean
   title: string
+  /** This CowAgent device: its id and the name other devices show for it. */
+  device?: { id: string; name: string }
   model: string
   bot_type: string
   use_linkai: boolean
@@ -666,6 +707,8 @@ export interface ConfigData {
   // Real password, only returned to the desktop app (trusted local machine) so
   // it can be edited in place. Undefined for browser access.
   web_password?: string
+  // Registry used for installs by name; empty means the default Skill Hub.
+  skill_hub_url?: string
 }
 
 // ============================================================
@@ -689,6 +732,15 @@ export interface ModelCatalogEntry {
   capabilities: ModelCapability[]
   context_window?: number
   max_output_tokens?: number
+  // Optional display name, custom providers only.
+  alias?: string
+}
+
+export interface ApiBasePreset {
+  label: LocalizedLabel
+  value: string
+  /** Where keys for this base are created. */
+  keys_url?: string
 }
 
 export interface ModelProvider {
@@ -705,6 +757,8 @@ export interface ModelProvider {
   api_base?: string
   api_base_default?: string
   api_base_placeholder?: string
+  /** One-click bases offered next to the API Base field. */
+  api_base_presets?: ApiBasePreset[]
   // The model catalog is an OVERLAY on the presets, not a replacement:
   // - `catalog` is the user's raw overrides (edited/added entries),
   // - `hidden` is the preset names the user removed (tombstones),
@@ -740,6 +794,8 @@ export interface SearchProviderMeta {
   // URL (not a secret, so returned verbatim) for prefill/edit.
   needs_url?: boolean
   url_masked?: string
+  // DeepSeek only: the model vendor's base URL, edited together with its key.
+  api_base?: string
 }
 
 export interface CapabilityState {
@@ -830,6 +886,7 @@ export type ModelsAction =
   // (edited/added entries) and `hidden` the removed preset names; the backend
   // drops the provider's overlay entirely when both are empty (back to presets).
   | { action: 'save_catalog'; provider_id: string; models: ModelCatalogEntry[]; hidden: string[] }
+  | { action: 'discover_models'; provider_id?: string; api_key?: string; api_base?: string }
   // `chat_fallback` is not a first-class CapabilityKey (it has no top-level
   // card), but it is persisted through the same set_capability action, so it
   // is accepted here alongside its opt-in fields.
@@ -840,6 +897,8 @@ export type ModelsAction =
   // server-side when omitted; anonymous is AnySearch-only (save with an empty
   // key to enable the anonymous tier).
   | { action: 'set_search_credential'; provider?: string; api_key?: string; url?: string; anonymous?: boolean }
+  // ChatGPT-subscription (Codex) device sign-in; every call returns the setup snapshot.
+  | { action: 'codex_status' | 'codex_login' | 'codex_cancel' | 'codex_refresh' | 'codex_logout' }
 
 // ============================================================
 // Channels
@@ -871,6 +930,8 @@ export interface ChannelInfo {
   // User-editable display name for this instance (e.g. "微信2"); empty falls back
   // to the instance id. Present only on per-instance cards (multi-Agent mode).
   instance_name?: string
+  project_dir?: string
+  session_namespace?: boolean
 }
 
 // The full /api/channels response. Legacy single-Agent installs only populate
@@ -947,11 +1008,26 @@ export interface SkillInfo {
   name: string
   display_name?: string
   description: string
+  /** Shown in place of `description`, which stays what the agent reads */
+  display_description?: string
   source?: string
   enabled: boolean
   category?: string
+  icon?: string
+  version?: string
+  /** Epoch seconds the skill first showed up in the library */
+  installed_at?: number
   ships_with_install?: boolean
   deletable?: boolean
+}
+
+/** What an installer records about a skill it installs; every field is optional. */
+export interface SkillInstallMeta {
+  category?: string
+  display_name?: string
+  display_description?: string
+  icon?: string
+  version?: string
 }
 
 export type McpTransport = 'stdio' | 'sse' | 'streamable-http'
@@ -1030,6 +1106,34 @@ export interface SkillContent extends WorkspaceReadResult {
   ships_with_install: boolean
 }
 
+/**
+ * One entry of GET /api/skills/files: a file or directory inside a skill.
+ *
+ * Listed depth first in the order a tree draws them, so `depth` is all a
+ * renderer needs to show the nesting.
+ */
+export interface SkillFileEntry {
+  /** Relative to the skill's own directory, as the content endpoint takes it. */
+  path: string
+  name: string
+  depth: number
+  is_dir: boolean
+  /** Coarse preview kind: `markdown`, `code`, `image`, `directory`, ... */
+  kind: string
+  /** Whether showing it as text is meaningful; false for a bundled asset. */
+  text: boolean
+  size: number
+  mtime: number
+}
+
+/** Response of POST /api/skills/create: the skill written from the form. */
+export interface SkillCreateResult {
+  /** The name it was created under, reduced from the title that was typed. */
+  name: string
+  /** The bundled files, by the path each kept inside the skill directory. */
+  files: string[]
+}
+
 // ============================================================
 // Memory
 // ============================================================
@@ -1086,6 +1190,20 @@ export interface KnowledgeList {
   enabled: boolean
 }
 
+// What `/api/knowledge/read` answers. `mtime` and `editable` mirror the
+// workspace read endpoint, which is what lets a knowledge page drive the same
+// document editor the memory and skill pages use.
+export interface KnowledgeReadResult {
+  status: string
+  message?: string
+  content: string
+  path: string
+  mtime: number
+  editable: boolean
+  /** Absolute directory of the page, for resolving its relative image srcs. */
+  dir?: string
+}
+
 export interface KnowledgeGraph {
   nodes: Array<{ id: string; label: string; category?: string }>
   links: Array<{ source: string; target: string }>
@@ -1096,6 +1214,12 @@ export interface KnowledgeGraph {
 export type KnowledgeAction = { agent_id?: string } & (
   | { action: 'create_category'; payload: { path: string } }
   | { action: 'create_document'; payload: { path: string; content: string; overwrite?: boolean } }
+  // `expected_mtime` is the timestamp the editor started from; the backend
+  // refuses the save when the Agent has rewritten the page since.
+  | {
+      action: 'update_document'
+      payload: { path: string; content: string; expected_mtime?: number | null }
+    }
   | { action: 'rename_category'; payload: { path: string; new_path: string } }
   | { action: 'delete_category'; payload: { path: string; confirm?: boolean } }
   | { action: 'delete_documents'; payload: { paths: string[] } }

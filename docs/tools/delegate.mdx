@@ -1,6 +1,6 @@
 ---
 title: agent_delegate - Delegation
-description: Hand a task to another Agent in the session and wait for its reply
+description: "The agent_delegate tool lets one agent hand a task to another resident agent in a team session, which answers from its own workspace, memory and skills. Available only with two or more agents."
 ---
 
 `agent_delegate` lets one Agent hand a task to another Agent in the session. The delegate is a persistent, full member with its own workspace, memory, skills, and sessions; it answers within its own environment, and the result returns to the caller rather than being sent to the user directly.
@@ -79,7 +79,7 @@ Delegation happens between full Agents, so it comes with boundaries:
 | `enabled` | `true` | Set to `false`, or set the whole block to `false`, to not provide the tool at all |
 | `allowed_targets` | Unset | A mapping from a source Agent ID to the IDs it may reach, with `"*"` meaning any. If unset, all combinations are allowed. Targets are further confined to the members of the current session |
 | `max_depth` | `3` | The number of delegation hops in a chain (1-8) |
-| `timeout_seconds` | `600` | The time budget for a single delegation run (0.01-600) |
+| `timeout_seconds` | `600` | The time budget for a single delegation run (0.01-3600); a local run is cancelled when it expires |
 | `max_message_chars` | `8000` | The length limit for a single delegation task |
 
 An Agent configured with an empty array, like `"research"` above, can be delegated to but cannot delegate further.

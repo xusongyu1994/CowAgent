@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     last_active       INTEGER NOT NULL,
     msg_count         INTEGER NOT NULL DEFAULT 0,
     pinned            INTEGER NOT NULL DEFAULT 0,
+    context_usage     TEXT    NOT NULL DEFAULT '',
     PRIMARY KEY (agent_id, session_id)
 );
 
@@ -193,6 +194,11 @@ _MIGRATION_ADD_PINNED = """
 ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
 """
 
+# Context-usage snapshot from the session's last run, shown when no live Agent exists.
+_MIGRATION_ADD_CONTEXT_USAGE = """
+ALTER TABLE sessions ADD COLUMN context_usage TEXT NOT NULL DEFAULT '';
+"""
+
 # Generic JSON sidecar for per-message attachments (TTS audio URL, future use).
 # Always optional — readers must tolerate missing column / empty / invalid JSON.
 _MIGRATION_ADD_MSG_EXTRAS = """
@@ -295,13 +301,27 @@ def _first_line_preview(text: str, max_chars: int = 60) -> str:
 # content (the LLM reads them, e.g. to find a backup_id for undo) but should
 # never be shown verbatim to the user in the chat history UI.
 _SCHEDULED_DISPLAY_MARKERS = ("[SCHEDULED]", "Scheduled task")
+_TASK_DISPLAY_MARKER = "[TASK]"
 _EVOLUTION_DISPLAY_MARKER = "[EVOLUTION]"
+# An instruction sent to a run in flight (agent_stream's steering text). The
+# model reads the whole note; the user sees what they wrote, as it streamed.
+_STEERING_DISPLAY_MARKER = "[Steering update for the active task]"
+
+
+def _steering_display(text: str) -> Optional[str]:
+    t = (text or "").lstrip()
+    if not t.startswith(_STEERING_DISPLAY_MARKER):
+        return None
+    _, _, body = t.partition("\n\n")
+    return f"↪ {body.strip()}" if body.strip() else None
 
 
 def _is_internal_user_marker(text: str) -> bool:
     """True if a user-turn text is an internal injection marker (hide from UI)."""
     t = (text or "").lstrip()
-    return any(t.startswith(m) for m in _SCHEDULED_DISPLAY_MARKERS)
+    return t.startswith(_TASK_DISPLAY_MARKER) or any(
+        t.startswith(m) for m in _SCHEDULED_DISPLAY_MARKERS
+    )
 
 
 def _is_evolution_text(text: str) -> bool:
@@ -325,7 +345,8 @@ def _message_plain_text(raw_content: Any) -> str:
 def _message_is_scheduled_marker(raw_content: Any) -> bool:
     """True when a stored user message is the ``[SCHEDULED]`` injection marker
     that precedes a scheduled task's delivered assistant reply."""
-    return _is_internal_user_marker(_message_plain_text(raw_content))
+    t = _message_plain_text(raw_content).lstrip()
+    return any(t.startswith(m) for m in _SCHEDULED_DISPLAY_MARKERS)
 
 
 def _clean_display_text(text: str) -> str:
@@ -397,6 +418,20 @@ def _ends_with_answer(rest: List[tuple]) -> bool:
     return not (isinstance(content, list) and any(
         isinstance(b, dict) and b.get("type") == "tool_use" for b in content
     ))
+
+
+def _usage_from_extras(raw_extras: Any) -> Optional[Dict[str, Any]]:
+    """Read a normalized per-message usage snapshot from stored extras."""
+    if not raw_extras:
+        return None
+    try:
+        extras = json.loads(raw_extras) if isinstance(raw_extras, str) else raw_extras
+    except Exception:
+        return None
+    if not isinstance(extras, dict):
+        return None
+    usage = extras.get("usage")
+    return usage if isinstance(usage, dict) and usage else None
 
 
 def _group_into_display_turns(
@@ -479,13 +514,16 @@ def _group_into_display_turns(
     for user_row, rest in groups:
         # User turn
         if user_row:
-            content, created_at, _u_extras, user_seq, _u_run = user_row
+            content, created_at, u_extras, user_seq, _u_run = user_row
             text = _extract_display_text(content)
             # Hide internal injection markers (scheduler / self-evolution) so the
             # user never sees a synthetic "[SCHEDULED] self-evolution" bubble;
             # the assistant reply that follows is still rendered.
             if text and not _is_internal_user_marker(text):
                 turn = {"role": "user", "content": text, "created_at": created_at}
+                display = u_extras.get("display") or _steering_display(text)
+                if isinstance(display, str) and display:
+                    turn["display"] = display
                 if user_seq is not None:
                     turn["_seq"] = user_seq
                 turns.append(turn)
@@ -557,11 +595,11 @@ def _group_into_display_turns(
             if step.get("type") == "content":
                 step["content"] = _clean_display_text(step.get("content", ""))
 
+        run_id = (user_row[4] if user_row else "") or next(
+            (r[5] for r in reversed(rest) if r[5]), ""
+        )
         run_state = None
         if unfinished_runs and not _ends_with_answer(rest):
-            run_id = (user_row[4] if user_row else "") or next(
-                (r[5] for r in reversed(rest) if r[5]), ""
-            )
             run_state = unfinished_runs.get(run_id)
 
         if steps or final_text or run_state:
@@ -573,15 +611,43 @@ def _group_into_display_turns(
             }
             if run_state:
                 turn["run_state"] = run_state
+            if run_id:
+                turn["run_id"] = run_id
             if is_evolution:
                 turn["kind"] = "evolution"
             if merged_extras:
                 turn["extras"] = merged_extras
+                usage = merged_extras.get("usage")
+                if isinstance(usage, dict) and usage:
+                    turn["usage"] = usage
             if final_seq is not None:
                 turn["_seq"] = final_seq
             turns.append(turn)
 
     return turns
+
+
+# Ceiling for a page requested from outside (HTTP or a remote caller).
+MAX_PAGE_SIZE = 200
+
+
+def page_window(page: Any, page_size: Any, default_page_size: int,
+                 cap: Optional[int] = MAX_PAGE_SIZE) -> tuple:
+    """Clamp an untrusted (page, page_size) pair into a usable window.
+
+    A negative page_size would reach SQLite as LIMIT -1 ("no limit") and 0
+    would divide by zero; ``cap=None`` keeps only those lower bounds.
+    """
+    try:
+        page = int(page)
+    except (TypeError, ValueError):
+        page = 1
+    try:
+        page_size = int(page_size)
+    except (TypeError, ValueError):
+        page_size = default_page_size
+    page_size = max(1, page_size)
+    return max(1, page), min(page_size, cap) if cap else page_size
 
 
 class ConversationStore:
@@ -818,6 +884,16 @@ class ConversationStore:
                         (aid, session_id),
                     ).fetchone()
                     next_seq = row[0] + 1
+                    # Deleting old turns can lower MAX(seq) below a cleared
+                    # context boundary. New messages must remain visible even
+                    # when those deleted sequence numbers would be reusable.
+                    boundary = conn.execute(
+                        "SELECT context_start_seq FROM sessions "
+                        "WHERE agent_id = ? AND session_id = ?",
+                        (aid, session_id),
+                    ).fetchone()
+                    if boundary:
+                        next_seq = max(next_seq, boundary[0])
 
                     inserted = 0
                     for msg in messages:
@@ -854,7 +930,7 @@ class ConversationStore:
                         for msg in messages:
                             if msg.get("role") == "user":
                                 content = msg.get("content", "")
-                                text = _extract_display_text(content)
+                                text = (msg.get("extras") or {}).get("display") or _extract_display_text(content)
                                 if text:
                                     title = text[:50].split("\n")[0]
                                     conn.execute(
@@ -884,7 +960,8 @@ class ConversationStore:
                     ).fetchone()
                     new_start = row[0] + 1
                     conn.execute(
-                        "UPDATE sessions SET context_start_seq = ? WHERE agent_id = ? AND session_id = ?",
+                        "UPDATE sessions SET context_start_seq = ?, context_usage = '' "
+                        "WHERE agent_id = ? AND session_id = ?",
                         (new_start, aid, session_id),
                     )
                     return new_start
@@ -904,41 +981,42 @@ class ConversationStore:
             finally:
                 conn.close()
 
-    def get_latest_pair_seqs(self, session_id: str) -> Dict[str, Optional[int]]:
-        """Return the seq numbers of the latest visible user message and the
-        latest assistant message in a session.
+    def get_latest_pair_seqs(self, session_id: str) -> Dict[str, Any]:
+        """Return the latest visible user/assistant seqs and assistant usage.
 
         A "visible" user message is one whose content is real user text
         (not just a tool_result block), so tool-execution turns do not
         shadow the actual user query.
 
         Returns:
-            Dict with keys ``user_seq`` and ``bot_seq``; either may be None
-            when no matching message exists.
+            Dict with keys ``user_seq``, ``bot_seq`` and ``usage``; seqs may be
+            None when no matching message exists, and usage is None when the
+            latest assistant message has no provider snapshot.
         """
-        result: Dict[str, Optional[int]] = {"user_seq": None, "bot_seq": None}
+        result: Dict[str, Any] = {"user_seq": None, "bot_seq": None, "usage": None}
         with self._lock:
             conn = self._connect()
             try:
                 aid = self._agent_id
                 # Latest assistant message (cheap: single row by seq DESC).
                 row = conn.execute(
-                    "SELECT seq FROM messages "
+                    "SELECT seq, extras FROM messages "
                     "WHERE agent_id = ? AND session_id = ? AND role = 'assistant' "
                     "ORDER BY seq DESC LIMIT 1",
                     (aid, session_id),
                 ).fetchone()
                 if row:
                     result["bot_seq"] = int(row[0])
+                    result["usage"] = _usage_from_extras(row[1])
 
                 # Latest visible user message: scan recent user rows and
                 # skip pure tool_result entries.
                 rows = conn.execute(
                     "SELECT seq, content FROM messages "
                     "WHERE agent_id = ? AND session_id = ? AND role = 'user' "
-                    "ORDER BY seq DESC LIMIT 20",
+                    "ORDER BY seq DESC",
                     (aid, session_id),
-                ).fetchall()
+                )
                 for seq, content_raw in rows:
                     try:
                         content = json.loads(content_raw)
@@ -1233,19 +1311,54 @@ class ConversationStore:
         Returns the message seq that was updated, or ``None`` if no assistant
         message exists or the update could not be applied.
         """
+        return self._attach_assistant_extras(session_id, extras)
+
+    def get_assistant_message_snapshot(
+        self, session_id: str, message_seq: int
+    ) -> Optional[tuple]:
+        """Capture an assistant row's immutable id and raw content before work."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                return conn.execute(
+                    "SELECT id, content FROM messages WHERE agent_id = ? "
+                    "AND session_id = ? AND seq = ? AND role = 'assistant'",
+                    (self._agent_id, session_id, message_seq),
+                ).fetchone()
+            finally:
+                conn.close()
+
+    def attach_extras_to_assistant(
+        self, session_id: str, message_seq: int, extras: Dict[str, Any], snapshot: tuple
+    ) -> Optional[int]:
+        """Merge extras only if the captured assistant row still has its content."""
+        if (isinstance(message_seq, bool) or not isinstance(message_seq, int)
+                or message_seq < 0 or snapshot is None):
+            return None
+        return self._attach_assistant_extras(session_id, extras, message_seq, snapshot)
+
+    def _attach_assistant_extras(
+        self, session_id: str, extras: Dict[str, Any], message_seq: Optional[int] = None,
+        snapshot: Optional[tuple] = None
+    ) -> Optional[int]:
         if not extras:
             return None
         with self._lock:
             conn = self._connect()
             try:
                 aid = self._agent_id
+                identity_filter = " AND id = ? AND content = ?" if snapshot is not None else ""
+                identity_values = snapshot if snapshot is not None else ()
+                seq_filter = (" AND seq = ?" if message_seq is not None else "") + identity_filter
+                params = (aid, session_id, message_seq) if message_seq is not None else (aid, session_id)
+                params += identity_values
                 row = conn.execute(
-                    """
+                    f"""
                     SELECT seq, extras FROM messages
-                    WHERE agent_id = ? AND session_id = ? AND role = 'assistant'
+                    WHERE agent_id = ? AND session_id = ? AND role = 'assistant'{seq_filter}
                     ORDER BY seq DESC LIMIT 1
                     """,
-                    (aid, session_id),
+                    params,
                 ).fetchone()
                 if not row:
                     return None
@@ -1257,12 +1370,13 @@ class ConversationStore:
                 except Exception:
                     cur = {}
                 cur.update(extras)
-                conn.execute(
-                    "UPDATE messages SET extras = ? WHERE agent_id = ? AND session_id = ? AND seq = ?",
-                    (json.dumps(cur, ensure_ascii=False), aid, session_id, seq),
+                updated = conn.execute(
+                    "UPDATE messages SET extras = ? WHERE agent_id = ? AND session_id = ? AND seq = ?"
+                    + identity_filter,
+                    (json.dumps(cur, ensure_ascii=False), aid, session_id, seq, *identity_values),
                 )
                 conn.commit()
-                return seq
+                return seq if updated.rowcount else None
             except Exception as e:
                 logger.warning(f"[ConversationStore] attach_extras failed: {e}")
                 return None
@@ -1317,9 +1431,11 @@ class ConversationStore:
         task_source: str = "",
         status: str = "running",
         extras: Optional[Dict[str, Any]] = None,
+        started_at: Optional[float] = None,
     ) -> bool:
         """Record the start of a run. Idempotent: a second call with the same
         run_id is ignored so a retried entry point does not duplicate the row.
+        ``started_at`` backdates a run recorded only once it is over.
 
         Returns True when a new row was written, False when it already existed.
         """
@@ -1329,7 +1445,7 @@ class ConversationStore:
             return False
         if status == "running":
             _live_runs.add(run_id)
-        now = int(time.time())
+        now = int(started_at or time.time())
         extras_json = (
             json.dumps(extras, ensure_ascii=False) if extras else ""
         )
@@ -1491,6 +1607,28 @@ class ConversationStore:
                 conn.close()
         return self._run_row_to_dict(row) if row else None
 
+    def get_runs(self, run_ids) -> Dict[str, Dict[str, Any]]:
+        """The runs among ``run_ids`` that exist, by id."""
+        ids = sorted({str(r) for r in (run_ids or ()) if r})
+        found: Dict[str, Dict[str, Any]] = {}
+        if not ids or not self._runs_ready:
+            return found
+        with self._lock:
+            conn = self._connect()
+            try:
+                for i in range(0, len(ids), 500):
+                    chunk = ids[i:i + 500]
+                    rows = conn.execute(
+                        f"SELECT {self._RUN_COLUMNS} FROM runs WHERE run_id IN ({','.join('?' * len(chunk))})",
+                        chunk,
+                    ).fetchall()
+                    for row in rows:
+                        run = self._run_row_to_dict(row)
+                        found[run["run_id"]] = run
+            finally:
+                conn.close()
+        return found
+
     def list_runs(
         self,
         session_id: Optional[str] = None,
@@ -1502,6 +1640,7 @@ class ConversationStore:
         since: Optional[int] = None,
         limit: int = 100,
         offset: int = 0,
+        until: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
         """List runs, newest first, filtered by any combination of the given
         dimensions. ``parent_run_id=''`` selects top-level runs only.
@@ -1509,6 +1648,7 @@ class ConversationStore:
         ``since`` keeps only runs that *started strictly after* the given epoch
         seconds; it powers the client's cross-session scheduler poll, which asks
         "any new executions since I last checked?" without re-fetching history.
+        ``until`` keeps only runs that started before it.
 
         ``offset`` skips the first N rows for paging the history list ("load
         more"). Combined with the stable ``started_at DESC, run_id DESC`` order
@@ -1545,6 +1685,9 @@ class ConversationStore:
         if since is not None:
             clauses.append("started_at > ?")
             params.append(since)
+        if until is not None:
+            clauses.append("started_at < ?")
+            params.append(until)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(max(1, limit))
         params.append(max(0, offset))
@@ -1593,14 +1736,10 @@ class ConversationStore:
         the scheduler threads the push into (``_remember_delivered_output``), so
         this joins back to that session to recover the full body.
 
-        Correlation is by ``(session_id, agent_id)`` from the run, then the
-        scheduler-injected assistant message whose ``created_at`` is closest at
-        or after the run's ``started_at`` (the pair this run wrote). It is
-        best-effort: the session copy is itself capped (~2000 chars) and old
-        scheduler pairs are pruned, so ``full_output`` may be ``None`` — the
-        caller falls back to the preview. Messages are scoped to the *run's*
-        ``agent_id``, not this store's bound id, since a run may belong to any
-        Agent in the global ledger.
+        Correlation uses the scheduler run id persisted on the delivered pair,
+        scoped to its Agent and receiver session. If that pair was pruned or
+        predates run-id association, leave ``full_output`` unset so the caller
+        uses this run's durable preview instead of another task's message.
         """
         run = self.get_run(run_id)
         if run is None:
@@ -1621,45 +1760,39 @@ class ConversationStore:
             return detail
 
         run_agent_id = run.get("agent_id") or ""
-        started_at = run.get("started_at") or 0
+        try:
+            from agent.registry import get_agent_registry
+            if run_agent_id == get_agent_registry().default_agent_id:
+                run_agent_id = ""
+        except Exception:
+            pass
         with self._lock:
             conn = self._connect()
             try:
                 rows = conn.execute(
                     """
-                    SELECT seq, role, content, created_at
+                    SELECT role, content
                     FROM messages
-                    WHERE agent_id = ? AND session_id = ?
+                    WHERE agent_id = ? AND session_id = ? AND run_id = ?
                     ORDER BY seq ASC
                     """,
-                    (run_agent_id, session_id),
+                    (run_agent_id, session_id, run_id),
                 ).fetchall()
             except sqlite3.OperationalError:
                 rows = []
             finally:
                 conn.close()
 
-        # Assistant messages that answer a [SCHEDULED] user turn are the delivered
-        # bodies. Pick the one written closest at/after this run started; fall
-        # back to the newest scheduler body if none lands after the timestamp
-        # (clock skew, or the pair persisted a hair before the run row).
-        candidates: List[tuple] = []  # (created_at, text)
-        for i, (seq, role, raw, created_at) in enumerate(rows):
-            if role != "user":
+        candidates = []
+        for index, (role, raw) in enumerate(rows):
+            if role != "user" or not _message_is_scheduled_marker(raw):
                 continue
-            if not _message_is_scheduled_marker(raw):
-                continue
-            if i + 1 < len(rows) and rows[i + 1][1] == "assistant":
-                text = _message_plain_text(rows[i + 1][2])
+            if index + 1 < len(rows) and rows[index + 1][0] == "assistant":
+                text = _message_plain_text(rows[index + 1][1])
                 if text:
-                    candidates.append((rows[i + 1][3] or 0, text))
-
-        if candidates:
-            after = [c for c in candidates if c[0] >= started_at]
-            chosen = min(after, key=lambda c: c[0]) if after else max(
-                candidates, key=lambda c: c[0]
-            )
-            detail["full_output"] = chosen[1]
+                    candidates.append(text)
+        if len(candidates) == 1:
+            detail["full_output"] = candidates[0]
         return detail
 
     def load_history_page(
@@ -1696,6 +1829,8 @@ class ConversationStore:
         Pages are numbered from 1 (most recent).  Messages within a page are
         returned in chronological order.
 
+        ``page`` and ``page_size`` are clamped to ``[1, MAX_PAGE_SIZE]``.
+
         Returns:
             {
                 "messages": [
@@ -1703,6 +1838,7 @@ class ConversationStore:
                         "role": "user" | "assistant",
                         "content": str,
                         "tool_calls": [...],   # assistant only, may be []
+                        "usage": {...},        # assistant only, provider-reported totals
                         "created_at": int,
                     },
                     ...
@@ -1713,7 +1849,7 @@ class ConversationStore:
                 "has_more": bool,
             }
         """
-        page = max(1, page)
+        page, page_size = page_window(page, page_size, 20)
         with self._lock:
             conn = self._connect()
             try:
@@ -1820,7 +1956,7 @@ class ConversationStore:
                 aid = self._agent_id
                 rows = conn.execute(
                     """
-                    SELECT seq, content, created_at
+                    SELECT seq, content, created_at, extras
                     FROM messages
                     WHERE agent_id = ? AND session_id = ? AND role = 'user'
                     ORDER BY seq ASC
@@ -1831,7 +1967,7 @@ class ConversationStore:
                 conn.close()
 
         items: List[Dict[str, Any]] = []
-        for seq, raw_content, created_at in rows:
+        for seq, raw_content, created_at, raw_extras in rows:
             try:
                 content = json.loads(raw_content)
             except Exception:
@@ -1843,7 +1979,12 @@ class ConversationStore:
             text = _extract_display_text(content)
             if not text or _is_internal_user_marker(text):
                 continue
-            preview = _first_line_preview(text, preview_chars)
+            try:
+                extras = json.loads(raw_extras) if raw_extras else {}
+            except Exception:
+                extras = {}
+            display = extras.get("display") if isinstance(extras, dict) else None
+            preview = _first_line_preview(display if isinstance(display, str) and display else text, preview_chars)
             if not preview:
                 continue
             items.append({
@@ -1868,6 +2009,9 @@ class ConversationStore:
         the rows on the same page, so a pin still reaches the top of the list
         when the conversation is old enough to sit several pages down.
 
+        ``page`` and ``page_size`` are only bounded below: the cross-Agent
+        listing asks each store for ``page * page_size`` rows at once.
+
         Returns:
             {
                 "sessions": [{session_id, title, created_at, last_active,
@@ -1878,7 +2022,7 @@ class ConversationStore:
                 "has_more": bool,
             }
         """
-        page = max(1, page)
+        page, page_size = page_window(page, page_size, 50, cap=None)
         with self._lock:
             conn = self._connect()
             try:
@@ -1949,6 +2093,38 @@ class ConversationStore:
             finally:
                 conn.close()
 
+    def upsert_title(self, session_id: str, title: str, channel_type: str = "") -> bool:
+        """Set a session's title, creating its record first when missing.
+
+        A client may title a brand-new chat before the agent has persisted its
+        first turn; a plain rename would hit no row and lose the title. The
+        record created here is the same one ``append_messages`` would create,
+        so the later write just fills it in. Returns True if the row existed.
+        """
+        now = int(time.time())
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    aid = self._agent_id
+                    inserted = conn.execute(
+                        """
+                        INSERT OR IGNORE INTO sessions
+                            (agent_id, session_id, channel_type, title, created_at, last_active, msg_count)
+                        VALUES (?, ?, ?, ?, ?, ?, 0)
+                        """,
+                        (aid, session_id, channel_type, title, now, now),
+                    ).rowcount
+                    if inserted:
+                        return False
+                    conn.execute(
+                        "UPDATE sessions SET title = ? WHERE agent_id = ? AND session_id = ?",
+                        (title, aid, session_id),
+                    )
+                    return True
+            finally:
+                conn.close()
+
     def set_pinned(self, session_id: str, pinned: bool) -> bool:
         """Pin or unpin a session. Returns True if the session existed."""
         with self._lock:
@@ -1962,6 +2138,53 @@ class ConversationStore:
                     return cur.rowcount > 0
             finally:
                 conn.close()
+
+    def set_context_usage(self, session_id: str, usage: Optional[dict]) -> bool:
+        """Store a session's context-usage snapshot (None clears it). Best-effort;
+        returns True if the session existed."""
+        try:
+            payload = "" if usage is None else json.dumps(usage, ensure_ascii=False)
+        except (TypeError, ValueError) as e:
+            logger.debug(f"[ConversationStore] Context usage not serialisable: {e}")
+            return False
+        try:
+            with self._lock:
+                conn = self._connect()
+                try:
+                    with conn:
+                        cur = conn.execute(
+                            "UPDATE sessions SET context_usage = ? WHERE agent_id = ? AND session_id = ?",
+                            (payload, self._agent_id, session_id),
+                        )
+                        return cur.rowcount > 0
+                finally:
+                    conn.close()
+        except Exception as e:
+            logger.debug(f"[ConversationStore] Context usage write skipped: {e}")
+            return False
+
+    def get_context_usage(self, session_id: str) -> Optional[dict]:
+        """The snapshot written by :meth:`set_context_usage`; None if missing or unreadable."""
+        try:
+            with self._lock:
+                conn = self._connect()
+                try:
+                    row = conn.execute(
+                        "SELECT context_usage FROM sessions WHERE agent_id = ? AND session_id = ?",
+                        (self._agent_id, session_id),
+                    ).fetchone()
+                finally:
+                    conn.close()
+        except Exception as e:
+            logger.debug(f"[ConversationStore] Context usage read skipped: {e}")
+            return None
+        if not row or not row[0]:
+            return None
+        try:
+            data = json.loads(row[0])
+        except (TypeError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
 
     def list_session_ids(self, channel_type: Optional[str] = None) -> List[str]:
         """Every session id, optionally filtered by channel.
@@ -1985,6 +2208,29 @@ class ConversationStore:
             finally:
                 conn.close()
         return [r[0] for r in rows]
+
+    def list_session_births(self, channel_type: Optional[str] = None) -> List[tuple]:
+        """Every session as ``(session_id, created_at)``, optionally filtered by channel.
+
+        Enough to count the sessions in each project space and to keep a space
+        in the place it first appeared, without reading full session rows.
+        """
+        with self._lock:
+            conn = self._connect()
+            try:
+                if channel_type:
+                    rows = conn.execute(
+                        "SELECT session_id, created_at FROM sessions WHERE agent_id = ? AND channel_type = ?",
+                        (self._agent_id, channel_type),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT session_id, created_at FROM sessions WHERE agent_id = ?",
+                        (self._agent_id,),
+                    ).fetchall()
+            finally:
+                conn.close()
+        return [(r[0], r[1]) for r in rows]
 
     def get_stats(self) -> Dict[str, Any]:
         """Return basic stats keyed by channel_type, for monitoring."""
@@ -2221,9 +2467,9 @@ class ConversationStore:
         rows = conn.execute(
             "SELECT seq, content FROM messages "
             "WHERE agent_id = ? AND session_id = ? AND role = 'user' "
-            "ORDER BY seq DESC LIMIT 50",
+            "ORDER BY seq DESC",
             (self._agent_id, session_id),
-        ).fetchall()
+        )
         for seq, raw in rows:
             try:
                 content = json.loads(raw)
@@ -2421,6 +2667,13 @@ class ConversationStore:
                 logger.info("[ConversationStore] Migrated: added pinned column")
             except Exception as e:
                 logger.warning(f"[ConversationStore] Migration (pinned) failed: {e}")
+        if "context_usage" not in cols:
+            try:
+                conn.execute(_MIGRATION_ADD_CONTEXT_USAGE)
+                conn.commit()
+                logger.info("[ConversationStore] Migrated: added context_usage column")
+            except Exception as e:
+                logger.warning(f"[ConversationStore] Migration (context_usage) failed: {e}")
 
         msg_cols = {
             row[1]
@@ -2510,13 +2763,14 @@ class ConversationStore:
                     last_active       INTEGER NOT NULL,
                     msg_count         INTEGER NOT NULL DEFAULT 0,
                     pinned            INTEGER NOT NULL DEFAULT 0,
+                    context_usage     TEXT    NOT NULL DEFAULT '',
                     PRIMARY KEY (agent_id, session_id)
                 );
                 INSERT INTO sessions_new
                     (agent_id, session_id, channel_type, title, context_start_seq,
-                     created_at, last_active, msg_count, pinned)
+                     created_at, last_active, msg_count, pinned, context_usage)
                 SELECT agent_id, session_id, channel_type, title, context_start_seq,
-                       created_at, last_active, msg_count, pinned
+                       created_at, last_active, msg_count, pinned, context_usage
                 FROM sessions;
                 DROP TABLE sessions;
                 ALTER TABLE sessions_new RENAME TO sessions;
@@ -2899,13 +3153,16 @@ def _merge_one_agent(conn: sqlite3.Connection, src_path: str, agent_id: str) -> 
                     )
                 )
                 pinned = "pinned" if "pinned" in session_cols else "0"
+                context_usage = (
+                    "context_usage" if "context_usage" in session_cols else "''"
+                )
                 conn.execute(
                     f"""
                     INSERT OR IGNORE INTO sessions
                         (agent_id, session_id, channel_type, title, context_start_seq,
-                         created_at, last_active, msg_count, pinned)
+                         created_at, last_active, msg_count, pinned, context_usage)
                     SELECT ?, session_id, {optional_session_cols},
-                           created_at, last_active, msg_count, {pinned}
+                           created_at, last_active, msg_count, {pinned}, {context_usage}
                     FROM src.sessions
                     """,
                     (agent_id,),

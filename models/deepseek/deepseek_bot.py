@@ -43,6 +43,21 @@ DEFAULT_API_BASE = "https://api.deepseek.com/v1"
 # This is a ceiling, not a reservation: unused budget costs nothing.
 V4_AGENT_MAX_TOKENS = 128 * 1024
 
+# While overloaded, DeepSeek holds a stream open with only ": keep-alive"
+# comments. Each one resets the socket read timeout, so without this cap a
+# queued request can hang for many minutes.
+STREAM_KEEPALIVE_MAX_SECONDS = 180
+
+
+def _estimate_completion_tokens(text: str) -> int:
+    """Rough output size for a reply whose gateway reported no `usage`.
+
+    Only used to keep such a reply out of the error path: `reply()` treats
+    `completion_tokens == 0` as "nothing was generated". Never exact, and never
+    preferred over a reported count.
+    """
+    return max(1, len(text) // 2)
+
 
 class DeepSeekBot(Bot, OpenAICompatibleBot):
     def __init__(self):
@@ -68,12 +83,13 @@ class DeepSeekBot(Bot, OpenAICompatibleBot):
 
     @property
     def api_base(self):
-        url = (
-            conf().get("deepseek_api_base")
-            or conf().get("open_ai_api_base")
-            or DEFAULT_API_BASE
-        )
-        return url.rstrip("/")
+        # An empty deepseek_api_base means the default endpoint. The OpenAI
+        # base only applies to old setups that also take their key from
+        # open_ai_api_key.
+        url = conf().get("deepseek_api_base")
+        if not url and not conf().get("deepseek_api_key"):
+            url = conf().get("open_ai_api_base")
+        return (url or DEFAULT_API_BASE).rstrip("/")
 
     def get_api_config(self):
         """OpenAICompatibleBot interface — used by call_with_tools()."""
@@ -89,13 +105,16 @@ class DeepSeekBot(Bot, OpenAICompatibleBot):
 
     @property
     def supports_vision(self) -> bool:
+        return self.model_supports_vision(conf().get("model"))
+
+    @staticmethod
+    def model_supports_vision(model_name: str) -> bool:
         """deepseek-flash (V4.1) is natively multimodal, and the dedicated
         deepseek-v4-flash-vision-exp accepts images too. The other chat models
         (deepseek-v4-flash / -pro / -chat / -reasoner) return 400 on image
         input, so gate on the exact model name to let the vision tool route to
         a vision-capable model instead of misfiring the non-vision main model."""
-        model_name = (conf().get("model") or "").lower()
-        return model_name in (const.DEEPSEEK_FLASH, const.DEEPSEEK_V4_FLASH_VISION_EXP)
+        return (model_name or "").lower() in (const.DEEPSEEK_FLASH, const.DEEPSEEK_V4_FLASH_VISION_EXP)
 
     @staticmethod
     def _is_v4_model(model_name: str) -> bool:
@@ -188,10 +207,28 @@ class DeepSeekBot(Bot, OpenAICompatibleBot):
             )
             if res.status_code == 200:
                 response = res.json()
+                choices = response.get("choices") or []
+                content = ""
+                if choices:
+                    content = (choices[0].get("message") or {}).get("content") or ""
+                # `usage` is bookkeeping the gateway may leave out (a self-hosted
+                # `deepseek_api_base` proxy, an OpenAI-compatible shim). Indexing
+                # it raised KeyError, the retry loop then re-ran the same call
+                # three times, and a reply the model had already produced was
+                # replaced with "我现在有点累了" — `completion_tokens == 0` is how
+                # reply() recognises an error, so an unreported count has to be
+                # estimated rather than defaulted to 0.
+                usage = response.get("usage")
+                usage = usage if isinstance(usage, dict) else {}
+                total_tokens = usage.get("total_tokens") or 0
+                completion_tokens = usage.get("completion_tokens") or 0
+                if content and not completion_tokens:
+                    completion_tokens = _estimate_completion_tokens(content)
+                    total_tokens = total_tokens or completion_tokens
                 return {
-                    "total_tokens": response["usage"]["total_tokens"],
-                    "completion_tokens": response["usage"]["completion_tokens"],
-                    "content": response["choices"][0]["message"]["content"],
+                    "total_tokens": total_tokens,
+                    "completion_tokens": completion_tokens,
+                    "content": content,
                 }
             else:
                 error = read_error_body(res)
@@ -322,6 +359,7 @@ class DeepSeekBot(Bot, OpenAICompatibleBot):
 
     def _handle_stream_response(self, request_body: dict):
         """Stream SSE chunks from DeepSeek and yield OpenAI-format deltas (with reasoning_content)."""
+        response = None
         try:
             headers = self._build_headers()
             url = f"{self.api_base}/chat/completions"
@@ -336,12 +374,30 @@ class DeepSeekBot(Bot, OpenAICompatibleBot):
             current_tool_calls = {}
             finish_reason = None
             stream_usage = None  # Provider-reported token usage (include_usage)
+            last_data_at = time.time()
 
             for line in response.iter_lines():
                 if not line:
                     continue
 
                 line = line.decode("utf-8")
+                if line.startswith(":"):
+                    if time.time() - last_data_at > STREAM_KEEPALIVE_MAX_SECONDS:
+                        logger.error(
+                            f"[DEEPSEEK] Stream timeout: only keep-alive received for "
+                            f"{STREAM_KEEPALIVE_MAX_SECONDS}s"
+                        )
+                        yield {
+                            "error": True,
+                            "message": f"Stream timeout: only keep-alive received for {STREAM_KEEPALIVE_MAX_SECONDS}s",
+                            "status_code": 504,
+                        }
+                        return
+                    # Empty chunk lets the caller check for cancel while the server is queueing
+                    yield {}
+                    continue
+                last_data_at = time.time()
+
                 if line.startswith("data: "):
                     data_str = line[6:]
                 elif line.startswith("data:"):
@@ -440,6 +496,9 @@ class DeepSeekBot(Bot, OpenAICompatibleBot):
             import traceback
             logger.error(traceback.format_exc())
             yield {"error": True, "message": str(e), "status_code": 500}
+        finally:
+            if response is not None:
+                response.close()
 
     # -------------------- sync --------------------
 

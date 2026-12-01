@@ -10,6 +10,18 @@ from agent.tools.base_tool import BaseTool
 from agent.tools.utils.credentials import DENIED_MESSAGE, is_credential_path
 
 
+def _split_lines(content: str) -> list:
+    """Split into lines, dropping the empty element after a trailing newline.
+
+    Without this a file ending in "\n" reports one line too many and includes a
+    phantom blank line at the end. Matches the read tool's split_lines helper.
+    """
+    lines = content.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
 class MemoryGetTool(BaseTool):
     """Tool for reading memory file contents"""
     
@@ -79,14 +91,26 @@ class MemoryGetTool(BaseTool):
         
         if not path:
             return ToolResult.fail("Error: path parameter is required")
+        if num_lines is not None and num_lines <= 0:
+            return ToolResult.fail(f"Error: num_lines must be a positive number of lines (got {num_lines})")
         
         try:
             workspace_dir = self.memory_manager.config.get_workspace()
             
             # Auto-prepend memory/ if not present and not absolute path
-            # Exceptions: MEMORY.md in root, knowledge/ files at workspace root
-            if not path.startswith('memory/') and not path.startswith('knowledge/') and not path.startswith('/') and path != 'MEMORY.md':
-                path = f'memory/{path}'
+            # Exceptions: MEMORY.md in root, knowledge/ files at workspace root.
+            # On Windows the model may send 'memory\\x.md' or 'C:\\...';
+            # ntpath.isabs('/x') is False, so a leading '/' is checked too.
+            norm_path = path.replace('\\', '/')
+            if (
+                not norm_path.startswith('memory/')
+                and not norm_path.startswith('knowledge/')
+                and not norm_path.startswith('/')
+                and not os.path.isabs(path)
+                and norm_path != 'MEMORY.md'
+            ):
+                norm_path = f'memory/{norm_path}'
+            path = norm_path
             
             # Roots this path may legitimately resolve under. A "knowledge/"
             # path goes through state_dir, which sends an Agent with no private
@@ -122,9 +146,14 @@ class MemoryGetTool(BaseTool):
 
             if not file_path.exists():
                 return ToolResult.fail(f"Error: File not found: {path}")
+
+            if not file_path.is_file():
+                return ToolResult.fail(f"Error: {path} is not a regular file")
             
-            content = file_path.read_text(encoding='utf-8')
-            lines = content.split('\n')
+            # utf-8-sig: match the read tool so a Windows BOM is not part
+            # of the first line and does not hide a leading heading marker.
+            content = file_path.read_text(encoding='utf-8-sig')
+            lines = _split_lines(content)
             
             # Handle line range
             if start_line < 1:
@@ -143,10 +172,14 @@ class MemoryGetTool(BaseTool):
             # Add metadata
             total_lines = len(lines)
             shown_lines = len(selected_lines)
-            
+            if shown_lines:
+                line_span = f"{start_line}-{start_line + shown_lines - 1}"
+            else:
+                line_span = "none"
+
             output = [
                 f"File: {path}",
-                f"Lines: {start_line}-{start_line + shown_lines - 1} (total: {total_lines})",
+                f"Lines: {line_span} (total: {total_lines})",
                 "",
                 result
             ]

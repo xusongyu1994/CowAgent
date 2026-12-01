@@ -9,13 +9,17 @@ class because the frontend asks for the whole page state in one request.
 """
 
 from collections import OrderedDict
-from typing import List
+from typing import Any, Dict, List, Optional
 import json
 import os
 
+import requests
 import web
 
 from channel.web.core._common import (
+    _config_write_guard,
+    _is_loopback_request,
+    _is_password_enabled,
     _read_config_file_for_write,
     _require_auth,
     _write_config_file_for_write,
@@ -25,15 +29,283 @@ from channel.web.core.providers import (
     is_real_key,
     legacy_custom_in_use,
     mask_key,
+    provider_model_names,
 )
 from common import const
 from common.log import logger
 from config import (
+    CONFIG_TO_ENV,
     conf,
     get_data_root,
     sync_image_generation_custom_provider_env,
 )
 from models import model_catalog
+from models.cowagent_provider import resolve_cowagent_credentials
+
+
+class ModelDiscoveryError(Exception):
+    """A provider discovery request could not produce a usable model list."""
+
+
+# Names that are never useful in the catalog: moderation/rerank endpoints, and
+# realtime/session models that cannot be used as a chat or tool model here.
+_SKIP_NAME_WORDS = ("moderation", "rerank", "realtime")
+
+# LinkAI (and similar aggregators) send a comma-separated model_type. Mapped
+# onto the catalog tags the console already understands.
+_TYPE_TO_CAPS = {
+    "LLM": ["text"],
+    "REASONER": ["text"],
+    "VISION": ["text", "vision"],
+    "IMAGEN": ["image"],
+    "IMAGE": ["image"],
+    "VIDEO": ["video"],
+    "TTS": ["tts"],
+    "ASR": ["asr"],
+    "EMBEDDING": ["embedding"],
+    "VOICE_CLONE": ["tts"],
+}
+
+
+def _models_endpoint(provider_id: str, api_base: str) -> str:
+    base = (api_base or "").strip().rstrip("/")
+    if not base:
+        raise ModelDiscoveryError("provider has no API base URL")
+    if not base.startswith(("http://", "https://")):
+        raise ModelDiscoveryError("API base must be an http(s) URL")
+    if provider_id == "gemini" and not base.endswith("/v1beta"):
+        if not base.endswith("/v1"):
+            base += "/v1beta"
+    # LinkAI's configured host is the origin (no /v1); the list lives under /v1.
+    if provider_id == "linkai" and not base.endswith(("/v1", "/models")):
+        base += "/v1"
+    if provider_id == "minimax" and not base.endswith(("/v1", "/models")):
+        base += "/v1"
+    if base.endswith("/models"):
+        return base
+    return base + "/models"
+
+
+def _strip_provider_model_name(value) -> str:
+    name = str(value or "").strip()
+    if name.startswith("models/"):
+        name = name[len("models/"):]
+    return name
+
+
+def _same_base(a: str, b: str) -> bool:
+    return (a or "").strip().rstrip("/") == (b or "").strip().rstrip("/")
+
+
+def _should_skip_name(name: str) -> bool:
+    lowered = name.lower()
+    return any(word in lowered for word in _SKIP_NAME_WORDS)
+
+
+def _positive_int(value) -> Optional[int]:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
+def _budget_from_row(row: Dict[str, Any]) -> tuple:
+    """Read a context window / max-output pair from whatever the vendor sent."""
+    context_window = (
+        _positive_int(row.get("context_window"))
+        or _positive_int(row.get("max_input_tokens"))
+        or _positive_int(row.get("inputTokenLimit"))
+        or _positive_int(row.get("input_token_limit"))
+    )
+    max_output = (
+        _positive_int(row.get("max_output_tokens"))
+        or _positive_int(row.get("outputTokenLimit"))
+        or _positive_int(row.get("output_token_limit"))
+        or _positive_int(row.get("max_tokens"))
+    )
+    return context_window, max_output
+
+
+def _capabilities_from_model_type(value) -> List[str]:
+    if not isinstance(value, str) or not value.strip():
+        return []
+    caps: List[str] = []
+    seen = set()
+    for part in value.split(","):
+        for cap in _TYPE_TO_CAPS.get(part.strip().upper(), ()):
+            if cap not in seen:
+                seen.add(cap)
+                caps.append(cap)
+    return caps
+
+
+def _as_str_list(value) -> List[str]:
+    if not isinstance(value, list):
+        return []
+    return [str(item).lower() for item in value if item]
+
+
+def _capabilities_from_modalities(row: Dict[str, Any]) -> List[str]:
+    """Map OpenAI-style input/output modality lists onto catalog tags."""
+    inp = _as_str_list(row.get("input_modalities") or row.get("inputModalities"))
+    out = _as_str_list(row.get("output_modalities") or row.get("outputModalities"))
+    if not inp and not out:
+        return []
+    caps: List[str] = []
+    if "text" in inp or "text" in out:
+        caps.append("text")
+    if "image" in inp and "vision" not in caps:
+        caps.append("vision")
+    if "image" in out:
+        caps.append("image")
+    # "video" tags video generation, like "image" does for images.
+    if "video" in out:
+        caps.append("video")
+    if "audio" in inp:
+        caps.append("asr")
+    if "audio" in out:
+        caps.append("tts")
+    return caps
+
+
+def _discovered_capabilities(name: str, row: Optional[Dict[str, Any]] = None) -> List[str]:
+    """Tag a discovered model. Structured fields win; the name is the fallback.
+
+    The user can still edit the tags in the catalog after a discover pass.
+    """
+    if isinstance(row, dict):
+        typed = _capabilities_from_model_type(row.get("model_type") or row.get("modelType"))
+        if typed:
+            return typed
+        from_mod = _capabilities_from_modalities(row)
+        if from_mod:
+            return from_mod
+        methods = row.get("supportedGenerationMethods") or []
+        if isinstance(methods, list) and any(
+            str(method).lower().startswith("embed") for method in methods
+        ):
+            return ["embedding"]
+
+    lowered = name.lower()
+    if "embed" in lowered:
+        return ["embedding"]
+    if any(word in lowered for word in ("tts", "cosyvoice", "voiceclone", "voicedesign")):
+        return ["tts"]
+    if "speech" in lowered and "asr" not in lowered:
+        return ["tts"]
+    if any(word in lowered for word in ("whisper", "transcribe", "asr", "paraformer", "livetranslate")):
+        return ["asr"]
+    if any(word in lowered for word in ("video", "veo", "sora", "kling", "seedance")):
+        return ["video"]
+    if any(word in lowered for word in ("dall-e", "imagen", "seedream", "flux", "midjourney", "cogview")):
+        return ["image"]
+    if "image" in lowered and "imagine" not in lowered:
+        return ["image"]
+    if "-vl" in lowered or "vl-" in lowered or "vision" in lowered:
+        return ["text", "vision"]
+    return ["text"]
+
+
+def _row_to_catalog_entry(name: str, row: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    entry: Dict[str, Any] = {
+        "name": name,
+        "capabilities": _discovered_capabilities(name, row),
+    }
+    if isinstance(row, dict):
+        context_window, max_output = _budget_from_row(row)
+        if context_window:
+            entry["context_window"] = context_window
+        if max_output:
+            entry["max_output_tokens"] = max_output
+    return entry
+
+
+def _discover_models(provider_id: str, api_key: str, api_base: str) -> List[Dict[str, Any]]:
+    """Fetch and normalize a provider's model list.
+
+    Supports OpenAI-compatible ``/models`` endpoints, Anthropic's ``/models``
+    header contract, and Gemini's query-key response shape. Each row is tagged
+    from structured fields when the vendor sends them, otherwise from the name.
+    Upstream failures become ModelDiscoveryError so the HTTP handler can return
+    a normal JSON error instead of a traceback.
+    """
+    url = _models_endpoint(provider_id, api_base)
+    headers = {}
+    params = None
+    if provider_id == "claudeAPI":
+        headers = {
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+        }
+    elif provider_id == "gemini":
+        params = {"key": api_key}
+    elif api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    try:
+        response = requests.get(url, headers=headers, params=params, timeout=10)
+    except requests.RequestException as exc:
+        detail = str(exc).replace(api_key, "***") if api_key else str(exc)
+        raise ModelDiscoveryError(f"provider request failed: {detail}") from exc
+
+    if response.status_code != 200:
+        detail = ""
+        try:
+            payload = response.json()
+            if isinstance(payload, dict):
+                err = payload.get("error") or payload.get("message") or payload
+                if isinstance(err, dict):
+                    detail = str(err.get("message") or err.get("detail") or "")
+                else:
+                    detail = str(err)
+        except Exception:
+            detail = str(getattr(response, "text", "") or "")
+        detail = detail.replace(api_key, "***") if api_key else detail
+        detail = detail[:300]
+        suffix = f": {detail}" if detail else ""
+        raise ModelDiscoveryError(f"provider returned HTTP {response.status_code}{suffix}")
+
+    try:
+        payload = response.json()
+    except Exception as exc:
+        raise ModelDiscoveryError("provider returned invalid JSON") from exc
+
+    rows = []
+    if isinstance(payload, dict):
+        rows = payload.get("data") or payload.get("models") or payload.get("result") or []
+    elif isinstance(payload, list):
+        rows = payload
+    if not isinstance(rows, list):
+        raise ModelDiscoveryError("provider response did not contain a model list")
+
+    models: List[Dict[str, Any]] = []
+    seen = set()
+    for row in rows:
+        extra = None
+        if isinstance(row, str):
+            name = row
+        elif isinstance(row, dict):
+            name = row.get("id") or row.get("name") or row.get("model") or ""
+            extra = row
+        else:
+            continue
+        name = _strip_provider_model_name(name)
+        if not name or name in seen or _should_skip_name(name):
+            continue
+        # A judge-only model (LinkAI types Jev as JUDGE) has no chat/tool
+        # endpoint; structured type wins, the name would otherwise look like text.
+        if isinstance(extra, dict):
+            typed = {p.strip().upper() for p in str(extra.get("model_type") or extra.get("modelType") or "").split(",") if p.strip()}
+            if typed & {"JUDGE"} and not typed & {"LLM", "REASONER", "VISION"}:
+                continue
+        seen.add(name)
+        models.append(_row_to_catalog_entry(name, extra))
+        if len(models) >= 1000:
+            break
+    if not models:
+        raise ModelDiscoveryError("provider returned an empty model list")
+    return models
 
 
 class ModelsHandler:
@@ -54,13 +326,18 @@ class ModelsHandler:
     """
 
     # Capability -> provider ids drawn from PROVIDER_MODELS.
-    _ASR_PROVIDERS = ["openai", "dashscope", "zhipu", "linkai"]
+    # Order doubles as the auto-pick order (mirrors Bridge._auto_pick_*).
+    _ASR_PROVIDERS = ["deepseek", "openai", "dashscope", "zhipu", "mimo", "cowagent", "linkai"]
     # Web-console white-list. Other vendors stay usable via direct config.
-    _TTS_PROVIDERS = ["openai", "minimax", "dashscope", "mimo", "linkai"]
+    _TTS_PROVIDERS = ["deepseek", "openai", "minimax", "dashscope", "mimo", "cowagent", "linkai"]
 
     # TTS engine catalog (speech models, not voice timbres). Entries are
     # either a bare code or {value, hint?} when a friendly label helps.
     _TTS_PROVIDER_MODELS = {
+        # DeepSeek's TTS endpoint takes no model id.
+        "deepseek": [
+            {"value": "", "hint": "默认"},
+        ],
         "openai":    ["tts-1", "tts-1-hd", "gpt-4o-mini-tts"],
         "minimax": [
             {"value": "speech-2.8-hd",    "hint": "情绪渲染融合语气词,自然听感"},
@@ -75,6 +352,9 @@ class ModelsHandler:
         "mimo": [
             {"value": "mimo-v2.5-tts", "hint": "预置音色 · 支持唱歌模式"},
         ],
+        "cowagent": [
+            {"value": "seed-tts-2.0", "hint": "豆包语音 · 中英文音色"},
+        ],
         # Aggregating gateway: a single endpoint multiplexes several
         # underlying TTS engines, selected via the `model` field.
         # Each engine exposes its own voice catalog (see _TTS_PROVIDER_VOICES).
@@ -82,6 +362,7 @@ class ModelsHandler:
             {"value": "tts-1",  "hint": "OpenAI · 多语种通用"},
             {"value": "doubao", "hint": "字节豆包 · 中文音色丰富"},
             {"value": "baidu",  "hint": "百度 · 中文主播音色"},
+            {"value": "deepseek-tts", "hint": "DeepSeek"},
         ],
     }
 
@@ -89,6 +370,10 @@ class ModelsHandler:
     # runtime default (mirrors DEFAULT_ASR_MODEL in voice/*). Users can still
     # pick "custom" in the UI to send any other model id.
     _ASR_PROVIDER_MODELS = {
+        # DeepSeek's ASR endpoint takes no model id.
+        "deepseek": [
+            {"value": "", "hint": "默认"},
+        ],
         "openai": [
             {"value": "gpt-4o-mini-transcribe", "hint": "默认 · 速度快"},
             {"value": "gpt-4o-transcribe",      "hint": "更高准确率"},
@@ -100,11 +385,20 @@ class ModelsHandler:
         "zhipu": [
             {"value": "glm-asr-2512", "hint": "智谱语音识别"},
         ],
+        "mimo": [
+            {"value": "mimo-v2.5-asr", "hint": "中英文 · 支持方言"},
+        ],
+        "cowagent": [
+            {"value": "", "hint": "默认"},
+            {"value": "deepseek-asr", "hint": "DeepSeek"},
+            {"value": "seed-asr", "hint": "豆包语音识别 · 中英文"},
+        ],
         # LinkAI gateway routes ASR by `model` (see
         # https://docs.link-ai.tech/platform/api/voice-recognition). An empty
         # value means "let the gateway pick its default engine".
         "linkai": [
             {"value": "", "hint": "默认"},
+            {"value": "deepseek-asr", "hint": "DeepSeek"},
             {"value": "doubao", "hint": "火山豆包"},
             {"value": "whisper-1", "hint": "OpenAI Whisper"},
             {"value": "baidu", "hint": "百度"},
@@ -116,6 +410,10 @@ class ModelsHandler:
     # helps recognition. We keep `value` as the raw API code so power
     # users can cross-reference config.json.
     _TTS_PROVIDER_VOICES = {
+        "deepseek": [
+            {"value": "stella", "hint": "海星 · 女声"},
+            {"value": "tide",   "hint": "暗潮 · 男声"},
+        ],
         "openai":    [
             "alloy", "echo", "fable", "onyx", "nova", "shimmer",
             "ash", "ballad", "coral", "sage", "verse",
@@ -232,6 +530,17 @@ class ModelsHandler:
             {"value": "Milo",  "hint": "英文 · 男声 · Milo"},
             {"value": "Dean",  "hint": "英文 · 男声 · Dean"},
         ],
+        # seed-tts-2.0 voices; the first one is the default.
+        "cowagent": [
+            {"value": "zh_female_vv_uranus_bigtts",     "hint": "中文 · 女声 · Vivi"},
+            {"value": "zh_female_xiaohe_uranus_bigtts", "hint": "中文 · 女声 · 小何"},
+            {"value": "zh_male_m191_uranus_bigtts",     "hint": "中文 · 男声 · 云舟"},
+            {"value": "zh_male_taocheng_uranus_bigtts", "hint": "中文 · 男声 · 小天"},
+            {"value": "zh_male_liufei_uranus_bigtts",   "hint": "中文 · 男声 · 刘飞"},
+            {"value": "en_male_tim_uranus_bigtts",      "hint": "英文 · 男声 · Tim"},
+            {"value": "en_female_dacey_uranus_bigtts",  "hint": "英文 · 女声 · Dacey"},
+            {"value": "en_female_stokie_uranus_bigtts", "hint": "英文 · 女声 · Stokie"},
+        ],
         # Aggregating gateway: voices are scoped per engine model. The
         # frontend picks the correct list based on the selected model so
         # users don't see incompatible timbres for the active engine.
@@ -330,9 +639,13 @@ class ModelsHandler:
                 {"value": "baidu_4254", "hint": "度小清 · 广告女声"},
                 {"value": "baidu_4278", "hint": "度小贝 · 知识女主播"},
             ],
+            "deepseek-tts": [
+                {"value": "stella", "hint": "海星 · 女声"},
+                {"value": "tide",   "hint": "暗潮 · 男声"},
+            ],
         },
     }
-    _EMBEDDING_PROVIDERS = ["openai", "dashscope", "doubao", "zhipu", "linkai", "custom"]
+    _EMBEDDING_PROVIDERS = ["openai", "dashscope", "doubao", "zhipu", "cowagent", "linkai", "custom"]
 
     # Embedding model catalog per provider. Mirrors the default_model in
     # agent/memory/embedding/provider.py::EMBEDDING_VENDORS.
@@ -343,6 +656,7 @@ class ModelsHandler:
         "dashscope": ["text-embedding-v4"],
         "doubao":    ["doubao-embedding-vision-251215"],
         "zhipu":     ["embedding-3"],
+        "cowagent":  ["text-embedding-3-small"],
         "linkai":    ["text-embedding-3-small"],
         "custom":    [],
     }
@@ -379,8 +693,8 @@ class ModelsHandler:
         # claude-sonnet-5 stays first here (unlike the chat lists): the first
         # entry is the auto-picked vision model, and image understanding does
         # not justify the Opus price.
-        "claudeAPI": [const.CLAUDE_SONNET_5, const.CLAUDE_OPUS_5_5, const.CLAUDE_OPUS_5, const.CLAUDE_FABLE_5_1, const.CLAUDE_FABLE_5, const.CLAUDE_4_8_OPUS, const.CLAUDE_4_7_OPUS, const.CLAUDE_4_6_SONNET, const.CLAUDE_4_6_OPUS],
-        "gemini":    [const.GEMINI_38_FLASH, const.GEMINI_37_FLASH, const.GEMINI_36_FLASH, const.GEMINI_35_FLASH, const.GEMINI_31_FLASH_LITE_PRE, const.GEMINI_31_PRO_PRE, const.GEMINI_3_FLASH_PRE],
+        "claudeAPI": [const.CLAUDE_SONNET_5, const.CLAUDE_OPUS_5_5, const.CLAUDE_SONNET_5_5, const.CLAUDE_HAIKU_5_5, const.CLAUDE_OPUS_5, const.CLAUDE_FABLE_5_1, const.CLAUDE_FABLE_5, const.CLAUDE_4_8_OPUS, const.CLAUDE_4_7_OPUS, const.CLAUDE_4_6_SONNET, const.CLAUDE_4_6_OPUS],
+        "gemini":    [const.GEMINI_4_NEON, const.GEMINI_4_CARBON, const.GEMINI_4_HYDROGEN, const.GEMINI_4_ARGON, const.GEMINI_38_FLASH, const.GEMINI_37_FLASH, const.GEMINI_36_FLASH, const.GEMINI_35_FLASH, const.GEMINI_31_FLASH_LITE_PRE, const.GEMINI_31_PRO_PRE, const.GEMINI_3_FLASH_PRE],
         "qianfan":   [const.ERNIE_45_TURBO_VL],
         # glm-5.3-flash is natively multimodal and dispatched as-is; the
         # text-only chat models (glm-5.2, glm-5-turbo, etc.) fall back to the
@@ -389,13 +703,37 @@ class ModelsHandler:
         "zhipu":     [const.GLM_5_3_FLASH, const.GLM_5V_TURBO],
         # MiniMax-M3 natively accepts text, image, and video input. The M2.x
         # chat family remains text-only and is not offered for vision.
-        "minimax":   [const.MINIMAX_M3],
-        # MiMo 原生全模态模型：v2.5-pro / v2.5 支持图像/音频/视频输入
-        "mimo":      [const.MIMO_V2_5_PRO, const.MIMO_V2_5],
+        "minimax":   [const.MINIMAX_M3_1_FLASH, const.MINIMAX_M3],
+        # MiMo 原生全模态模型：v2.6-pro / v2.6-flash 支持图像/音频/视频输入
+        "mimo":      [const.MIMO_V2_6_PRO, const.MIMO_V2_6_FLASH],
+        # Multimodal models of the CowAgent API; the first is the auto pick.
+        "cowagent":  [
+            "deepseek-v4.1-flash",
+            "MiniMax-M3.1-Flash",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6.1-terra",
+            "gpt-6.1-sol",
+            "gpt-6-luna",
+            "gpt-6-astra",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+            "claude-fable-5-1",
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-4-hydrogen",
+            "gemini-4-argon",
+            "glm-5.3-flash",
+            "qwen3.8-flash",
+            "qwen3.8-max",
+            "qwen3.6-plus",
+            "doubao-seed-2-1-turbo",
+        ],
         # LinkAI proxies the underlying vendor; surface a curated set of
-        # multimodal models. Order: gpt-4.1-mini → gpt-5.4-mini as the
-        # cross-vendor baselines, then each vendor's recommended default.
+        # multimodal models. The first entry is the auto-picked vision model,
+        # then the cross-vendor baselines and each vendor's recommended default.
         "linkai":    [
+            const.DEEPSEEK_FLASH,
             const.GPT_41_MINI,
             const.GPT_54_MINI,
             const.QWEN38_FLASH,
@@ -427,7 +765,7 @@ class ModelsHandler:
     # The skill itself maps either form to the real vendor endpoint, so the
     # hint is purely cosmetic.
     _IMAGE_PROVIDER_MODELS = {
-        "openai":    ["gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2", "gpt-image-1"],
+        "openai":    ["gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst", "gpt-image-2", "gpt-image-1"],
         "gemini": [
             {"value": "gemini-3.1-flash-image-preview", "hint": "Nano Banana 2"},
             {"value": "gemini-3-pro-image-preview",     "hint": "Nano Banana Pro"},
@@ -436,9 +774,23 @@ class ModelsHandler:
         "doubao":    ["seedream-5.0-lite", "seedream-4.5"],
         "dashscope": ["qwen-image-2.0-pro", "qwen-image-2.0"],
         "minimax":   ["image-01"],
+        "cowagent": [
+            "gpt-image-2.5-flare",
+            "gpt-image-2.5-sunburst",
+            "gpt-image-2.6-flare",
+            "gpt-image-2.6-sunburst",
+            {"value": "gemini-nano-banana-2.1", "hint": "Nano Banana 2.1"},
+            {"value": "gemini-3.1-flash-image", "hint": "Nano Banana 2"},
+            {"value": "gemini-3-pro-image",     "hint": "Nano Banana Pro"},
+            "seedream-5.0-pro",
+            "seedream-5.0-lite",
+        ],
         "linkai": [
             "gpt-image-2.5-flare",
             "gpt-image-2.5-sunburst",
+            "gpt-image-2.6-flare",
+            "gpt-image-2.6-sunburst",
+            {"value": "gemini-nano-banana-2.1", "hint": "Nano Banana 2.1"},
             "gpt-image-2",
             {"value": "gemini-3.1-flash-image-preview", "hint": "Nano Banana 2"},
             {"value": "gemini-3-pro-image-preview",     "hint": "Nano Banana Pro"},
@@ -561,10 +913,14 @@ class ModelsHandler:
             base_field = p.get("api_base_key")
             raw_key = local_config.get(key_field, "") if key_field else ""
             raw_base = local_config.get(base_field, "") if base_field else ""
-            configured = is_real_key(raw_key)
+            if not raw_base and pid == const.COWAGENT:
+                # An unset base follows the UI language; show that site, or saving
+                # the form would pin the default one and break keys from the other.
+                raw_base = resolve_cowagent_credentials()[1]
             overrides = catalog_map.get(pid) or []
             hidden = hidden_map.get(pid) or []
             seed = [] if pid == "custom" else cls._preset_seed(pid)
+            configured = bool(seed) if pid == const.CODEX else is_real_key(raw_key)
             # The editor prefills from the effective list (presets minus
             # removals, plus overrides), so the user always edits the full
             # list — adding one model can no longer wipe the rest.
@@ -580,6 +936,7 @@ class ModelsHandler:
                 "api_base": raw_base or (p.get("api_base_default") or ""),
                 "api_base_default": p.get("api_base_default") or "",
                 "api_base_placeholder": p.get("api_base_placeholder") or "",
+                "api_base_presets": p.get("api_base_presets") or [],
                 # Raw stored overlay (overrides + tombstones), so the editor can
                 # tell what the user actually changed from the presets.
                 "catalog": overrides,
@@ -590,7 +947,7 @@ class ModelsHandler:
                 # The full effective list the editor loads as its rows.
                 "effective": effective,
                 "models": [e["name"] for e in effective] if effective
-                          else list(p.get("models") or []),
+                          else list(p["models"]),
             })
 
         def _sort_key(it):
@@ -721,11 +1078,7 @@ class ModelsHandler:
         model lists, so a vendor without a catalog still offers its presets
         while a catalogued one offers its catalog instead.
         """
-        out = {}
-        for pid, meta in PROVIDER_MODELS.items():
-            models = (meta or {}).get("models")
-            out[pid] = list(models) if isinstance(models, (list, tuple)) else []
-        return out
+        return {pid: list(provider_model_names(pid)) for pid in PROVIDER_MODELS}
 
     @classmethod
     def _chat_fallback_capability(cls, local_config: dict) -> dict:
@@ -806,8 +1159,21 @@ class ModelsHandler:
         ("qianfan",   "qianfan_api_key",   const.ERNIE_45_TURBO_VL),
         ("zhipu",     "zhipu_ai_api_key",  const.GLM_5V_TURBO),
         ("minimax",   "minimax_api_key",   const.MINIMAX_M3),
-        ("mimo",      "mimo_api_key",      const.MIMO_V2_5_PRO),
+        ("mimo",      "mimo_api_key",      const.MIMO_V2_6_PRO),
     ]
+
+    @staticmethod
+    def _linkai_model_sees_images(model: str) -> bool:
+        """Same verdict the vision tool reaches for a main model served by LinkAI."""
+        try:
+            from models.linkai.link_ai_bot import LinkAIBot
+            verdict = LinkAIBot.model_supports_vision(model)
+            if verdict is not None:
+                return bool(verdict)
+            from agent.tools.vision.vision import Vision
+            return Vision.model_name_suggests_vision(model)
+        except Exception:
+            return False
 
     @classmethod
     def _predict_vision_auto(cls, local_config: dict) -> dict:
@@ -844,11 +1210,12 @@ class ModelsHandler:
             fallback = allowed[0] if allowed else model_default
             return {"provider": pid, "model": fallback}
 
-        # 1. use_linkai → suppress the hint entirely. LinkAI is a proxy and
-        #    we don't observe which underlying model it picks; surfacing
-        #    "LinkAI" with no model would not tell the user anything useful.
+        # 1. use_linkai → a main model that sees images gets them directly;
+        #    otherwise LinkAI's default vision model reads them.
         if use_linkai_flag and linkai_configured:
-            return {"provider": "", "model": ""}
+            if main_model and cls._linkai_model_sees_images(main_model):
+                return {"provider": "linkai", "model": main_model}
+            return {"provider": "linkai", "model": cls._VISION_PROVIDER_MODELS["linkai"][0]}
 
         # 2. Main bot — only when it natively supports vision. We approximate
         #    "natively supports" by membership in _VISION_PROVIDER_MODELS,
@@ -869,9 +1236,13 @@ class ModelsHandler:
         if is_real_key(local_config.get("open_ai_api_key", "")):
             return {"provider": "openai", "model": const.GPT_55}
 
-        # 5. LinkAI as last resort (only reached when use_linkai is off)
+        # 5. CowAgent with its own default vision model
+        if is_real_key(local_config.get("cowagent_api_key", "")):
+            return {"provider": "cowagent", "model": cls._VISION_PROVIDER_MODELS["cowagent"][0]}
+
+        # 6. LinkAI as last resort (only reached when use_linkai is off)
         if linkai_configured:
-            return {"provider": "linkai", "model": const.GPT_41_MINI}
+            return {"provider": "linkai", "model": cls._VISION_PROVIDER_MODELS["linkai"][0]}
 
         return {"provider": "", "model": ""}
 
@@ -1065,6 +1436,7 @@ class ModelsHandler:
         ("doubao",    "seedream-5.0-lite"),
         ("dashscope", "qwen-image-2.0"),
         ("minimax",   "image-01"),
+        ("cowagent",  "gpt-image-2.5-flare"),
         ("linkai",    "gpt-image-2.5-flare"),
     ]
 
@@ -1163,23 +1535,35 @@ class ModelsHandler:
 
     # Canonical search provider order. Mirrors PROVIDER_ORDER in
     # agent/tools/web_search/web_search.py — keep them in sync.
-    _SEARCH_PROVIDERS = ("bocha", "qianfan", "zhipu", "linkai", "anysearch", "serply", "tavily", "searxng", "keenable")
+    _SEARCH_PROVIDERS = ("deepseek", "bocha", "qianfan", "zhipu", "cowagent", "linkai", "anysearch", "serply", "tavily", "outcrawl", "firecrawl", "context", "specstream", "olostep", "searchapi", "searxng", "keenable", "serpapi")
 
     _SEARCH_PROVIDER_LABELS = {
         "bocha":   {"zh": "博查", "en": "Bocha"},
         "zhipu":   {"zh": "智谱", "en": "GLM"},
         "qianfan": {"zh": "百度", "en": "ERNIE"},
+        "cowagent": {"zh": "CowAgent", "en": "CowAgent"},
         "linkai":  {"zh": "LinkAI", "en": "LinkAI"},
+        "deepseek": {"zh": "DeepSeek", "en": "DeepSeek"},
         "anysearch": {"zh": "AnySearch", "en": "AnySearch"},
         "serply":  {"zh": "Serply", "en": "Serply"},
         "tavily":  {"zh": "Tavily", "en": "Tavily"},
+        "outcrawl": {"zh": "Outcrawl", "en": "Outcrawl"},
+        "firecrawl": {"zh": "Firecrawl", "en": "Firecrawl"},
+        "context": {"zh": "Context.dev", "en": "Context.dev"},
+        "specstream": {"zh": "SpecStream", "en": "SpecStream"},
+        "olostep": {"zh": "Olostep", "en": "Olostep"},
+        "searchapi": {"zh": "SearchApi", "en": "SearchApi"},
         "searxng": {"zh": "SearXNG", "en": "SearXNG"},
         "keenable": {"zh": "Keenable", "en": "Keenable"},
+        "serpapi": {"zh": "SerpApi", "en": "SerpApi"},
     }
 
     @classmethod
     def _search_provider_key(cls, provider: str, local_config: dict) -> str:
         """Resolve the (raw) key for a given search provider."""
+        if provider == "serpapi":
+            from agent.tools.utils.serpapi import api_key
+            return api_key(local_config)
         if provider == "bocha":
             tools_cfg = local_config.get("tools") or {}
             block = tools_cfg.get("web_search") or {} if isinstance(tools_cfg, dict) else {}
@@ -1188,8 +1572,12 @@ class ModelsHandler:
             return local_config.get("zhipu_ai_api_key") or os.environ.get("ZHIPUAI_API_KEY", "")
         if provider == "qianfan":
             return local_config.get("qianfan_api_key") or os.environ.get("QIANFAN_API_KEY", "")
+        if provider == "cowagent":
+            return local_config.get("cowagent_api_key") or os.environ.get("COWAGENT_API_KEY", "")
         if provider == "linkai":
             return local_config.get("linkai_api_key") or os.environ.get("LINKAI_API_KEY", "")
+        if provider == "deepseek":
+            return local_config.get("deepseek_api_key") or os.environ.get("DEEPSEEK_API_KEY", "")
         if provider == "anysearch":
             tools_cfg = local_config.get("tools") or {}
             block = tools_cfg.get("web_search") or {} if isinstance(tools_cfg, dict) else {}
@@ -1205,6 +1593,37 @@ class ModelsHandler:
             block = tools_cfg.get("web_search") or {} if isinstance(tools_cfg, dict) else {}
             return (block.get("tavily_api_key") if isinstance(block, dict) else "") or os.environ.get(
                 "TAVILY_API_KEY", "")
+        if provider == "outcrawl":
+            tools_cfg = local_config.get("tools") or {}
+            block = tools_cfg.get("web_search") or {} if isinstance(tools_cfg, dict) else {}
+            return (block.get("outcrawl_api_key") if isinstance(block, dict) else "") or os.environ.get(
+                "OUTCRAWL_API_KEY", "")
+        if provider == "firecrawl":
+            tools_cfg = local_config.get("tools") or {}
+            block = tools_cfg.get("web_search") or {} if isinstance(tools_cfg, dict) else {}
+            return (block.get("firecrawl_api_key") if isinstance(block, dict) else "") or os.environ.get(
+                "FIRECRAWL_API_KEY", "")
+        if provider == "context":
+            tools_cfg = local_config.get("tools") or {}
+            block = tools_cfg.get("web_search") or {} if isinstance(tools_cfg, dict) else {}
+            value = block.get("context_api_key") if isinstance(block, dict) else ""
+            key = value.strip() if isinstance(value, str) else ""
+            return key or os.environ.get("CONTEXT_DEV_API_KEY", "").strip()
+        if provider == "specstream":
+            tools_cfg = local_config.get("tools") or {}
+            block = tools_cfg.get("web_search") or {} if isinstance(tools_cfg, dict) else {}
+            return (block.get("specstream_api_key") if isinstance(block, dict) else "") or os.environ.get(
+                "SPECSTREAM_API_KEY", "")
+        if provider == "olostep":
+            tools_cfg = local_config.get("tools") or {}
+            block = tools_cfg.get("web_search") or {} if isinstance(tools_cfg, dict) else {}
+            return (block.get("olostep_api_key") if isinstance(block, dict) else "") or os.environ.get(
+                "OLOSTEP_API_KEY", "")
+        if provider == "searchapi":
+            tools_cfg = local_config.get("tools") or {}
+            block = tools_cfg.get("web_search") or {} if isinstance(tools_cfg, dict) else {}
+            return (block.get("searchapi_api_key") if isinstance(block, dict) else "") or os.environ.get(
+                "SEARCHAPI_API_KEY", "")
         if provider == "keenable":
             tools_cfg = local_config.get("tools") or {}
             block = tools_cfg.get("web_search") or {} if isinstance(tools_cfg, dict) else {}
@@ -1216,16 +1635,19 @@ class ModelsHandler:
     @classmethod
     def _search_capability(cls, local_config: dict) -> dict:
         """Search is editable: pick auto (default) or pin a specific backend.
-        Providers reuse model-vendor keys (zhipu/qianfan/linkai) so they show
-        up as configured once the user adds those vendors; bocha keeps its
-        own key under tools.web_search."""
+        Providers reuse model-vendor keys (zhipu/qianfan/linkai/deepseek) so
+        they show up as configured once the user adds those vendors; bocha
+        keeps its own key under tools.web_search."""
         tools_cfg = local_config.get("tools") or {}
         ws_cfg = tools_cfg.get("web_search") or {} if isinstance(tools_cfg, dict) else {}
         if not isinstance(ws_cfg, dict):
             ws_cfg = {}
 
-        anonymous_on = bool(ws_cfg.get("anysearch_anonymous"))
-        keenable_anonymous_on = bool(ws_cfg.get("keenable_anonymous"))
+        from agent.tools.web_search.web_search import anonymous_opt_in, parse_provider_list
+
+        disabled = set(parse_provider_list(ws_cfg.get("disabled_providers")))
+        anonymous_on = anonymous_opt_in(ws_cfg.get("anysearch_anonymous"))
+        keenable_anonymous_on = anonymous_opt_in(ws_cfg.get("keenable_anonymous"))
         searxng_url = (ws_cfg.get("searxng_url") or "").strip() if isinstance(ws_cfg, dict) else ""
         providers = []
         configured_ids = []
@@ -1242,23 +1664,33 @@ class ModelsHandler:
                 ok = bool(searxng_url)
             else:
                 ok = is_real_key(raw_key)
+            is_disabled = ok and pid in disabled
             providers.append({
                 "id": pid,
                 "label": cls._SEARCH_PROVIDER_LABELS.get(pid, pid),
-                "configured": ok,
-                # bocha owns its key under tools.web_search; the other three
-                # piggy-back on a model-vendor credential. Frontend uses
-                # this hint to decide which credential editor to surface.
+                # configured = usable for search; disabled = credential kept
+                # but switched off by the user.
+                "configured": ok and not is_disabled,
+                "disabled": is_disabled,
+                # bocha owns its key under tools.web_search; zhipu/qianfan/
+                # linkai/deepseek piggy-back on a model-vendor credential.
+                # Frontend uses this hint to decide which credential editor
+                # to surface.
                 # Lets the frontend badge "匿名/anonymous" only in anonymous mode.
                 "anonymous": pid in ("anysearch", "keenable") and ok and not raw_key,
-                "needs_dedicated_key": pid in ("bocha", "anysearch", "serply", "tavily", "keenable"),
+                "needs_dedicated_key": pid in ("bocha", "anysearch", "serply", "tavily", "outcrawl", "firecrawl", "context", "specstream", "olostep", "searchapi", "keenable", "serpapi"),
                 "needs_url": pid == "searxng",
                 # SearXNG stores an instance URL (not a secret), so echo it back
                 # verbatim to prefill/edit; other providers mask their key.
                 "url_masked": searxng_url if pid == "searxng" else "",
+                # DeepSeek is edited as base + key in the search card; the
+                # base is a plain URL, echoed back to prefill the field.
+                "api_base": (
+                    local_config.get("deepseek_api_base") or PROVIDER_MODELS["deepseek"].get("api_base_default", "")
+                ) if pid == "deepseek" else "",
                 "api_key_masked": mask_key(raw_key) if raw_key else "",
             })
-            if ok:
+            if ok and not is_disabled:
                 configured_ids.append(pid)
 
         strategy = (ws_cfg.get("strategy") or "auto").strip().lower()
@@ -1344,6 +1776,8 @@ class ModelsHandler:
         "qwen3.7-plus": {"context_window": 1000000},
         "qwen3.7-max": {"context_window": 1000000},
         "qwen3.6-plus": {"context_window": 128000},
+        "kimi-k3.1-pro": {"capabilities": ["text", "vision"], "context_window": 1048576, "max_output_tokens": 131072},
+        "kimi-k3.1-pro-highspeed": {"capabilities": ["text", "vision"], "context_window": 1048576, "max_output_tokens": 131072},
         "kimi-k3": {"capabilities": ["text", "vision"], "context_window": 1048576},
         "kimi-k2.7-code": {"context_window": 262144},
         "kimi-k2.7-code-highspeed": {"context_window": 262144},
@@ -1359,12 +1793,18 @@ class ModelsHandler:
         "ernie-4.5-turbo-128k": {"context_window": 128000, "max_output_tokens": 16000},
         "ernie-4.5-turbo-32k": {"context_window": 32000, "max_output_tokens": 16000},
         "ernie-4.5-turbo-vl": {"capabilities": ["text", "vision"], "context_window": 128000, "max_output_tokens": 16000},
-        "MiniMax-M3": {"capabilities": ["text", "vision", "video"], "context_window": 1000000, "max_output_tokens": 512000},
+        "MiniMax-M3.1-Flash": {
+            "capabilities": ["text", "vision"], "context_window": 1000000, "max_output_tokens": 524288,
+        },
+        "MiniMax-M3": {"capabilities": ["text", "vision"], "context_window": 1000000, "max_output_tokens": 512000},
         "MiniMax-M2.7": {"context_window": 204800, "max_output_tokens": 196608},
         "MiniMax-M2.7-highspeed": {"context_window": 204800, "max_output_tokens": 196608},
         "MiniMax-Text-01": {"context_window": 1000000},
-        "mimo-v2.5-pro": {"context_window": 1000000, "max_output_tokens": 131072},
-        "mimo-v2.5": {"context_window": 1000000, "max_output_tokens": 131072},
+        "mimo-v2.6-pro": {"context_window": 1000000, "max_output_tokens": 131072},
+        "mimo-v2.6-flash": {"context_window": 1000000, "max_output_tokens": 131072},
+        "gpt-6.2-sol": {"context_window": 1050000, "max_output_tokens": 128000},
+        "gpt-6.2-astra": {"context_window": 1050000, "max_output_tokens": 128000},
+        "gpt-6.1-terra": {"capabilities": ["text", "vision"], "context_window": 1050000, "max_output_tokens": 128000},
         "gpt-6.1-sol": {"context_window": 1000000, "max_output_tokens": 128000},
         "gpt-6-luna": {"context_window": 1000000, "max_output_tokens": 128000},
         "gpt-6-sol": {"context_window": 1000000, "max_output_tokens": 128000},
@@ -1381,6 +1821,8 @@ class ModelsHandler:
         "gpt-4.1-mini": {"context_window": 1047576, "max_output_tokens": 32768},
         "gpt-4o": {"context_window": 128000, "max_output_tokens": 16384},
         "claude-opus-5-5": {"context_window": 1000000, "max_output_tokens": 128000},
+        "claude-sonnet-5-5": {"context_window": 1000000, "max_output_tokens": 128000},
+        "claude-haiku-5-5": {"context_window": 1000000, "max_output_tokens": 128000},
         "claude-opus-5": {"context_window": 1000000, "max_output_tokens": 128000},
         "claude-sonnet-5": {"context_window": 1000000, "max_output_tokens": 128000},
         "claude-fable-5": {"context_window": 1000000, "max_output_tokens": 128000},
@@ -1388,6 +1830,10 @@ class ModelsHandler:
         "claude-opus-4-7": {"context_window": 200000, "max_output_tokens": 64000},
         "claude-sonnet-4-6": {"context_window": 200000, "max_output_tokens": 64000},
         "claude-opus-4-6": {"context_window": 200000, "max_output_tokens": 64000},
+        "gemini-4-neon": {"context_window": 1048576, "max_output_tokens": 65536},
+        "gemini-4-carbon": {"context_window": 1048576, "max_output_tokens": 65536},
+        "gemini-4-hydrogen": {"context_window": 1048576, "max_output_tokens": 65536},
+        "gemini-4-argon": {"context_window": 1048576, "max_output_tokens": 65536},
         "gemini-3.7-flash": {"context_window": 1048576, "max_output_tokens": 65536},
         "gemini-3.6-flash": {"context_window": 1048576, "max_output_tokens": 65536},
         "gemini-3.5-flash": {"context_window": 1048576, "max_output_tokens": 65536},
@@ -1402,7 +1848,7 @@ class ModelsHandler:
 
         Membership in the per-capability preset lists IS the type: the chat
         list -> "text", the vision list -> "vision", etc. Tags merge across
-        lists (gpt-4o -> text+vision, mimo-v2.5 -> text+vision+tts), so the
+        lists (gpt-4o -> text+vision, mimo-v2.6-pro -> text+vision), so the
         catalog editor seeds each preset with its real capabilities."""
         merged: "OrderedDict[str, dict]" = OrderedDict()
 
@@ -1413,7 +1859,7 @@ class ModelsHandler:
             if cap not in entry["capabilities"]:
                 entry["capabilities"].append(cap)
 
-        for m in PROVIDER_MODELS.get(pid, {}).get("models") or []:
+        for m in provider_model_names(pid):
             add(m if isinstance(m, str) else m.get("value"), "text")
         tables = (
             ("vision", cls._VISION_PROVIDER_MODELS),
@@ -1499,28 +1945,143 @@ class ModelsHandler:
         try:
             data = json.loads(web.data() or b"{}")
             action = data.get("action") or ""
-            if action == "set_provider":
-                return self._handle_set_provider(data)
-            if action == "delete_provider":
-                return self._handle_delete_provider(data)
-            if action == "set_custom_provider":
-                return self._handle_set_custom_provider(data)
-            if action == "delete_custom_provider":
-                return self._handle_delete_custom_provider(data)
-            if action == "set_active_custom_provider":
-                return self._handle_set_active_custom_provider(data)
-            if action == "set_capability":
-                return self._handle_set_capability(data)
-            if action == "save_catalog":
-                return self._handle_save_catalog(data)
-            if action == "set_voice_reply_mode":
-                return self._handle_set_voice_reply_mode(data)
-            if action == "set_search_credential":
-                return self._handle_set_search_credential(data)
-            return json.dumps({"status": "error", "message": f"unknown action: {action!r}"})
+            if action in ("codex_status", "codex_login", "codex_cancel", "codex_refresh", "codex_logout"):
+                return self._handle_codex_setup(action[len("codex_"):])
+            if action == "discover_models":
+                # Read-only: this probes the provider's /models endpoint with a
+                # 10s timeout and never writes config.json. Holding the save
+                # lock across that request would stall every other console save
+                # behind an unrelated network call.
+                return self._handle_discover_models(data)
+            # ConfigHandler.POST, integrations.save_config_values and the four
+            # channel handlers all hold _settings_save_lock across their
+            # read-modify-write. Every models action rewrites the whole of
+            # config.json, so it must take the same lock: an overlapping save
+            # otherwise writes back the copy it read before the other landed and
+            # silently drops the keys the other one changed -- a provider key,
+            # a channel_type, a nested tool setting. The file stays valid, so
+            # nothing reports an error.
+            with _config_write_guard():
+                return self._dispatch_write_action(action, data)
         except Exception as e:
             logger.error(f"[ModelsHandler] POST failed: {e}")
             return json.dumps({"status": "error", "message": str(e)})
+
+    @staticmethod
+    def _handle_codex_setup(action: str) -> str:
+        from models.codex.web_login import codex_setup
+
+        web.header("Cache-Control", "no-store")
+        content_type = (web.ctx.env.get("CONTENT_TYPE") or "").split(";", 1)[0].strip().lower()
+        if content_type != "application/json":
+            return json.dumps({"status": "error", "message": "Expected application/json."})
+        if not _is_password_enabled() and not _is_loopback_request():
+            return json.dumps({"status": "error", "message_key": "models_codex_requires_password"})
+        return json.dumps({"status": "success", **codex_setup.dispatch(action)})
+
+    def _dispatch_write_action(self, action: str, data: dict) -> str:
+        """The POST actions that persist config (all run under the save lock)."""
+        if action == "set_provider":
+            return self._handle_set_provider(data)
+        if action == "delete_provider":
+            return self._handle_delete_provider(data)
+        if action == "set_custom_provider":
+            return self._handle_set_custom_provider(data)
+        if action == "delete_custom_provider":
+            return self._handle_delete_custom_provider(data)
+        if action == "set_active_custom_provider":
+            return self._handle_set_active_custom_provider(data)
+        if action == "set_capability":
+            return self._handle_set_capability(data)
+        if action == "save_catalog":
+            return self._handle_save_catalog(data)
+        if action == "set_voice_reply_mode":
+            return self._handle_set_voice_reply_mode(data)
+        if action == "set_search_credential":
+            return self._handle_set_search_credential(data)
+        if action == "set_search_provider_enabled":
+            return self._handle_set_search_provider_enabled(data)
+        return json.dumps({"status": "error", "message": f"unknown action: {action!r}"})
+
+    def _handle_discover_models(self, data: dict) -> str:
+        """Probe a provider's model endpoint without persisting credentials."""
+        provider_id = (data.get("provider_id") or "").strip()
+        if provider_id == "chatGPT":
+            provider_id = "openai"
+        requested_key = (data.get("api_key") or "").strip()
+        requested_base = (data.get("api_base") or "").strip()
+
+        local_config = conf()
+        stored_key = ""
+        stored_base = ""
+        effective_id = provider_id or "custom"
+
+        if provider_id.startswith("custom:"):
+            custom_id = provider_id[len("custom:"):]
+            from models.custom_provider import get_custom_providers
+            provider = next(
+                (p for p in get_custom_providers() if p.get("id") == custom_id),
+                None,
+            )
+            if provider is None:
+                return json.dumps({
+                    "status": "error",
+                    "message": f"unknown custom provider: {custom_id}",
+                })
+            stored_key = provider.get("api_key") or ""
+            stored_base = provider.get("api_base") or ""
+            effective_id = "custom"
+        elif provider_id and provider_id != "custom":
+            meta = PROVIDER_MODELS.get(provider_id)
+            if not meta:
+                return json.dumps({
+                    "status": "error",
+                    "message": f"unknown provider: {provider_id}",
+                })
+            key_field = meta.get("api_key_field")
+            base_field = meta.get("api_base_key")
+            stored_key = local_config.get(key_field, "") if key_field else ""
+            stored_base = local_config.get(base_field, "") if base_field else ""
+            # These vendors keep the host in a config key the form does not
+            # expose (so the credential modal stays a key-only dialog).
+            if provider_id == "linkai":
+                stored_base = (local_config.get("linkai_api_base") or "").strip() or stored_base
+            elif provider_id == "minimax":
+                stored_base = (local_config.get("minimax_api_base") or "").strip() or stored_base
+            stored_base = stored_base or meta.get("api_base_default") or ""
+        else:
+            stored_key = local_config.get("custom_api_key", "")
+            stored_base = local_config.get("custom_api_base", "")
+
+        api_base = requested_base or stored_base
+        # A masked value is the UI's "unchanged" sentinel, not a credential. The
+        # stored key is only ever sent to the stored base.
+        if requested_key and "*" not in requested_key:
+            api_key = requested_key
+        elif _same_base(api_base, stored_base) and is_real_key(stored_key):
+            api_key = stored_key
+        else:
+            api_key = ""
+        if not api_key and effective_id != "custom":
+            return json.dumps({"status": "error", "message": "API key is required"})
+        try:
+            models = _discover_models(effective_id, api_key, api_base)
+        except ModelDiscoveryError as exc:
+            return json.dumps({"status": "error", "message": str(exc)})
+        return json.dumps({
+            "status": "success",
+            "provider_id": provider_id,
+            "models": models,
+            "count": len(models),
+        }, ensure_ascii=False)
+
+    @staticmethod
+    def _default_base(provider_id: str, meta: dict) -> str:
+        # CowAgent keeps "" on purpose: it then follows the UI language to
+        # pick its China or global site.
+        if provider_id == "cowagent":
+            return ""
+        return meta.get("api_base_default") or ""
 
     def _handle_set_provider(self, data: dict) -> str:
         provider_id = (data.get("provider_id") or "").strip()
@@ -1538,6 +2099,8 @@ class ModelsHandler:
         # default", whereas a missing key means "no change".
         api_base_present = "api_base" in data
         api_base = (data.get("api_base") or "").strip() if api_base_present else None
+        if api_base_present and not api_base:
+            api_base = self._default_base(provider_id, meta)
 
         applied = {}
         local_config = conf()
@@ -1585,9 +2148,17 @@ class ModelsHandler:
             # in-memory conf() reflects the cleared state without needing a
             # restart. (`in local_config` was too strict: provider keys that
             # were ever set then deleted manually wouldn't get reset.)
-            local_config[field_name] = ""
-            file_cfg[field_name] = ""
+            previous = local_config.get(field_name)
+            # The key goes; the base returns to the vendor's endpoint.
+            value = self._default_base(provider_id, meta) if field_name == meta.get("api_base_key") else ""
+            local_config[field_name] = value
+            file_cfg[field_name] = value
             cleared.append(field_name)
+            # Startup mirrors these keys into os.environ, and readers fall
+            # back to env when config is empty, so drop the mirrored copy too.
+            env_key = CONFIG_TO_ENV.get(field_name)
+            if env_key and previous and os.environ.get(env_key) == previous:
+                os.environ.pop(env_key, None)
 
         self._write_file_config(file_cfg)
         logger.info(f"[ModelsHandler] provider {provider_id} cleared: {cleared}")
@@ -1834,7 +2405,7 @@ class ModelsHandler:
         model = (data.get("model") or "").strip()
 
         if capability == "chat":
-            return self._set_chat(provider_id, model)
+            return self._set_chat(provider_id, model, data.get("reasoning_effort"))
         if capability == "chat_fallback":
             return self._set_chat_fallback(
                 provider_id,
@@ -1940,7 +2511,7 @@ class ModelsHandler:
             "model": model,
         })
 
-    def _set_chat(self, provider_id: str, model: str) -> str:
+    def _set_chat(self, provider_id: str, model: str, reasoning_effort=None) -> str:
         # Accept expanded custom provider ids ("custom:<id>") as well as the
         # built-in vendors, so the chat capability card and the custom
         # providers section behave consistently.
@@ -1955,9 +2526,27 @@ class ModelsHandler:
         elif provider_id and provider_id not in PROVIDER_MODELS:
             return json.dumps({"status": "error", "message": f"unknown provider: {provider_id}"})
 
+        if provider_id == const.CODEX:
+            available = provider_model_names(provider_id)
+            if not available:
+                return json.dumps({"status": "error", "message": "Sign in to Codex from the Models console or run 'cow codex login'."})
+            model = model or available[0]
+
+        if reasoning_effort is not None:
+            from models.reasoning_capabilities import get_reasoning_capability
+            cap = get_reasoning_capability(provider_id, model)
+            if reasoning_effort not in [o["value"] for o in cap.get("options", [])]:
+                return json.dumps({"status": "error", "message": "unsupported reasoning effort"})
         applied = {}
         local_config = conf()
         file_cfg = self._read_file_config()
+        if reasoning_effort is not None:
+            key = f"{provider_id}:{model.lower()}"
+            values = dict(local_config.get("reasoning_effort_by_model") or {})
+            values[key] = reasoning_effort
+            local_config["reasoning_effort_by_model"] = values
+            file_cfg["reasoning_effort_by_model"] = values
+            applied["reasoning_effort_by_model"] = {key: reasoning_effort}
 
         # The runtime prefers the custom provider's model over the global one.
         if model and custom_provider:
@@ -2331,7 +2920,7 @@ class ModelsHandler:
         instead.
         """
         provider = (data.get("provider") or "bocha").strip().lower()
-        if provider not in ("bocha", "anysearch", "serply", "tavily", "searxng", "keenable"):
+        if provider not in ("bocha", "anysearch", "serply", "tavily", "outcrawl", "firecrawl", "context", "specstream", "olostep", "searchapi", "searxng", "keenable", "serpapi"):
             return json.dumps({"status": "error", "message": f"unsupported search provider: {provider!r}"})
 
         if provider in ("anysearch", "keenable"):
@@ -2350,6 +2939,8 @@ class ModelsHandler:
 
             self._set_nested_namespace_value(local_config, "tools", "web_search", anonymous_field, anonymous_on)
             self._set_nested_namespace_value(file_cfg, "tools", "web_search", anonymous_field, anonymous_on)
+            if api_key or anonymous_on:
+                self._set_search_provider_disabled(local_config, file_cfg, provider, False)
 
             self._write_file_config(file_cfg)
             logger.info(
@@ -2362,6 +2953,8 @@ class ModelsHandler:
             file_cfg = self._read_file_config()
             self._set_nested_namespace_value(local_config, "tools", "web_search", "searxng_url", instance_url)
             self._set_nested_namespace_value(file_cfg, "tools", "web_search", "searxng_url", instance_url)
+            if instance_url:
+                self._set_search_provider_disabled(local_config, file_cfg, provider, False)
             self._write_file_config(file_cfg)
             logger.info(f"[ModelsHandler] search credential set: searxng_url={'***' if instance_url else ''}")
             return json.dumps({"status": "success", "provider": provider})
@@ -2372,9 +2965,44 @@ class ModelsHandler:
             file_cfg = self._read_file_config()
             self._set_nested_namespace_value(local_config, "tools", "web_search", key_field, api_key)
             self._set_nested_namespace_value(file_cfg, "tools", "web_search", key_field, api_key)
+            if api_key:
+                self._set_search_provider_disabled(local_config, file_cfg, provider, False)
             self._write_file_config(file_cfg)
             logger.info(f"[ModelsHandler] search credential set: {key_field}={'***' if api_key else ''}")
             return json.dumps({"status": "success", "provider": provider})
+
+    def _handle_set_search_provider_enabled(self, data: dict) -> str:
+        """Switch a search provider on/off without touching its credential.
+        Model-vendor keys (deepseek/zhipu/qianfan/linkai) stay usable for chat."""
+        provider = (data.get("provider") or "").strip().lower()
+        if provider not in self._SEARCH_PROVIDERS:
+            return json.dumps({"status": "error", "message": f"unknown search provider: {provider!r}"})
+        enabled = data.get("enabled")
+        if not isinstance(enabled, bool):
+            return json.dumps({"status": "error", "message": "enabled must be a boolean"})
+
+        local_config = conf()
+        file_cfg = self._read_file_config()
+        self._set_search_provider_disabled(local_config, file_cfg, provider, not enabled)
+        self._write_file_config(file_cfg)
+        logger.info(f"[ModelsHandler] search provider {provider} enabled={enabled}")
+        return json.dumps({"status": "success", "provider": provider, "enabled": enabled})
+
+    def _set_search_provider_disabled(self, local_config, file_cfg, provider: str, disabled: bool) -> None:
+        """Add/remove ``provider`` in tools.web_search.disabled_providers."""
+        from agent.tools.web_search.web_search import parse_provider_list
+
+        for cfg in (local_config, file_cfg):
+            tools_cfg = cfg.get("tools") if isinstance(cfg.get("tools"), dict) else {}
+            ws_cfg = tools_cfg.get("web_search") if isinstance(tools_cfg.get("web_search"), dict) else {}
+            current = parse_provider_list(ws_cfg.get("disabled_providers"))
+            if disabled and provider not in current:
+                current.append(provider)
+            elif not disabled and provider in current:
+                current = [p for p in current if p != provider]
+            elif "disabled_providers" not in ws_cfg:
+                continue
+            self._set_nested_namespace_value(cfg, "tools", "web_search", "disabled_providers", current)
 
     @staticmethod
     def _reset_bridge() -> None:

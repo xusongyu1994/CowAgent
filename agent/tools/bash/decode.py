@@ -2,8 +2,8 @@
 
 On Chinese Windows many built-in commands (`date`, `dir`, ...) emit CP936/GBK
 bytes even after `chcp 65001`, so a plain UTF-8 decode turns them into mojibake
-like `ϵͳ�޷�`. Try UTF-8 first, then fall back to the console/locale encoding
-when UTF-8 produces replacement characters.
+like `ϵͳ�޷�`. Try UTF-8 first, and fall back to the console/locale encoding
+when the bytes are not valid UTF-8.
 """
 
 import sys
@@ -14,6 +14,13 @@ def _fallback_encoding() -> str:
         return ""
     try:
         import locale
+        # In Python's UTF-8 mode (PYTHONUTF8=1 / -X utf8, and the default from
+        # Python 3.15) getpreferredencoding() always returns "utf-8", which
+        # would skip the fallback. getencoding() (3.11+) still returns the
+        # Windows code page.
+        getencoding = getattr(locale, "getencoding", None)
+        if getencoding is not None:
+            return getencoding() or "gbk"
         return locale.getpreferredencoding(False) or "gbk"
     except Exception:
         return "gbk"
@@ -22,13 +29,15 @@ def _fallback_encoding() -> str:
 def decode_output(data: bytes) -> str:
     if not data:
         return ""
+    # A strict decode either succeeds or raises; it never substitutes U+FFFD.
+    # Testing the *result* for one therefore only ever fired when the command's
+    # output already contained that character, and then re-decoded perfectly
+    # good UTF-8 as the console code page -- one replacement character anywhere
+    # in the output turned the whole of it, Chinese included, into mojibake.
     try:
-        text = data.decode("utf-8")
-        if "\ufffd" not in text:
-            return text
-        strict = text
+        return data.decode("utf-8")
     except UnicodeDecodeError:
-        strict = None
+        pass
 
     enc = _fallback_encoding()
     if enc and enc.lower() not in ("utf-8", "utf8"):
@@ -37,4 +46,4 @@ def decode_output(data: bytes) -> str:
         except (UnicodeDecodeError, LookupError):
             pass
 
-    return strict if strict is not None else data.decode("utf-8", errors="replace")
+    return data.decode("utf-8", errors="replace")

@@ -1,6 +1,9 @@
 """Web console one-click updater: local version metadata, GitHub-on-click, degrade."""
 
 import json
+import os
+import shutil
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -40,6 +43,89 @@ def test_git_checkout_is_supported_on_unix(tmp_path, monkeypatch):
     kind = detect_install_kind(str(tmp_path))
     assert kind.kind == "git"
     assert kind.update_supported is True
+
+
+def _native_git_worktree(tmp_path, monkeypatch, detached=False, separate_gitdir=False):
+    if shutil.which("git") is None:
+        pytest.skip("native Git is required for checkout fixtures")
+    for key in list(os.environ):
+        if key.startswith("GIT_"):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.delenv("COW_DESKTOP", raising=False)
+    monkeypatch.delenv("COW_DOCKER", raising=False)
+    monkeypatch.setattr("cli.update_service._is_docker_install", lambda: False)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    def git(*args, cwd=repo):
+        return subprocess.run(["git", *args], cwd=cwd, capture_output=True,
+                              text=True, check=True)
+    git("init", "-q", *(["--separate-git-dir", str(tmp_path / "git-metadata")] if separate_gitdir else []))
+    git("config", "user.name", "Owned Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    git("config", "core.hooksPath", str(tmp_path / "empty-hooks"))
+    (repo / "README.md").write_text("fixture\n", encoding="utf-8")
+    git("add", "README.md")
+    git("-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+    worktree = tmp_path / "worktree"
+    branch_args = ["--detach"] if detached else ["-b", "fixture-worktree"]
+    git("worktree", "add", *branch_args, str(worktree))
+    assert (worktree / ".git").is_file()
+    assert git("rev-parse", "--is-inside-work-tree", cwd=worktree).stdout.strip() == "true"
+    return repo, worktree
+
+
+@pytest.mark.parametrize("separate_gitdir", [False, True])
+def test_native_linked_worktree_version_support(tmp_path, monkeypatch, separate_gitdir):
+    repo, worktree = _native_git_worktree(tmp_path, monkeypatch, separate_gitdir=separate_gitdir)
+    if separate_gitdir:
+        assert (repo / ".git").is_file()
+        assert version_payload(str(repo))["install_kind"] == "git"
+    payload = version_payload(str(worktree))
+    assert payload["install_kind"] == "git"
+    assert payload["update_supported"] is (sys.platform != "win32")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Web restart is intentionally disabled on Windows")
+def test_native_gitfile_dirty_checkout_blocks_before_restart(tmp_path, monkeypatch):
+    _, worktree = _native_git_worktree(tmp_path, monkeypatch)
+    changed = worktree / "README.md"
+    changed.write_text("owned local changes\n", encoding="utf-8")
+    with pytest.raises(UpdateError) as caught:
+        schedule_web_update(str(worktree))
+    assert caught.value.step == "git_pull"
+    assert "local changes" in str(caught.value)
+    assert changed.read_text(encoding="utf-8") == "owned local changes\n"
+    assert not (worktree / ".cow.pid").exists()
+
+
+def test_native_detached_worktree_pull_failure_stays_safe(tmp_path, monkeypatch):
+    _, worktree = _native_git_worktree(tmp_path, monkeypatch, detached=True)
+    before = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=worktree)
+    assert version_payload(str(worktree))["install_kind"] == "git"
+    with pytest.raises(UpdateError) as caught:
+        apply_source_update(str(worktree))
+    assert caught.value.step == "git_pull"
+    assert subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=worktree) == before
+    assert (worktree / "README.md").read_text(encoding="utf-8") == "fixture\n"
+
+
+def test_arbitrary_gitfile_is_not_update_supported(tmp_path, monkeypatch):
+    monkeypatch.delenv("COW_DESKTOP", raising=False)
+    monkeypatch.setattr("cli.update_service._is_docker_install", lambda: False)
+    (tmp_path / ".git").write_text("arbitrary marker\n", encoding="utf-8")
+    kind = detect_install_kind(str(tmp_path))
+    assert kind.kind == "unknown"
+    assert kind.update_supported is False
+
+
+def test_gitfile_without_git_executable_degrades(tmp_path, monkeypatch):
+    _, worktree = _native_git_worktree(tmp_path, monkeypatch)
+    monkeypatch.setenv("PATH", "")
+    kind = detect_install_kind(str(worktree))
+    assert kind.kind == "unknown"
+    assert kind.update_supported is False
 
 
 def test_windows_git_checkout_degrades(tmp_path, monkeypatch):
@@ -113,7 +199,7 @@ def test_check_up_to_date(monkeypatch):
 def test_failed_pip_resets_git(tmp_path, monkeypatch):
     calls = []
 
-    def fake_run(cmd, cwd):
+    def fake_run(cmd, cwd, **kwargs):
         calls.append(cmd)
         if cmd[:2] == ["git", "rev-parse"]:
             return types.SimpleNamespace(returncode=0, stdout="abc123\n")
@@ -136,7 +222,7 @@ def test_failed_pip_resets_git(tmp_path, monkeypatch):
 def test_local_edits_block_the_update_before_anything_runs(tmp_path, monkeypatch):
     calls = []
 
-    def fake_run(cmd, cwd):
+    def fake_run(cmd, cwd, **kwargs):
         calls.append(cmd)
         if cmd[:2] == ["git", "status"]:
             return types.SimpleNamespace(returncode=0, stdout=" M plugins/foo.py\n")
@@ -153,7 +239,7 @@ def test_local_edits_block_the_update_before_anything_runs(tmp_path, monkeypatch
 def test_the_console_pulls_fast_forward_only(tmp_path, monkeypatch):
     calls = []
 
-    def fake_run(cmd, cwd):
+    def fake_run(cmd, cwd, **kwargs):
         calls.append(cmd)
         return types.SimpleNamespace(returncode=0, stdout="")
 
@@ -176,6 +262,30 @@ def test_a_running_status_left_by_a_dead_worker_does_not_block(tmp_path, monkeyp
     assert update_service._update_is_stale(
         {"state": "running", "started_at": "2020-01-01T00:00:00+00:00"}
     ) is True
+
+
+def test_a_corrupt_worker_pid_does_not_crash_the_in_progress_guard(tmp_path, monkeypatch):
+    """A status file carrying a non-numeric worker_pid must not raise.
+
+    read_update_status already tolerates a missing file, unreadable bytes, invalid
+    JSON and a non-dict payload, but it does not validate the fields it hands on.
+    int() on a corrupt pid raised ValueError out of the "already in progress" check.
+    """
+    from cli import update_service
+
+    monkeypatch.setattr(update_service, "_worker_alive", lambda pid: True)
+    fresh = update_service.datetime.now(update_service.timezone.utc).isoformat()
+
+    for bad in ("abc", "", "12abc", [], {}, 1.5e3):
+        status = {"state": "running", "worker_pid": bad, "started_at": fresh}
+        # A corrupt pid is no evidence the worker died, so a fresh run still blocks.
+        assert update_service._update_is_stale(status) is False, bad
+
+    # ... and an old run is still reported stale rather than blocking forever.
+    for bad in ("abc", [], {}):
+        assert update_service._update_is_stale(
+            {"state": "running", "worker_pid": bad, "started_at": "2020-01-01T00:00:00+00:00"}
+        ) is True, bad
 
 
 def test_web_handlers_auth_and_no_github_on_version(monkeypatch):
@@ -264,3 +374,46 @@ def test_frontend_contract():
     assert "from cli.update_service import run_git_pull" in (
         root / "cli/commands/process.py"
     ).read_text(encoding="utf-8")
+
+
+def test_managed_install_never_self_updates(tmp_path, monkeypatch):
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setenv("COW_DEPLOYMENT", "managed")
+    monkeypatch.setenv("COW_MANAGE_URL", "https://example.com/instances/a")
+    kind = detect_install_kind(str(tmp_path))
+    assert kind.kind == "managed"
+    assert kind.update_supported is False
+    assert version_payload(str(tmp_path))["manage_url"] == "https://example.com/instances/a"
+    with patch("cli.update_service.fetch_github_releases") as fetch:
+        with pytest.raises(UpdateError):
+            check_for_updates("2.0.0")
+        fetch.assert_not_called()
+    with pytest.raises(UpdateError):
+        schedule_web_update(str(tmp_path))
+
+
+def test_manage_url_only_for_managed_and_http(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setenv("COW_MANAGE_URL", "javascript:alert(1)")
+    monkeypatch.setenv("COW_DEPLOYMENT", "managed")
+    assert version_payload(str(tmp_path))["manage_url"] == ""
+    monkeypatch.setenv("COW_MANAGE_URL", "https://example.com")
+    monkeypatch.setenv("COW_DEPLOYMENT", "docker")
+    assert version_payload(str(tmp_path))["manage_url"] == ""
+
+
+def test_deployment_reads_the_enum_and_the_older_flags(monkeypatch):
+    from common.deployment import deployment
+
+    for key in ("COW_DEPLOYMENT", "COW_DESKTOP", "COW_DOCKER"):
+        monkeypatch.delenv(key, raising=False)
+    assert deployment() == "source"
+    monkeypatch.setenv("COW_DESKTOP", "1")
+    assert deployment() == "desktop"
+    monkeypatch.setenv("COW_DEPLOYMENT", "Managed")
+    assert deployment() == "managed"
+    monkeypatch.setenv("COW_DEPLOYMENT", "bogus")
+    assert deployment() == "desktop"
+    monkeypatch.setenv("COW_DEPLOYMENT", "source")
+    assert deployment() == "source"

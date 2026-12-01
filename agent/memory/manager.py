@@ -5,17 +5,24 @@ Provides high-level interface for memory operations
 """
 
 import os
+import time
 from typing import List, Optional, Dict, Any, Sequence, Tuple
 from pathlib import Path
 import hashlib
 from datetime import datetime
 
+from common.atomic_write import write_text_atomic
 from agent.memory.config import MemoryConfig, get_default_memory_config
 from agent.memory.storage import MemoryStorage, MemoryChunk, SearchResult
 from agent.memory.chunker import TextChunker
 from agent.memory.embedding import EmbeddingProvider, EmbeddingCache
 from agent.memory.reranker import Reranker
 from agent.memory.summarizer import MemoryFlushManager, create_memory_files_if_needed
+
+# Lowest multiplier temporal decay can reach for an old daily file.
+_TEMPORAL_DECAY_FLOOR = 0.85
+# Reciprocal-rank fusion constant (the usual value from the RRF literature).
+_RRF_K = 60
 
 
 def _real(path: Path) -> Path:
@@ -221,8 +228,33 @@ class MemoryManager:
         # rerank; the reranker only reorders the candidates that pass it.
         filtered = [r for r in merged if r.score >= min_score]
         filtered = self._rerank(query, filtered)
-        return filtered[:max_results]
+        # The hit boost runs last, as a pure reordering multiplier over the
+        # final candidates: it rewards chunks that proved useful before but
+        # can neither rescue below-threshold results nor bypass the reranker.
+        filtered = self._apply_hit_boost(filtered)
+        top = filtered[:max_results]
+
+        # Count one retrieval hit per returned chunk, as ranking feedback for
+        # the hit-popularity boost. Opt-in only: with the boost disabled the
+        # write transaction is skipped entirely. Bookkeeping must never break
+        # the search.
+        if top and self._hit_boost_enabled():
+            try:
+                self.storage.record_hits(
+                    [MemoryManager._fusion_key(r) for r in top]
+                )
+            except Exception as e:
+                logger.warning(f"[MemoryManager] Hit write-back failed: {e}")
+
+        return top
     
+    def _get_workspace_dir(self) -> Optional[Path]:
+        config = getattr(self, "config", None)
+        if config is not None:
+            return Path(config.get_workspace())
+        workspace_dir = getattr(self, "workspace_dir", None)
+        return Path(workspace_dir) if workspace_dir is not None else None
+
     async def add_memory(
         self,
         content: str,
@@ -234,29 +266,46 @@ class MemoryManager:
     ):
         """
         Add new memory content
-        
+
         Args:
             content: Memory content
             user_id: User ID for user-scoped memory
             scope: Memory scope ("shared", "user", "session")
             source: Memory source ("memory" or "session")
-            path: File path (auto-generated if not provided)
+            path: File path (auto-generated if not provided). A generated
+                path is written to disk so sync() keeps its rows; an explicit
+                one belongs to the caller and its file is left untouched.
             metadata: Additional metadata
         """
         if not content.strip():
             return
-        
-        # Generate path if not provided
-        if not path:
+
+        generated = not path
+        if generated:
             content_hash = hashlib.md5(content.encode('utf-8')).hexdigest()[:8]
             if user_id and scope == "user":
                 path = f"memory/users/{user_id}/memory_{content_hash}.md"
             else:
                 path = f"memory/shared/memory_{content_hash}.md"
-        
+
+        target: Optional[Path] = None
+        workspace_dir = self._get_workspace_dir()
+        if workspace_dir is not None:
+            workspace_real = _real(workspace_dir)
+            candidate = _real(workspace_real / path)
+            try:
+                rel = candidate.relative_to(workspace_real)
+            except ValueError:
+                raise ValueError(f"Memory path escapes workspace: {path}") from None
+            if candidate == workspace_real or candidate.is_dir():
+                raise ValueError(f"Memory path must point to a file inside workspace: {path}")
+            path = rel.as_posix()
+            if generated:
+                target = candidate
+
         # Chunk content
         chunks = self.chunker.chunk_text(content)
-        
+
         # Generate embeddings (if provider available)
         texts = [chunk.text for chunk in chunks]
         if self.embedding_provider:
@@ -264,13 +313,34 @@ class MemoryManager:
         else:
             # No embeddings, just use None
             embeddings = [None] * len(texts)
-        
+
+        # Persist the backing file so sync() keeps the indexed rows.
+        if target is not None:
+            disk_content: Optional[str] = None
+            if target.exists():
+                try:
+                    disk_content = target.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError):
+                    disk_content = None
+            if disk_content != content:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                write_text_atomic(target, content, encoding="utf-8")
+                disk_content = target.read_text(encoding="utf-8")
+            stat = target.stat()
+            file_hash = MemoryStorage.compute_hash(disk_content)
+            mtime = int(stat.st_mtime)
+            size = stat.st_size
+        else:
+            file_hash = MemoryStorage.compute_hash(content)
+            mtime = int(time.time())
+            size = len(content.encode("utf-8"))
+
         # Create memory chunks
         memory_chunks = []
         for chunk, embedding in zip(chunks, embeddings):
             chunk_id = self._generate_chunk_id(path, chunk.start_line, chunk.end_line, chunk.part)
             chunk_hash = MemoryStorage.compute_hash(chunk.text)
-            
+
             memory_chunks.append(MemoryChunk(
                 id=chunk_id,
                 user_id=user_id,
@@ -284,18 +354,15 @@ class MemoryManager:
                 hash=chunk_hash,
                 metadata=metadata
             ))
-        
-        # Save to storage
+
+        self.storage.delete_by_path(path)
         self.storage.save_chunks_batch(memory_chunks)
-        
-        # Update file metadata
-        file_hash = MemoryStorage.compute_hash(content)
         self.storage.update_file_metadata(
             path=path,
             source=source,
             file_hash=file_hash,
-            mtime=int(os.path.getmtime(__file__)),  # Use current time
-            size=len(content)
+            mtime=mtime,
+            size=size,
         )
     
     async def sync(self, force: bool = False):
@@ -369,7 +436,7 @@ class MemoryManager:
             # scans the shared base rather than an empty (or missing) local one.
             knowledge_dir = Path(state_dir.knowledge_dir(base=workspace_dir))
             if knowledge_dir.exists():
-                for file_path in knowledge_dir.rglob("*.md"):
+                for file_path in knowledge_dir.rglob("*.[mM][dD]"):
                     # The root index.md / log.md only restate pages indexed on
                     # their own, and change on every page write, which re-embeds
                     # the whole file each time.
@@ -645,7 +712,11 @@ class MemoryManager:
         MEMORY.md and non-dated files are "evergreen" (no decay, multiplier=1.0).
         Daily files like memory/2025-03-01.md decay based on age.
         
-        Formula: multiplier = exp(-ln2/half_life * age_in_days)
+        Formula: multiplier = floor + (1 - floor) * exp(-ln2/half_life * age_in_days)
+
+        The floor keeps recency a tie-breaker rather than a filter: without it
+        a daily file a few months old falls below min_score whatever its
+        relevance, and old events become unreachable.
         """
         import re
         import math
@@ -674,7 +745,8 @@ class MemoryManager:
                 return 1.0
             
             decay_lambda = math.log(2) / half_life_days
-            return math.exp(-decay_lambda * age_days)
+            floor = _TEMPORAL_DECAY_FLOOR
+            return floor + (1.0 - floor) * math.exp(-decay_lambda * age_days)
         except (ValueError, OverflowError):
             return 1.0
     
@@ -682,11 +754,11 @@ class MemoryManager:
     def _normalize_weights(vector_weight: float, keyword_weight: float) -> tuple:
         """Clamp fusion weights into a valid (non-negative, finite) pair.
 
-        The weighted average below is renormalized over only the channels that
-        actually returned a chunk, so only the *ratio* between the two weights
-        matters. Negative and non-finite weights (NaN, +/-inf) are clamped to 0,
-        and an all-zero pair falls back to equal weighting, so a misconfigured
-        value can never produce a negative or meaningless combined score.
+        The fused score is rescaled by the weight sum, so only the *ratio*
+        between the two weights matters. Negative and non-finite weights (NaN,
+        +/-inf) are clamped to 0, and an all-zero pair falls back to equal
+        weighting, so a misconfigured value can never produce a negative or
+        meaningless combined score.
         """
         import math
 
@@ -702,24 +774,42 @@ class MemoryManager:
         return v, k
 
     @staticmethod
-    def _rank_normalize(results: List[SearchResult]) -> Dict[tuple, float]:
-        """Rank-normalize one channel's already-sorted results onto (0, 1].
+    def _fusion_key(result: "SearchResult") -> tuple:
+        """Per-chunk identity for fusion and hit bookkeeping.
+
+        Hard-split pieces of one long line share (path, start_line,
+        end_line); keying on the triple collapsed them into one fusion
+        entry, let the worst piece's rank overwrite the best one's, and
+        credited sibling pieces for hits they never matched. The chunk id
+        separates them; results without one (hand-built doubles) keep the
+        legacy triple key.
+        """
+        # Always a 4-tuple so storage-side bookkeeping can unpack uniformly;
+        # a missing id leaves the first slot None and the positional triple
+        # still distinguishes the result.
+        return (
+            getattr(result, "chunk_id", None),
+            result.path,
+            result.start_line,
+            result.end_line,
+        )
+
+    @staticmethod
+    def _rrf_scores(results: List[SearchResult], weight: float) -> Dict[tuple, float]:
+        """Weighted reciprocal-rank contribution of one channel's sorted results.
 
         ``search_vector`` and ``search_keyword`` both return their results in
-        descending relevance order, so the position index is the rank. The top
-        hit maps to 1.0 and each later hit decays linearly to 1/N. This puts
-        raw cosine similarity and the BM25-derived keyword score — which live
-        on incommensurable scales — onto a common scale before fusion.
-
-        :return: {(path, start_line, end_line): normalized_score}
+        descending relevance order, so the position index is the rank. Only the
+        rank is used, so raw cosine similarity and the BM25-derived keyword
+        score, which live on incommensurable scales, never have to be compared.
+        A chunk keeps its best rank if a channel returns it more than once.
         """
-        n = len(results)
-        if n == 0:
-            return {}
-        return {
-            (r.path, r.start_line, r.end_line): (n - i) / n
-            for i, r in enumerate(results)
-        }
+        scores: Dict[tuple, float] = {}
+        for rank, r in enumerate(results):
+            key = MemoryManager._fusion_key(r)
+            if key not in scores:
+                scores[key] = weight / (_RRF_K + rank + 1)
+        return scores
 
     def _merge_results(
         self,
@@ -730,39 +820,31 @@ class MemoryManager:
     ) -> List[SearchResult]:
         """Merge vector and keyword search results with temporal decay.
 
-        Each channel is rank-normalized to a common (0, 1] scale first, then a
-        chunk is scored by the weighted average over only the channels that
-        actually returned it. A strong single-channel hit is therefore not
-        diluted by a 0.0 from the missing channel, and the two channels' raw
-        scores no longer have to be comparable to be fused fairly.
+        Weighted reciprocal-rank fusion: each channel adds weight / (k + rank)
+        and the sum is scaled so a chunk ranked first by every channel that
+        returned results scores 1.0 (keyword-only mode included). A chunk both
+        channels agree on outranks one that only a single channel ranks highly.
         """
         vector_weight, keyword_weight = self._normalize_weights(vector_weight, keyword_weight)
-        vector_norm = self._rank_normalize(vector_results)
-        keyword_norm = self._rank_normalize(keyword_results)
+        vector_rrf = self._rrf_scores(vector_results, vector_weight)
+        keyword_rrf = self._rrf_scores(keyword_results, keyword_weight)
+        best = (
+            (vector_weight if vector_rrf else 0.0)
+            + (keyword_weight if keyword_rrf else 0.0)
+        ) / (_RRF_K + 1)
+        if best <= 0:
+            return []
 
         # Keep the first (vector-first) result per chunk for reconstruction;
         # either channel carries the same snippet/source/path metadata.
         result_map: Dict[tuple, SearchResult] = {}
         for result in vector_results + keyword_results:
-            key = (result.path, result.start_line, result.end_line)
-            result_map.setdefault(key, result)
+            result_map.setdefault(MemoryManager._fusion_key(result), result)
 
         merged_results = []
-        for key in set(vector_norm) | set(keyword_norm):
+        for key in set(vector_rrf) | set(keyword_rrf):
             result = result_map[key]
-            vec = vector_norm.get(key)
-            kw = keyword_norm.get(key)
-            hit_v = vec is not None
-            hit_k = kw is not None
-            numerator = (
-                vector_weight * (vec if hit_v else 0.0)
-                + keyword_weight * (kw if hit_k else 0.0)
-            )
-            denominator = (
-                (vector_weight if hit_v else 0.0)
-                + (keyword_weight if hit_k else 0.0)
-            )
-            combined_score = (numerator / denominator) if denominator > 0 else 0.0
+            combined_score = (vector_rrf.get(key, 0.0) + keyword_rrf.get(key, 0.0)) / best
 
             # Apply temporal decay for dated memory files
             combined_score *= self._compute_temporal_decay(result.path)
@@ -774,7 +856,8 @@ class MemoryManager:
                 score=combined_score,
                 snippet=result.snippet,
                 source=result.source,
-                user_id=result.user_id
+                user_id=result.user_id,
+                chunk_id=getattr(result, "chunk_id", None),
             ))
 
         merged_results.sort(key=lambda r: r.score, reverse=True)
@@ -817,8 +900,86 @@ class MemoryManager:
                 score=decayed,
                 snippet=result.snippet,
                 source=result.source,
-                user_id=result.user_id
+                user_id=result.user_id,
+                chunk_id=getattr(result, "chunk_id", None),
             ))
 
         reranked.sort(key=lambda r: r.score, reverse=True)
         return reranked
+
+    def _hit_boost_params(self):
+        """(weight, cap) of the hit-popularity boost; weight 0 means off."""
+        config = getattr(self, "config", None)
+        weight = float(getattr(config, "hit_boost_weight", 0.0) or 0.0)
+        cap = float(getattr(config, "hit_boost_max", 1.25) or 1.25)
+        return weight, cap
+
+    def _hit_boost_enabled(self) -> bool:
+        """Opt-in: a retrieval hit is not proof of usefulness, so by default
+        both the re-ranking and the per-search hit write-back stay off."""
+        weight, cap = self._hit_boost_params()
+        return weight > 0 and cap > 1.0
+
+    def _apply_hit_boost(
+        self,
+        results: List[SearchResult]
+    ) -> List[SearchResult]:
+        """Nudge chunks that were retrieved often (and recently) up the ranking.
+
+        The multiplier is ``1 + w*log2(1 + hits)`` plus a same-sized recency
+        term that decays over a week since ``last_hit_at``, capped at
+        ``hit_boost_max``. The log keeps the curve flat at the high end and the
+        cap bounds the feedback loop, so repeated queries can only re-order
+        near-equal candidates, never crowd out everything else. The boost is
+        opt-in: with the default ``hit_boost_weight = 0`` this returns the
+        results untouched and ``search()`` skips the hit write-back too.
+
+        Uses getattr lookups so a bare instance (tests call the pure fusion
+        helpers without storage/config) degrades to a no-op, and any storage
+        failure degrades to the unboosted order like rerank does.
+        """
+        if not results:
+            return results
+        storage = getattr(self, "storage", None)
+        if storage is None or not hasattr(storage, "get_hit_stats"):
+            return results
+        if not self._hit_boost_enabled():
+            return results
+
+        weight, cap = self._hit_boost_params()
+
+        import math
+        import time
+
+        from common.log import logger
+
+        try:
+            keys = [MemoryManager._fusion_key(r) for r in results]
+            stats = storage.get_hit_stats(keys)
+        except Exception as e:
+            logger.warning(f"[MemoryManager] Hit stats unavailable, skipping boost: {e}")
+            return results
+
+        now = time.time()
+        boosted = []
+        for result in results:
+            hits, last_hit_at = stats.get(
+                MemoryManager._fusion_key(result), (0, None)
+            )
+            factor = 1.0 + weight * math.log2(1.0 + max(0, int(hits or 0)))
+            if last_hit_at:
+                age_days = max(0.0, (now - float(last_hit_at)) / 86400.0)
+                factor += weight * math.exp(-age_days / 7.0)
+            boosted.append(SearchResult(
+                path=result.path,
+                start_line=result.start_line,
+                end_line=result.end_line,
+                score=result.score * min(factor, cap),
+                chunk_id=getattr(result, "chunk_id", None),
+                snippet=result.snippet,
+                source=result.source,
+                user_id=result.user_id
+            ))
+
+        boosted.sort(key=lambda r: r.score, reverse=True)
+        return boosted

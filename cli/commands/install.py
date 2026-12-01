@@ -2,6 +2,7 @@
 
 import os
 import sys
+import shutil
 import subprocess
 from typing import Callable, Optional
 
@@ -65,27 +66,59 @@ def _get_glibc_version():
         return None
 
 
+_CHINA_MIRROR_KEYWORDS = ("tsinghua", "aliyun", "npmmirror", "douban", "ustc", "huawei", "tencentyun")
+
+
 def _is_china_network() -> bool:
+    # Containers usually set the mirror through the environment, not pip.conf.
+    for name in ("PIP_INDEX_URL", "UV_INDEX_URL", "UV_DEFAULT_INDEX", "NPM_CONFIG_REGISTRY"):
+        url = (os.environ.get(name) or "").lower()
+        if any(kw in url for kw in _CHINA_MIRROR_KEYWORDS):
+            return True
     try:
         out = subprocess.check_output(
             [sys.executable, "-m", "pip", "config", "get", "global.index-url"],
             stderr=subprocess.DEVNULL,
         )
         url = out.decode().strip().lower()
-        return any(kw in url for kw in ("tsinghua", "aliyun", "npmmirror", "douban", "ustc", "huawei", "tencentyun"))
+        return any(kw in url for kw in _CHINA_MIRROR_KEYWORDS)
     except Exception:
         return False
 
 
+def _pip_supports_break_system_packages(python: str) -> bool:
+    """Whether this pip knows --break-system-packages (pip >= 23); older ones reject the flag."""
+    try:
+        out = subprocess.run(
+            [python, "-m", "pip", "install", "--help"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60,
+        ).stdout.decode("utf-8", "replace")
+    except Exception:
+        return False
+    return "--break-system-packages" in out
+
+
 def _pip_install(package_spec: str, stream: StreamFn) -> int:
-    """Install a package, preferring prebuilt wheels; retry with --user on perm error."""
+    """Install a package, preferring prebuilt wheels.
+
+    On failure, retry with --break-system-packages when pip supports it: an
+    externally managed interpreter (PEP 668, e.g. Homebrew Python) rejects
+    both the plain and the --user install. This is the interpreter run.sh
+    already installed CowAgent's own requirements into the same way.
+    --user stays the last resort for plain permission errors.
+    """
     python = sys.executable
     base = [python, "-m", "pip", "install", "--prefer-binary"]
     ret = subprocess.call(base + [package_spec])
-    if ret != 0:
-        stream("  Retrying with --user flag...", "yellow")
-        ret = subprocess.call(base + ["--user", package_spec])
-    return ret
+    if ret == 0:
+        return 0
+    if _pip_supports_break_system_packages(python):
+        stream("  Retrying with --break-system-packages (externally managed Python)...", "yellow")
+        ret = subprocess.call(base + ["--break-system-packages", package_spec])
+        if ret == 0:
+            return 0
+    stream("  Retrying with --user flag...", "yellow")
+    return subprocess.call(base + ["--user", package_spec])
 
 
 def _is_frozen() -> bool:
@@ -131,7 +164,7 @@ def _playwright_cli(args: list, env: Optional[dict] = None) -> int:
         # the caller's overrides (PLAYWRIGHT_BROWSERS_PATH / DOWNLOAD_HOST) above,
         # so mirror + pinned browsers dir are honored here too.
         return subprocess.call(cmd, env=get_driver_env())
-    except Exception as e:
+    except Exception:
         # Last resort: try the module main via runpy (works if the frozen build
         # kept playwright.__main__ importable).
         try:
@@ -149,6 +182,27 @@ def _playwright_cli(args: list, env: Optional[dict] = None) -> int:
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+
+
+def _apt_install(package: str) -> int:
+    """apt-get install one system package, escalating with sudo only if needed.
+
+    A container is usually root already and ships no ``sudo`` binary at all;
+    prefixing a hard-coded ``sudo`` made the whole installer abort with an
+    unhandled FileNotFoundError. Use sudo only when we are not root and it is
+    actually available, and return non-zero otherwise so the caller falls back
+    to its "install it manually" message.
+    """
+    cmd = ["apt-get", "install", "-y", "--no-install-recommends", package]
+    if os.geteuid() != 0:
+        if not shutil.which("sudo"):
+            return 1
+        cmd.insert(0, "sudo")
+    try:
+        return subprocess.call(cmd, stderr=subprocess.DEVNULL)
+    except FileNotFoundError:
+        # No apt-get at all (e.g. a non-Debian base): nothing to install here.
+        return 1
 
 
 def _default_stream(msg: str, fg: Optional[str] = None) -> None:
@@ -298,10 +352,7 @@ def run_install_browser(
             )
         # Prefer fonts-wqy-zenhei only (~few MB). fonts-noto-cjk is much larger (~150MB+).
         stream("  Installing CJK font (fonts-wqy-zenhei, lightweight)...")
-        font_ret = subprocess.call(
-            ["sudo", "apt-get", "install", "-y", "--no-install-recommends", "fonts-wqy-zenhei"],
-            stderr=subprocess.DEVNULL,
-        )
+        font_ret = _apt_install("fonts-wqy-zenhei")
         if font_ret != 0:
             stream(
                 "  Could not auto-install CJK font.\n"
@@ -336,7 +387,7 @@ def run_install_browser(
 
     if _is_headless_linux() and not legacy_mode:
         ver = _version_tuple(installed or "")
-        if ver >= (1, 57, 0):
+        if ver >= (1, 52, 0):
             pw_args.append("--only-shell")
             stream("  (headless shell for Linux server)", None)
         else:

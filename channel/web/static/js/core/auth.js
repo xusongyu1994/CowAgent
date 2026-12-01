@@ -87,6 +87,16 @@ function showLoginScreen() {
                 // Now that the auth cookie is set, release the parked pollers.
                 openAuthGate();
                 initApp();
+            } else if (data.reason === 'locked') {
+                const mins = Math.max(1, Math.ceil((data.retry_after || 60) / 60));
+                if (currentLang === 'zh-Hant') {
+                    errEl.textContent = `嘗試次數過多，請 ${mins} 分鐘後再試`;
+                } else if (currentLang === 'zh') {
+                    errEl.textContent = `尝试次数过多，请 ${mins} 分钟后再试`;
+                } else {
+                    errEl.textContent = `Too many attempts. Try again in ${mins} min`;
+                }
+                errEl.classList.remove('hidden');
             } else {
                 if (currentLang === 'zh-Hant') {
                     errEl.textContent = '密碼錯誤';
@@ -116,6 +126,7 @@ function showLoginScreen() {
 }
 
 function handleLogout() {
+    if (instanceActive()) return instanceSignOut();
     fetch('/auth/logout', {
         method: 'POST'
     }).then(r => r.json()).then(data => {
@@ -132,10 +143,15 @@ window.handleLogout = handleLogout;
 const _originalFetch = window.fetch;
 window.fetch = function(...args) {
     return _originalFetch.apply(this, args).then(response => {
+        // The routing worker found another device at the switched-to address.
+        if (response.status === 409 && response.headers.get('X-Cow-Device-Problem')) {
+            showInstanceProblem({ reason: response.headers.get('X-Cow-Device-Problem') });
+        }
         if (response.status === 401) {
             const url = typeof args[0] === 'string' ? args[0] : (args[0]?.url || '');
             if (!url.startsWith('/auth/')) {
-                showLoginScreen();
+                if (instanceActive()) instanceAuthLost();
+                else showLoginScreen();
             }
         }
         return response;
@@ -150,22 +166,17 @@ function initApp() {
     refreshWorkspaceSelector();
     refreshSessionSettings();
 
-    fetch('/api/knowledge/list').then(r => r.json()).then(data => {
-        if (data.status === 'success') {
-            _knowledgeTreeData = data.tree || [];
-            _knowledgeRootFiles = data.root_files || [];
-        }
-    }).catch(() => {});
-
     fetch('/api/version').then(r => r.json()).then(data => {
         APP_VERSION = `v${data.version}`;
         UPDATE_META = {
             version: data.version || '',
             install_kind: data.install_kind || 'unknown',
             update_supported: !!data.update_supported,
-            unsupported_reason: data.unsupported_reason || ''
+            unsupported_reason: data.unsupported_reason || '',
+            manage_url: data.manage_url || ''
         };
         _setSidebarVersionLabel(`揽盛电气智能体 ${APP_VERSION}`);
+        _applyManagedInstall();
     }).catch(() => {
         _setSidebarVersionLabel('揽盛电气智能体');
     });

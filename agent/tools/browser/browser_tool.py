@@ -21,9 +21,11 @@ import os
 import socket
 from typing import Dict, Any, Optional
 from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 from agent.tools.base_tool import BaseTool, ToolResult
 from agent.tools.browser.browser_service import BrowserService
+from agent.tools.utils.credentials import DENIED_MESSAGE, is_credential_path
 from common.log import logger
 from common.utils import is_cloud_deployment, memory_headroom_mb
 
@@ -44,6 +46,7 @@ class BrowserTool(BaseTool):
     """Single tool exposing all browser actions via an 'action' parameter."""
 
     name: str = "browser"
+    external_content: bool = True
     description: str = (
         "Control a browser to navigate web pages, interact with elements, and extract content. "
         "Actions: navigate, snapshot, click, fill, select, scroll, screenshot, wait, back, forward, "
@@ -84,7 +87,7 @@ class BrowserTool(BaseTool):
             },
             "selector": {
                 "type": "string",
-                "description": "CSS selector as fallback when ref is unavailable (for click/fill/select/wait/get_text)"
+                "description": "CSS selector as fallback when ref is unavailable (for click/fill/select/wait/get_text), or to scope a snapshot to one region"
             },
             "text": {
                 "type": "string",
@@ -157,6 +160,19 @@ class BrowserTool(BaseTool):
         ``allow_private_targets: true`` under ``tools.browser`` in config.json.
         """
         return bool(self.config.get("allow_private_targets", False))
+
+    @staticmethod
+    def _is_credential_file_url(url: str) -> bool:
+        """Whether a file:// URL opens a credential file, which the other file
+        tools refuse as well. Other local files stay viewable."""
+        parsed = urlparse(url)
+        if parsed.scheme.lower() != "file":
+            return False
+        try:
+            path = url2pathname(parsed.path)
+            return is_credential_path(os.path.abspath(os.path.expanduser(path)))
+        except Exception:
+            return True
 
     @staticmethod
     def _validate_url_safe(url: str) -> None:
@@ -280,7 +296,7 @@ class BrowserTool(BaseTool):
         )
 
     def execute(self, args: Dict[str, Any]) -> ToolResult:
-        action = args.get("action", "").strip().lower()
+        action = (args.get("action") or "").strip().lower()
         if not action:
             return ToolResult.fail("Error: 'action' parameter is required")
 
@@ -313,7 +329,7 @@ class BrowserTool(BaseTool):
     # ------------------------------------------------------------------
 
     def _do_navigate(self, args: Dict[str, Any]) -> ToolResult:
-        url = args.get("url", "").strip()
+        url = (args.get("url") or "").strip()
         if not url:
             return ToolResult.fail("Error: 'url' is required for navigate action")
         # Only auto-prepend https:// for bare hosts; preserve file://, about:, data:, etc.
@@ -329,11 +345,30 @@ class BrowserTool(BaseTool):
                 self._validate_url_safe(url)
             except ValueError as e:
                 return ToolResult.fail(f"Error: {e}")
+        if self._is_credential_file_url(url):
+            return ToolResult.fail(DENIED_MESSAGE)
         timeout = args.get("timeout", 30000)
         service = self._get_service()
         result = service.navigate(url, timeout=timeout)
         if "error" in result:
             return ToolResult.fail(result["error"])
+        # page.goto follows redirects, so the page it landed on is checked too.
+        # On a refusal the browser leaves it, or the next snapshot would read it.
+        final_url = result.get("url") or ""
+        if (
+            final_url
+            and final_url != url
+            and final_url.split(":", 1)[0].lower() in ("http", "https")
+            and not self._allow_private_targets()
+        ):
+            try:
+                self._validate_url_safe(final_url)
+            except ValueError as e:
+                try:
+                    service.navigate("about:blank")
+                except Exception:
+                    pass
+                return ToolResult.fail(f"Error: {e}")
         # Auto-snapshot after navigation so the agent gets page content in one call
         snapshot_text = service.snapshot()
         return ToolResult.success(
@@ -346,22 +381,35 @@ class BrowserTool(BaseTool):
         text = self._get_service().snapshot(selector=selector)
         return ToolResult.success(text)
 
+    @staticmethod
+    def _missing_target(ref, selector) -> Optional[ToolResult]:
+        # Checked before _get_service() so a malformed call never starts a browser.
+        if ref is None and not selector:
+            return ToolResult.fail("Error: Provide either ref (from snapshot) or selector")
+        return None
+
     def _do_click(self, args: Dict[str, Any]) -> ToolResult:
         ref = args.get("ref")
         selector = args.get("selector")
         timeout = args.get("timeout", 5000)
+        missing = self._missing_target(ref, selector)
+        if missing is not None:
+            return missing
         result = self._get_service().click(ref=ref, selector=selector, timeout=timeout)
         if "error" in result:
             return ToolResult.fail(result["error"])
         return ToolResult.success("Clicked successfully. Use 'snapshot' to see updated page.")
 
     def _do_fill(self, args: Dict[str, Any]) -> ToolResult:
-        text = args.get("text", "")
+        text = args.get("text")
         ref = args.get("ref")
         selector = args.get("selector")
         timeout = args.get("timeout", 5000)
-        if not text and text != "":
+        if not isinstance(text, str):
             return ToolResult.fail("Error: 'text' is required for fill action")
+        missing = self._missing_target(ref, selector)
+        if missing is not None:
+            return missing
         result = self._get_service().fill(text, ref=ref, selector=selector, timeout=timeout)
         if "error" in result:
             return ToolResult.fail(result["error"])
@@ -374,6 +422,9 @@ class BrowserTool(BaseTool):
         timeout = args.get("timeout", 5000)
         if not isinstance(value, str):
             return ToolResult.fail("Error: 'value' is required for select action")
+        missing = self._missing_target(ref, selector)
+        if missing is not None:
+            return missing
         result = self._get_service().select(value, ref=ref, selector=selector, timeout=timeout)
         if "error" in result:
             return ToolResult.fail(result["error"])
@@ -414,7 +465,7 @@ class BrowserTool(BaseTool):
         return ToolResult.success(f"Navigated forward to: {result['url']}")
 
     def _do_get_text(self, args: Dict[str, Any]) -> ToolResult:
-        selector = args.get("selector", "").strip()
+        selector = (args.get("selector") or "").strip()
         if not selector:
             return ToolResult.fail("Error: 'selector' is required for get_text action")
         result = self._get_service().get_text(selector)
@@ -423,7 +474,7 @@ class BrowserTool(BaseTool):
         return ToolResult.success(result["text"])
 
     def _do_press(self, args: Dict[str, Any]) -> ToolResult:
-        key = args.get("key", "").strip()
+        key = (args.get("key") or "").strip()
         if not key:
             return ToolResult.fail("Error: 'key' is required for press action")
         result = self._get_service().press(key)
@@ -432,7 +483,7 @@ class BrowserTool(BaseTool):
         return ToolResult.success(f"Pressed key: {key}")
 
     def _do_evaluate(self, args: Dict[str, Any]) -> ToolResult:
-        script = args.get("script", "").strip()
+        script = (args.get("script") or "").strip()
         if not script:
             return ToolResult.fail("Error: 'script' is required for evaluate action")
         result = self._get_service().evaluate(script)

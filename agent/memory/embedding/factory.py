@@ -36,7 +36,7 @@ def create_default_embedding_provider():
 
 
 def _init_legacy_provider():
-    """Legacy auto-init path: OpenAI -> LinkAI."""
+    """Legacy auto-init path: OpenAI -> CowAgent -> LinkAI."""
     from agent.memory.embedding.provider import create_embedding_provider
     from config import conf
 
@@ -57,6 +57,22 @@ def _init_legacy_provider():
             embedding_model = f"openai/{model}"
         except Exception as e:
             logger.warning(f"[EmbeddingFactory] OpenAI embedding failed: {e}")
+
+    if embedding_provider is None:
+        from models.cowagent_provider import resolve_cowagent_credentials
+        cowagent_api_key, cowagent_api_base = resolve_cowagent_credentials()
+        if cowagent_api_key:
+            try:
+                model = "text-embedding-3-small"
+                embedding_provider = create_embedding_provider(
+                    provider="cowagent",
+                    model=model,
+                    api_key=cowagent_api_key,
+                    api_base=cowagent_api_base,
+                )
+                embedding_model = f"cowagent/{model}"
+            except Exception as e:
+                logger.warning(f"[EmbeddingFactory] CowAgent embedding failed: {e}")
 
     if embedding_provider is None:
         linkai_api_key = conf().get("linkai_api_key", "") or os.environ.get("LINKAI_API_KEY", "")
@@ -129,6 +145,11 @@ def _init_explicit_provider(provider_key: str):
         cfg_dim = 0
     dim = cfg_dim if cfg_dim > 0 else meta["default_dimensions"]
 
+    extra_headers = None
+    if provider_key.startswith("custom:"):
+        from models.custom_provider import resolve_custom_headers
+        extra_headers = resolve_custom_headers(provider_key) or None
+
     try:
         provider = create_embedding_provider(
             provider=resolved_provider_key,
@@ -136,6 +157,7 @@ def _init_explicit_provider(provider_key: str):
             api_key=api_key,
             api_base=api_base,
             dimensions=dim,
+            extra_headers=extra_headers,
             source_tagged=True if resolved_provider_key == "linkai" else None,
         )
     except Exception as e:
@@ -161,6 +183,10 @@ def _resolve_api_key(provider_key: str) -> str:
             if entry:
                 return entry.get("api_key", "")
         return ""
+
+    if provider_key == "cowagent":
+        from models.cowagent_provider import resolve_cowagent_credentials
+        return resolve_cowagent_credentials()[0]
 
     key_map = {
         "openai":    "open_ai_api_key",
@@ -190,6 +216,10 @@ def _resolve_api_base(provider_key: str, default_base: str) -> str:
             if entry and entry.get("api_base"):
                 return entry["api_base"]
         return default_base
+
+    if provider_key == "cowagent":
+        from models.cowagent_provider import resolve_cowagent_credentials
+        return resolve_cowagent_credentials()[1]
 
     base_map = {
         "openai":    "open_ai_api_base",

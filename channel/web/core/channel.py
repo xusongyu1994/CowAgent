@@ -41,6 +41,7 @@ from common import i18n
 from common.log import logger
 from common.singleton import singleton
 from config import conf
+from common.deployment import is_app_bundled, is_mobile
 
 
 @singleton
@@ -69,6 +70,9 @@ class WebChannel(ChatChannel):
         self.sse_streams = {}  # request_id -> SSEStreamState
         self._sse_streams_lock = threading.RLock()
         self._http_server = None
+        self._rebind_to = None
+        self._rebind_lock = threading.Lock()
+        self._loopback_server = None
         self._sse_janitor_started = False
 
     def _generate_msg_id(self):
@@ -221,6 +225,7 @@ class WebChannel(ChatChannel):
                             "timestamp": time.time(),
                             "user_seq": seqs.get("user_seq"),
                             "bot_seq": seqs.get("bot_seq"),
+                            "usage": seqs.get("usage"),
                         })
                         if published:
                             self._publish_sse_event(
@@ -257,6 +262,7 @@ class WebChannel(ChatChannel):
                     "timestamp": time.time(),
                     "user_seq": seqs.get("user_seq"),
                     "bot_seq": seqs.get("bot_seq"),
+                    "usage": seqs.get("usage"),
                 })
                 logger.debug(f"SSE done sent for request {request_id}")
                 # Auto-trigger TTS once the bot finishes its text reply. The
@@ -371,6 +377,9 @@ class WebChannel(ChatChannel):
                 delta = data.get("delta", "")
                 if delta:
                     message_buffer.append(delta)  # 缓存，确认是最终回复后再发
+
+            elif event_type == "user_stored":
+                publish({"type": "user_stored", "user_seq": data.get("user_seq")})
 
             elif event_type == "peer_message_start":
                 # A teammate takes over for a stretch of this turn. What follows
@@ -516,9 +525,11 @@ class WebChannel(ChatChannel):
                 file_name = data.get("file_name", os.path.basename(file_path))
                 file_type = data.get("file_type", "file")
                 # Remote URLs are passed through as-is; local files are served
-                # via the backend /api/file endpoint.
+                # via the backend /api/file endpoint. A local file that also has
+                # a public link stays a local file, with the link alongside.
                 remote_url = data.get("url", "")
-                is_remote = bool(remote_url) and remote_url.lower().startswith(("http://", "https://"))
+                has_remote = bool(remote_url) and remote_url.lower().startswith(("http://", "https://"))
+                is_remote = has_remote and not (file_path and os.path.isfile(file_path))
                 if is_remote:
                     web_url = remote_url
                 else:
@@ -546,6 +557,8 @@ class WebChannel(ChatChannel):
                             "size": data.get("size", 0),
                             "preview_url": _build_preview_url(file_path),
                         })
+                    if has_remote:
+                        payload["public_url"] = remote_url
                 publish(payload)
 
             elif event_type == "artifact":
@@ -638,16 +651,13 @@ class WebChannel(ChatChannel):
             return "voice_if_voice"
         return "off"
 
-    # Mirror of ModelsHandler._TTS_PROVIDERS. zhipu is intentionally omitted
-    # from the UI (GLM-TTS prelude beep); pinning it in config.json still works.
-    _TTS_PROVIDERS_SUGGEST_ORDER = ["openai", "minimax", "dashscope", "linkai"]
-
     @classmethod
     def _tts_provider_ready(cls) -> bool:
         """True if user picked a provider OR any suggested vendor has an API key."""
         if (conf().get("text_to_voice") or "").strip():
             return True
-        for pid in cls._TTS_PROVIDERS_SUGGEST_ORDER:
+        from channel.web.api.models import ModelsHandler
+        for pid in ModelsHandler._TTS_PROVIDERS:
             meta = providers.PROVIDER_MODELS.get(pid) or {}
             key_field = meta.get("api_key_field")
             if not key_field:
@@ -1180,6 +1190,11 @@ class WebChannel(ChatChannel):
                 # _maybe_dispatch_auto_tts; don't set desire_rtype here or
                 # chat_channel would synthesize a duplicate VOICE reply.
                 context["is_voice_input"] = True
+            # What the client shows for this turn in place of the message, which
+            # the agent still receives in full (e.g. a prompt filled in from a form).
+            display = json_data.get("display")
+            if isinstance(display, str) and display.strip():
+                context["display"] = display.strip()
 
             if use_sse:
                 context["on_event"] = self._make_sse_callback(request_id)
@@ -1198,6 +1213,35 @@ class WebChannel(ChatChannel):
         except Exception as e:
             logger.error(f"Error processing message: {e}")
             return json.dumps({"status": "error", "message": str(e)})
+
+    def open_background_stream(self, request_id: str, session_id: str, agent_id: str):
+        """Stream a run that does not reply through this channel, such as a
+        background task, so a page can follow it by request id the way it
+        follows a chat turn. Returns the event callback for the run; the run
+        ends it with :meth:`close_background_stream`."""
+        self.request_to_session[request_id] = session_id
+        self.request_to_agent[request_id] = agent_id
+        with self._sse_streams_lock:
+            self.sse_streams[request_id] = SSEStreamState()
+        return self._make_sse_callback(request_id)
+
+    def close_background_stream(self, request_id: str, content: str = "") -> None:
+        with self._sse_streams_lock:
+            state = self.sse_streams.get(request_id)
+        if state is None:
+            return
+        with state.condition:
+            main_done, complete = state.main_done, state.stream_complete
+        if complete:
+            return
+        if not main_done:
+            self._publish_sse_event(request_id, {
+                "type": "done",
+                "content": content,
+                "request_id": request_id,
+                "timestamp": time.time(),
+            })
+        self._publish_sse_event(request_id, {"type": "stream_end"})
 
     def _drop_sse_request(self, request_id: str):
         """Reclaim all state tied to an SSE request."""
@@ -1429,7 +1473,12 @@ class WebChannel(ChatChannel):
             cancelled = 0
 
             if request_id:
-                if registry.cancel_request(request_id):
+                scoped_request_id = agent_bridge._cancel_key(
+                    agent_id,
+                    request_id,
+                    agent_bridge.agent_registry.default_agent_id,
+                )
+                if registry.cancel_request(scoped_request_id):
                     cancelled = 1
 
             if cancelled == 0 and session_id:
@@ -1525,15 +1574,18 @@ class WebChannel(ChatChannel):
     def startup(self):
         configured_host = conf().get("web_host", "")
         host = configured_host or ("0.0.0.0" if _is_password_enabled() else "127.0.0.1")
+        # The mobile app is the only client of its embedded backend; anything
+        # wider would expose the phone's agent to whoever shares its network.
+        if is_mobile():
+            host = "127.0.0.1"
         # The desktop app passes its chosen port via COW_WEB_PORT so its backend
         # never collides with a source-run web console (default 9899). This makes
         # the port a single source of truth owned by the Electron shell.
         port = int(os.environ.get("COW_WEB_PORT") or conf().get("web_port", 9899))
-        is_public_bind = host in ("0.0.0.0", "::")
 
         self._cleanup_stale_voice_recordings()
 
-        def _log_startup_banner():
+        def _log_startup_banner(scheme: str):
             """Announce the console. Only called once the socket is actually
             bound — printing it up front made a failed bind look like a
             successful startup in the logs."""
@@ -1576,21 +1628,21 @@ class WebChannel(ChatChannel):
             for idx, (name, label) in enumerate(channels, 1):
                 logger.info(f"[WebChannel]  {idx:>2}. {name:<{name_width}} - {label}")
             logger.info("[WebChannel] ✅ Web console is running")
-            logger.info(f"[WebChannel] 🌐 Local access: http://localhost:{port}")
-            if is_public_bind:
-                logger.info(f"[WebChannel] 🌍 Server access: http://YOUR_IP:{port} (replace YOUR_IP with your server IP)")
+            logger.info(f"[WebChannel] 🌐 Local access: {scheme}://localhost:{port}")
+            if host in ("0.0.0.0", "::"):
+                logger.info(f"[WebChannel] 🌍 Server access: {scheme}://YOUR_IP:{port} (replace YOUR_IP with your server IP)")
                 if not _is_password_enabled():
                     logger.info("[WebChannel] ⚠️  Listening on 0.0.0.0 without web_password set; set an access password in config.json for public deployment")
             else:
                 logger.info(f"[WebChannel] 🔒 Listening on {host} only (local access). For public access, set web_host to 0.0.0.0 and configure web_password")
 
-            # In desktop mode the Electron shell renders the UI, so don't pop a
-            # browser window (also avoids issues when running detached/headless).
-            if os.environ.get("COW_DESKTOP") != "1":
+            # The desktop and mobile apps render the UI themselves, so don't pop
+            # a browser window (also avoids issues when running detached/headless).
+            if not is_app_bundled():
                 try:
                     import webbrowser
-                    webbrowser.open(f"http://localhost:{port}")
-                    logger.debug(f"[WebChannel] Opened browser at http://localhost:{port}")
+                    webbrowser.open(f"{scheme}://localhost:{port}")
+                    logger.debug(f"[WebChannel] Opened browser at {scheme}://localhost:{port}")
                 except Exception as e:
                     logger.debug(f"[WebChannel] Could not open browser: {e}")
 
@@ -1620,30 +1672,57 @@ class WebChannel(ChatChannel):
         logging.getLogger("web").setLevel(logging.ERROR)
         logging.getLogger("web.httpserver").setLevel(logging.ERROR)
 
+        from channel.web.core.tls import resolve_tls_config
+
+        from channel.web.core.request_guard import guard_requests
+
         # Build WSGI app with middleware (same as runsimple but without print)
-        func = web.httpserver.StaticMiddleware(app.wsgifunc())
+        func = guard_requests(web.httpserver.StaticMiddleware(app.wsgifunc()))
         func = web.httpserver.LogMiddleware(func)
-        server = web.httpserver.WSGIServer((host, port), func)
-        server.daemon_threads = True
-        # Default request_queue_size(5) / timeout(10s) / numthreads(10) are
-        # too small: when SSE streams occupy many threads, the backlog fills
-        # and new connections get refused (ERR_CONNECTION_ABORTED).
-        server.request_queue_size = 128
-        server.timeout = 300
-        server.requests.min = 20
-        server.requests.max = 80
-        # Allow large attachments (screenshots, PDFs, short videos). cheroot's
-        # default is unlimited (0), but pin an explicit, generous cap so an
-        # oversized body fails with a clean 413 instead of a connection reset
-        # that surfaces in the client as an opaque "Failed to fetch".
-        try:
-            server.max_request_body_size = 512 * 1024 * 1024  # 512 MB
-        except Exception:
-            pass
+
+        # The app shells probe and load the console over plain http.
+        https_enabled = bool(conf().get("web_https_enabled", False)) and not is_app_bundled()
         # Expose the WSGI app so other channels can share it: WechatComAppChannel
         # merges its /wxcomapp/ routes with this app on port 9898, which is what
         # makes /auth/wecom/* (企微免密登录) reachable there.
         self._wsgi_func = func
+
+        try:
+            certfile, keyfile = resolve_tls_config(
+                https_enabled,
+                conf().get("web_ssl_certfile", ""),
+                conf().get("web_ssl_keyfile", ""),
+            )
+        except ValueError as e:
+            logger.error(f"[WebChannel] HTTPS misconfigured: {e}")
+            raise
+        def build(bind_host, bind_port):
+            server = web.httpserver.WSGIServer((bind_host, bind_port), func)
+            if certfile:
+                from cheroot.ssl.builtin import BuiltinSSLAdapter
+                server.ssl_adapter = BuiltinSSLAdapter(certfile, keyfile)
+            server.daemon_threads = True
+            # Default request_queue_size(5) / timeout(10s) / numthreads(10) are
+            # too small: when SSE streams occupy many threads, the backlog fills
+            # and new connections get refused (ERR_CONNECTION_ABORTED).
+            server.request_queue_size = 128
+            server.timeout = 300
+            server.requests.min = 20
+            server.requests.max = 80
+            # Allow large attachments (screenshots, PDFs, short videos). cheroot's
+            # default is unlimited (0), but pin an explicit, generous cap so an
+            # oversized body fails with a clean 413 instead of a connection reset
+            # that surfaces in the client as an opaque "Failed to fetch".
+            try:
+                server.max_request_body_size = 512 * 1024 * 1024  # 512 MB
+            except Exception:
+                pass
+            return server
+
+        scheme = "https" if certfile else "http"
+        if certfile:
+            logger.info("[WebChannel] 🔒 Serving the web console over HTTPS")
+        server = build(host, port)
         self._http_server = server
         # Reclaim orphaned SSE logs so disconnected clients don't leak memory.
         self._start_sse_janitor()
@@ -1655,15 +1734,137 @@ class WebChannel(ChatChannel):
             server.prepare()
         except OSError as e:
             _log_bind_failure(host, port, e)
-            raise
+            if not self._can_fall_back(host):
+                raise
+            logger.warning(f"[WebChannel] Falling back to 127.0.0.1:{port}")
+            host = "127.0.0.1"
+            server = build(host, port)
+            self._http_server = server
+            server.prepare()
+        from channel.web.api.integrations import record_listen
+        from channel.web.core import local_control
+        record_listen(host, port, scheme)
+        local_control.publish(host, port, scheme)
+        self._serve_loopback(build, host, port)
         SERVING.set()
-        _log_startup_banner()
+        _log_startup_banner(scheme)
+        while True:
+            try:
+                server.serve()
+            except (KeyboardInterrupt, SystemExit):
+                server.stop()
+                return
+            self._stop_loopback()
+            target, self._rebind_to = self._rebind_to, None
+            if not target or self._http_server is not server:
+                return
+            # serve() returns as soon as stop() begins; the old socket closes
+            # a moment later, and the port is not free until it has.
+            deadline = time.time() + 5
+            while getattr(server, "socket", None) is not None and time.time() < deadline:
+                time.sleep(0.05)
+            target, on_bound = target[:2], target[2]
+            server = self._bind_again(build, target, (host, port))
+            if server is None:
+                return
+            host, port = server.bind_addr[:2]
+            record_listen(host, port, scheme)
+            local_control.publish(host, port, scheme)
+            self._serve_loopback(build, host, port)
+            if (host, port) == target and on_bound:
+                try:
+                    on_bound()
+                except Exception as e:
+                    logger.warning(f"[WebChannel] Could not save the new address: {e}")
+
+    def rebind(self, host: str, port: int, on_bound=None) -> None:
+        """Listen on another address without restarting the process. Runs
+        once the current request has been answered, as stopping the server
+        closes its connections."""
+        server = self._http_server
+        if server is None:
+            return
+
+        def swap():
+            time.sleep(0.5)
+            with self._rebind_lock:
+                if self._http_server is not server or self._rebind_to:
+                    return
+                self._rebind_to = (host, port, on_bound)
+            server.stop()
+
+        threading.Thread(target=swap, daemon=True, name="web-rebind").start()
+
+    def relisten(self) -> None:
+        """Listen afresh on the current address. iOS may reclaim a suspended
+        app's listening socket, after which it accepts no connection, and the
+        mobile app runs this backend in its own process."""
+        server = self._http_server
+        if server is None:
+            return
+        host, port = server.bind_addr[:2]
+        logger.info(f"[WebChannel] Listening again on {host}:{port}")
+        self.rebind(host, port)
+
+    def _can_fall_back(self, host: str) -> bool:
+        """Whether a failed bind on ``host`` should start on 127.0.0.1 instead
+        of not at all: always in the desktop app, whose shell only needs
+        loopback, and elsewhere when the address is gone from this machine
+        (a custom IP after a network change)."""
+        from channel.web.api.integrations import can_bind, is_loopback_host
+
+        if is_loopback_host(host):
+            return False
+        return is_app_bundled() or not can_bind(host, 0)
+
+    def _bind_again(self, build, target: tuple, previous: tuple):
+        """Bind the new address, else go back to the previous one. The console
+        must stay reachable, so keep trying before giving up."""
+        fallbacks = [previous, ("127.0.0.1", previous[1])]
+        candidates = [target] + fallbacks
+        for attempt in range(30):
+            for bind_host, bind_port in candidates:
+                server = build(bind_host, bind_port)
+                try:
+                    server.prepare()
+                except OSError as e:
+                    if attempt == 0:
+                        _log_bind_failure(bind_host, bind_port, e)
+                    continue
+                self._http_server = server
+                logger.info(f"[WebChannel] Now listening on {bind_host}:{bind_port}")
+                return server
+            candidates = fallbacks
+            time.sleep(1)
+        logger.error("[WebChannel] Could not listen on any address, the console is unavailable")
+        self._http_server = None
+        return None
+
+    def _serve_loopback(self, build, host: str, port: int) -> None:
+        """The desktop app reaches its backend on 127.0.0.1, which listening
+        on one other address would cut off, so loopback is served alongside."""
+        from channel.web.api.integrations import is_loopback_host
+
+        if not is_app_bundled() or host in ("0.0.0.0", "::") or is_loopback_host(host):
+            return
+        server = build("127.0.0.1", port)
         try:
-            server.serve()
-        except (KeyboardInterrupt, SystemExit):
+            server.prepare()
+        except OSError as e:
+            _log_bind_failure("127.0.0.1", port, e)
+            return
+        self._loopback_server = server
+        threading.Thread(target=server.serve, daemon=True, name="web-loopback").start()
+
+    def _stop_loopback(self) -> None:
+        server, self._loopback_server = self._loopback_server, None
+        if server:
             server.stop()
 
     def stop(self):
+        from channel.web.core import local_control
+        local_control.withdraw()
+        self._stop_loopback()
         if self._http_server:
             try:
                 self._http_server.stop()
@@ -1671,3 +1872,10 @@ class WebChannel(ChatChannel):
             except Exception as e:
                 logger.warning(f"[WebChannel] Error stopping HTTP server: {e}")
             self._http_server = None
+
+
+def relisten() -> None:
+    """For the mobile app that embeds this backend: see WebChannel.relisten.
+    Does nothing until the console is serving, so it never builds the channel."""
+    if SERVING.is_set():
+        WebChannel().relisten()

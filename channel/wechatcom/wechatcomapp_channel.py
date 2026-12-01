@@ -19,9 +19,9 @@ from channel.wechatcom.wechatcomapp_client import WechatComAppClient
 from channel.wechatcom.wechatcomapp_message import WechatComAppMessage
 from common.i18n import t as _t
 from common.log import logger
-from common.media_download import MAX_FILE_BYTES, MAX_IMAGE_BYTES, download_bytes, download_to_file
+from common.media_download import MAX_FILE_BYTES, MAX_IMAGE_BYTES, download_bytes, download_to_file, remove_download
 from common.singleton import singleton
-from common.state_dir import tmp_dir
+from common import state_dir
 from common.utils import compress_imgfile, fsize, split_string_by_utf8_length, convert_webp_to_png, remove_markdown_symbol
 from config import conf
 from voice.audio_convert import any_to_amr, split_audio
@@ -66,16 +66,6 @@ def _zip_for_wecom(path: str) -> str:
         zf.write(path, arcname=os.path.basename(path))
     return zip_path
 
-
-
-def _media_tmp_path(prefix: str, ext: str = "") -> str:
-    """Path for a file reply that has to be fetched before it can be uploaded.
-
-    The convention the other channels follow: transient media sits in the
-    agent's managed tmp dir, not in a bare ``/tmp`` that resolves against a
-    different drive depending on where the process was launched.
-    """
-    return os.path.join(str(tmp_dir()), f"{prefix}_{uuid.uuid4().hex[:8]}{ext}")
 
 
 @singleton
@@ -166,6 +156,12 @@ class WechatComAppChannel(ChatChannel):
             except Exception as e:
                 logger.warning(f"[wechatcom] Error stopping HTTP server: {e}")
             self._http_server = None
+        # The client owns a token-refresh thread; a channel that is replaced by
+        # a restart must not leave it polling for a client nobody uses.
+        try:
+            self.client.close()
+        except Exception as e:
+            logger.warning(f"[wechatcom] Error stopping the token refresher: {e}")
 
     def send(self, reply: Reply, context: Context):
         receiver = context["receiver"]
@@ -174,20 +170,46 @@ class WechatComAppChannel(ChatChannel):
             texts = split_string_by_utf8_length(reply_text, MAX_UTF8_LEN)
             if len(texts) > 1:
                 logger.info("[wechatcom] text too long, split into {} parts".format(len(texts)))
+            # `ChatChannel._send` retries a raising `send()` from the first part,
+            # so a rejected middle part must not escape: that repeats every part
+            # that already reached the user. wechatpy raises on a non-zero
+            # errcode, which is exactly what used to bubble out of here.
+            # A partial failure is only logged; only a total failure raises,
+            # where nothing went out and the retry cannot duplicate anything.
+            # weixin_channel._send_text documents the same rule.
+            rejected = 0
+            reason = ""
             for i, text in enumerate(texts):
-                self.client.message.send_text(self.agent_id, receiver, text)
+                try:
+                    self.client.message.send_text(self.agent_id, receiver, text)
+                except Exception as e:
+                    rejected += 1
+                    reason = str(e)
+                    logger.error(
+                        "[wechatcom] failed to send text part {}/{}: {}".format(i + 1, len(texts), e))
                 if i != len(texts) - 1:
                     time.sleep(0.5)  # 休眠0.5秒，防止发送过快乱序
+            if rejected == len(texts):
+                raise RuntimeError(
+                    "[wechatcom] all {} text part(s) rejected for {}: {}".format(
+                        len(texts), receiver, reason))
+            if rejected:
+                logger.error(
+                    "[wechatcom] {}/{} text part(s) rejected for {}: {}".format(
+                        rejected, len(texts), receiver, reason))
             logger.info("[wechatcom] Do send text to {}: {}".format(receiver, reply_text))
         elif reply.type == ReplyType.VOICE:
+            owned = []
             try:
                 media_ids = []
                 file_path = reply.content
                 amr_file = os.path.splitext(file_path)[0] + ".amr"
+                owned += [file_path, amr_file]
                 any_to_amr(file_path, amr_file)
                 duration, files = split_audio(amr_file, 60 * 1000)
                 if len(files) > 1:
                     logger.info("[wechatcom] voice too long {}s > 60s , split into {} parts".format(duration / 1000.0, len(files)))
+                owned += files
                 for path in files:
                     # 上传后必须关闭句柄：Windows 上仍被占用的文件无法删除，
                     # 会让下面的临时文件清理静默失败（reply*.amr 残留）。
@@ -202,11 +224,12 @@ class WechatComAppChannel(ChatChannel):
             except WeChatClientException as e:
                 logger.error("[wechatcom] upload voice failed: {}".format(e))
                 return
-            for path in {file_path, amr_file, *files}:
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
+            finally:
+                for path in owned:
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
             for media_id in media_ids:
                 self.client.message.send_voice(self.agent_id, receiver, media_id)
                 time.sleep(1)
@@ -277,25 +300,30 @@ class WechatComAppChannel(ChatChannel):
             logger.warning("[wechatcom] unsupported reply type: {}, fallback to text".format(reply.type))
             self.client.message.send_text(self.agent_id, receiver, str(reply.content))
 
-    def _resolve_media_path(self, path_or_url: str) -> str:
-        """The local file behind a file reply: a ``file://`` path, a URL to
-        fetch, or a plain path. Empty when it cannot be resolved."""
+    def _resolve_media_path(self, path_or_url: str):
+        """Resolve a ``file://`` path, URL or plain path to a local file.
+
+        Returns ``(path, downloaded)``; ``downloaded`` is set only for a fetched
+        temp file the caller must remove. Both are empty when unresolvable.
+        """
         path = (path_or_url or "").strip()
+        downloaded = ""
         if path.startswith("file://"):
             path = path[7:]
         if path.startswith(("http://", "https://")):
             try:
                 ext = os.path.splitext(urlparse(path).path)[1] or ".bin"
-                local = _media_tmp_path("wechatcom_file", ext)
+                local = state_dir.tmp_file("wechatcom_file", ext)
                 download_to_file(path, local, MAX_FILE_BYTES, timeout=60, max_seconds=_MAX_REMOTE_FILE_SECONDS)
                 path = local
+                downloaded = local
             except Exception as e:
                 logger.error("[wechatcom] failed to fetch remote file: {}".format(type(e).__name__))
-                return ""
+                return "", ""
         if not os.path.exists(path):
             logger.error("[wechatcom] file not found: {}".format(path))
-            return ""
-        return path
+            return "", ""
+        return path, downloaded
 
     def _notify(self, receiver: str, text: str):
         """Tell the user something went wrong instead of failing silently."""
@@ -387,7 +415,7 @@ class WechatComAppChannel(ChatChannel):
 
     def _send_file(self, reply: Reply, receiver: str):
         """Upload a file or video reply and hand WeCom the media id."""
-        path = self._resolve_media_path(reply.content)
+        path, downloaded = self._resolve_media_path(reply.content)
         if not path:
             self.client.message.send_text(
                 self.agent_id, receiver,
@@ -399,39 +427,43 @@ class WechatComAppChannel(ChatChannel):
         # The bridge stamps the document's real name on the reply; a cloud
         # URL's last segment is a random hash and would rename the user's file.
         name = getattr(reply, "file_name", "") or os.path.basename(path)
-        send_path, send_name = self._fit_media_limit(path, name, media_type, receiver)
-        if not send_path:
-            return
-        send_size = os.path.getsize(send_path)
+        send_path = None
+        # Nothing sweeps the managed tmp dir, so a download is removed here
+        # (上游逻辑)；本地定制还会额外清理为压缩/打包产生的临时文件。
         try:
-            with open(send_path, "rb") as f:
-                response = self.client.media.upload(media_type, (send_name, f.read()))
-        except WeChatClientException as e:
-            logger.error("[wechatcom] upload {} failed: {} (name={}, size={})".format(
-                media_type, e, send_name, _human_size(send_size)))
-            self._notify(receiver, _t(
-                "[{name} 上传到企业微信失败：{err}]".format(name=send_name, err=e),
-                "[Uploading {name} to WeCom failed: {err}]".format(name=send_name, err=e)))
-            return
+            send_path, send_name = self._fit_media_limit(path, name, media_type, receiver)
+            if not send_path:
+                return
+            send_size = os.path.getsize(send_path)
+            try:
+                with open(send_path, "rb") as f:
+                    response = self.client.media.upload(media_type, (send_name, f.read()))
+            except WeChatClientException as e:
+                logger.error("[wechatcom] upload {} failed: {} (name={}, size={})".format(
+                    media_type, e, send_name, _human_size(send_size)))
+                self._notify(receiver, _t(
+                    "[{name} 上传到企业微信失败：{err}]".format(name=send_name, err=e),
+                    "[Uploading {name} to WeCom failed: {err}]".format(name=send_name, err=e)))
+                return
+            media_id = (response or {}).get("media_id") if isinstance(response, dict) else None
+            if not media_id:
+                logger.error("[wechatcom] upload {} returned no media_id: {}".format(media_type, response))
+                self._notify(receiver, _t(
+                    "[{name} 上传到企业微信后没拿到素材 ID，发送失败。]".format(name=send_name),
+                    "[{name} uploaded but WeCom returned no media id.]".format(name=send_name)))
+                return
+            if is_video:
+                self.client.message.send_video(self.agent_id, receiver, media_id)
+            else:
+                self.client.message.send_file(self.agent_id, receiver, media_id)
+            logger.info("[wechatcom] send{}={}, receiver={}".format(media_type.capitalize(), send_path, receiver))
         finally:
-            if send_path != path:
+            if send_path and send_path != path:
                 try:
                     os.remove(send_path)
                 except OSError:
                     pass
-        media_id = (response or {}).get("media_id") if isinstance(response, dict) else None
-        if not media_id:
-            logger.error("[wechatcom] upload {} returned no media_id: {}".format(media_type, response))
-            self._notify(receiver, _t(
-                "[{name} 上传到企业微信后没拿到素材 ID，发送失败。]".format(name=send_name),
-                "[{name} uploaded but WeCom returned no media id.]".format(name=send_name)))
-            return
-        if is_video:
-            self.client.message.send_video(self.agent_id, receiver, media_id)
-        else:
-            self.client.message.send_file(self.agent_id, receiver, media_id)
-        logger.info("[wechatcom] send{}={}, receiver={}".format(media_type.capitalize(), send_path, receiver))
-
+            remove_download(downloaded)
 
 
 class Query:

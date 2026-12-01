@@ -62,7 +62,7 @@ export const FieldTip: React.FC<{ tip: string }> = ({ tip }) => {
 
 export const Card: React.FC<{
   icon: React.ReactNode
-  title: string
+  title: React.ReactNode
   subtitle?: string
   // Optional trailing element on the header row (right-aligned), e.g. a small
   // secondary action such as the chat-fallback gear on the main model card.
@@ -281,8 +281,9 @@ export const Toggle: React.FC<{ checked: boolean; onChange: (v: boolean) => void
   </button>
 )
 
-export const TextInput: React.FC<React.InputHTMLAttributes<HTMLInputElement>> = (props) => (
+export const TextInput = React.forwardRef<HTMLInputElement, React.InputHTMLAttributes<HTMLInputElement>>((props, ref) => (
   <input
+    ref={ref}
     {...props}
     // Typed text is primary; the placeholder is the dim tertiary color at
     // reduced opacity so it never reads as a real value while filling in fields
@@ -291,7 +292,8 @@ export const TextInput: React.FC<React.InputHTMLAttributes<HTMLInputElement>> = 
       props.className || ''
     }`}
   />
-)
+))
+TextInput.displayName = 'TextInput'
 
 export const SaveRow: React.FC<{ status: string; onSave: () => void; label?: string }> = ({
   status,
@@ -311,6 +313,8 @@ export const SaveRow: React.FC<{ status: string; onSave: () => void; label?: str
 
 export const MASK_RE = /[*•]/
 
+const MODAL_WIDTH = { md: 'max-w-md', lg: 'max-w-2xl', xl: 'max-w-4xl' } as const
+
 export const Modal: React.FC<{
   open: boolean
   title: string
@@ -321,15 +325,19 @@ export const Modal: React.FC<{
   // (e.g. an owner chip), so it doesn't consume a full body row.
   headerRight?: React.ReactNode
   // Dialog width. 'md' (default) keeps the compact settings dialog; 'lg' gives
-  // form-heavy dialogs (e.g. the task editor) more breathing room.
-  size?: 'md' | 'lg'
+  // form-heavy dialogs (e.g. the task editor) more breathing room; 'xl' suits
+  // browsing dialogs that lay out a grid of cards.
+  size?: 'md' | 'lg' | 'xl'
   // Stack above another open modal. A confirm dialog spawned from inside a modal
   // (e.g. "delete this task?" over the task editor) must sit on top; both share
   // the base z-50 otherwise and the later-painted one wins, hiding the confirm.
   elevated?: boolean
 }> = ({ open, title, onClose, children, footer, headerRight, size = 'md', elevated = false }) => {
   if (!open) return null
-  return (
+  // Portaled to <body>: a modal opened from inside a panel with a
+  // backdrop-filter (glass themes) would otherwise be positioned and clipped
+  // relative to that panel instead of the window.
+  return createPortal(
     <div
       className={`fixed inset-0 ${elevated ? 'z-[60]' : 'z-50'} flex items-center justify-center bg-black/40 p-4`}
       onMouseDown={(e) => {
@@ -337,7 +345,7 @@ export const Modal: React.FC<{
       }}
     >
       <div
-        className={`w-full ${size === 'lg' ? 'max-w-2xl' : 'max-w-md'} rounded-card border border-default bg-elevated shadow-xl`}
+        className={`w-full ${MODAL_WIDTH[size]} rounded-card border border-default bg-elevated shadow-xl`}
       >
         <div className="flex items-center justify-between gap-3 px-5 py-4 border-b border-default">
           <h3 className="font-semibold text-content flex-shrink-0">{title}</h3>
@@ -351,10 +359,11 @@ export const Modal: React.FC<{
             </button>
           </div>
         </div>
-        <div className="px-5 py-4 space-y-4 max-h-[60vh] overflow-y-auto">{children}</div>
+        <div className={`px-5 py-4 space-y-4 overflow-y-auto ${size === 'xl' ? 'h-[70vh]' : 'max-h-[60vh]'}`}>{children}</div>
         {footer && <div className="flex items-center justify-end gap-2 px-5 py-3.5 border-t border-default">{footer}</div>}
       </div>
-    </div>
+    </div>,
+    document.body
   )
 }
 

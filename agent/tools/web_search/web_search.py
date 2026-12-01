@@ -1,72 +1,105 @@
-"""Web Search tool. Supports nine backends with a unified response format:
+"""Web Search tool. Supports eighteen backends with a unified response format:
+  - deepseek (https://api-docs.deepseek.com/guides/search, official Search API)
   - bocha   (https://open.bochaai.com)
   - zhipu   (https://docs.bigmodel.cn/cn/guide/tools/web-search)
   - qianfan (https://cloud.baidu.com/doc/qianfan/s/2mh4su4uy)
+  - cowagent (https://cowagent.ai, reuses the CowAgent model API key)
   - linkai  (https://link-ai.tech, fallback)
   - anysearch (https://anysearch.com)
   - serply  (https://serply.io, Google/Bing SERP API)
   - tavily  (https://tavily.com, AI-optimized search API)
+  - outcrawl (https://outcrawl.ai, scrape and search API for AI agents)
+  - firecrawl (https://www.firecrawl.dev/?utm_source=cowagent&utm_medium=integration, context API for AI agents)
+  - context (https://context.dev, web search with query-relevant Highlights)
+  - specstream (https://specstream.ai/docs/search-api, web search and page extraction API)
+  - olostep (https://docs.olostep.com, web search, scraping and crawling API for AI agents)
+  - searchapi (https://www.searchapi.io, Google SERP API)
   - searxng (https://docs.searxng.org, self-hosted meta search engine)
   - keenable (https://keenable.ai, keyless tier behind an explicit opt-in)
+  - serpapi (https://serpapi.com, Google organic search)
 
 Provider selection
   - strategy 'auto' (default): pick the first configured provider in the
-    canonical order [bocha, qianfan, zhipu, linkai, anysearch, serply,
-    tavily, searxng, keenable]. Keenable counts as configured with a key or with the explicit
-    `keenable_anonymous` opt-in (same contract as `anysearch_anonymous`). When
-    the caller passes an explicit `provider` it overrides the pick; an
-    invalid/unconfigured one silently falls back to the auto order.
+    canonical order [deepseek, bocha, qianfan, zhipu, cowagent, linkai, anysearch,
+    serply, tavily, outcrawl, firecrawl, context, specstream, olostep, searchapi, searxng, keenable, serpapi].
+    Keenable counts as configured with a key or with the explicit `keenable_anonymous` opt-in (same contract as
+    `anysearch_anonymous`). When the caller passes an explicit `provider`
+    it overrides the pick; an invalid/unconfigured one silently falls back
+    to the auto order.
   - strategy 'fixed': use the configured provider; if its credential is
     missing at call time, silently fall back to auto order (no card hint).
+  - tools.web_search.disabled_providers: providers excluded from search even
+    though their credential is present (e.g. a model vendor key that should
+    only serve chat).
 
 Credentials
   - bocha   : tools.web_search.bocha_api_key  ->  env BOCHA_API_KEY
   - zhipu   : conf.zhipu_ai_api_key            ->  env ZHIPUAI_API_KEY
   - qianfan : conf.qianfan_api_key             ->  env QIANFAN_API_KEY
+  - cowagent: conf.cowagent_api_key            ->  env COWAGENT_API_KEY
   - linkai  : conf.linkai_api_key              ->  env LINKAI_API_KEY
+  - deepseek: conf.deepseek_api_key           ->  env DEEPSEEK_API_KEY
   - anysearch : tools.web_search.anysearch_api_key  -> env ANYSEARCH_API_KEY
   - serply  : tools.web_search.serply_api_key  ->  env SERPLY_API_KEY
   - tavily  : tools.web_search.tavily_api_key  ->  env TAVILY_API_KEY
+  - outcrawl: tools.web_search.outcrawl_api_key  ->  env OUTCRAWL_API_KEY
+  - firecrawl: tools.web_search.firecrawl_api_key  ->  env FIRECRAWL_API_KEY
+  - context: tools.web_search.context_api_key  ->  env CONTEXT_DEV_API_KEY
+  - specstream: tools.web_search.specstream_api_key  ->  env SPECSTREAM_API_KEY
+  - olostep : tools.web_search.olostep_api_key  ->  env OLOSTEP_API_KEY
+  - searchapi: tools.web_search.searchapi_api_key  ->  env SEARCHAPI_API_KEY
   - searxng : tools.web_search.searxng_url     ->  env SEARXNG_URL
   - keenable: tools.web_search.keenable_api_key -> env KEENABLE_API_KEY (optional,
               only lifts the rate limits of the keyless public endpoint);
               keyless use is opt-in via tools.web_search.keenable_anonymous
+  - serpapi : tools.web_search.serpapi_api_key -> env SERPAPI_API_KEY
 """
 
 import json
 import math
 import os
 from typing import Any, Dict, List, Optional
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import requests
 
 from agent.tools.base_tool import BaseTool, ToolResult
+from agent.tools.utils import serpapi
 from common.log import logger
 from config import conf
 
 
 DEFAULT_TIMEOUT = 30
 
-# Canonical fallback order. Empirically ordered by Chinese real-time
+# Canonical fallback order. deepseek (official search, reuses the model key)
+# comes first; the rest are empirically ordered by Chinese real-time
 # quality + relevance: bocha (best overall), qianfan (best for hot news),
-# zhipu (strong on long-form articles), linkai (cloud aggregator),
+# zhipu (strong on long-form articles), cowagent and linkai (aggregators),
 # anysearch, serply (global Google/Bing SERP, last since it isn't
-# benchmarked against the Chinese-market providers above), tavily, searxng,
-# keenable (global index, keyless tier behind an explicit opt-in; placed last
-# so any provider the user paid for wins).
-PROVIDER_ORDER = ("bocha", "qianfan", "zhipu", "linkai", "anysearch", "serply", "tavily", "searxng", "keenable")
+# benchmarked against the Chinese-market providers above), tavily, outcrawl,
+# firecrawl, context, specstream, olostep, searchapi, searxng, keenable (global index, keyless tier behind an explicit
+# opt-in), then serpapi so it never displaces an existing auto route.
+PROVIDER_ORDER = ("deepseek", "bocha", "qianfan", "zhipu", "cowagent", "linkai", "anysearch", "serply", "tavily", "outcrawl", "firecrawl", "context", "specstream", "olostep", "searchapi", "searxng", "keenable", "serpapi")
 
 PROVIDER_LABELS = {
     "bocha":   "Bocha",
     "zhipu":   "Zhipu",
     "qianfan": "Baidu Qianfan",
+    "cowagent": "CowAgent",
     "linkai":  "LinkAI",
+    "deepseek": "DeepSeek",
     "anysearch": "AnySearch",
     "serply":  "Serply",
     "tavily":  "Tavily",
+    "outcrawl": "Outcrawl",
+    "firecrawl": "Firecrawl",
+    "context": "Context.dev",
+    "specstream": "SpecStream",
+    "olostep": "Olostep",
+    "searchapi": "SearchApi",
     "searxng": "SearXNG",
     "keenable": "Keenable",
+    "serpapi": "SerpApi",
 }
 
 
@@ -78,6 +111,14 @@ def _tools_web_search_conf() -> dict:
         return {}
     block = tools_cfg.get("web_search") or {}
     return block if isinstance(block, dict) else {}
+
+
+def deepseek_tools_url(api_base, name: str) -> str:
+    """DeepSeek tool endpoint under the configured deepseek_api_base."""
+    base = _conf_str(api_base, "https://api.deepseek.com/v1").rstrip("/")
+    if base.endswith("/v1"):
+        base = base[:-3]
+    return f"{base}/v1/tools/{name}"
 
 
 def _conf_str(value, default: str = "") -> str:
@@ -96,9 +137,15 @@ def _get_api_key(provider: str) -> str:
     if provider == "qianfan":
         key = _conf_str(conf().get("qianfan_api_key"), "")
         return key or os.environ.get("QIANFAN_API_KEY", "").strip()
+    if provider == "cowagent":
+        from models.cowagent_provider import resolve_cowagent_credentials
+        return resolve_cowagent_credentials()[0]
     if provider == "linkai":
         key = _conf_str(conf().get("linkai_api_key"), "")
         return key or os.environ.get("LINKAI_API_KEY", "").strip()
+    if provider == "deepseek":
+        key = _conf_str(conf().get("deepseek_api_key"), "")
+        return key or os.environ.get("DEEPSEEK_API_KEY", "").strip()
     if provider == "anysearch":
         key = _conf_str(_tools_web_search_conf().get("anysearch_api_key"), "")
         return key or os.environ.get("ANYSEARCH_API_KEY", "").strip()
@@ -108,20 +155,53 @@ def _get_api_key(provider: str) -> str:
     if provider == "tavily":
         key = _conf_str(_tools_web_search_conf().get("tavily_api_key"), "")
         return key or os.environ.get("TAVILY_API_KEY", "").strip()
+    if provider == "outcrawl":
+        key = _conf_str(_tools_web_search_conf().get("outcrawl_api_key"), "")
+        return key or os.environ.get("OUTCRAWL_API_KEY", "").strip()
+    if provider == "firecrawl":
+        key = _conf_str(_tools_web_search_conf().get("firecrawl_api_key"), "")
+        return key or os.environ.get("FIRECRAWL_API_KEY", "").strip()
+    if provider == "context":
+        key = _conf_str(_tools_web_search_conf().get("context_api_key"), "")
+        return key or os.environ.get("CONTEXT_DEV_API_KEY", "").strip()
+    if provider == "specstream":
+        key = _conf_str(_tools_web_search_conf().get("specstream_api_key"), "")
+        return key or os.environ.get("SPECSTREAM_API_KEY", "").strip()
+    if provider == "olostep":
+        key = _conf_str(_tools_web_search_conf().get("olostep_api_key"), "")
+        return key or os.environ.get("OLOSTEP_API_KEY", "").strip()
+    if provider == "searchapi":
+        key = _conf_str(_tools_web_search_conf().get("searchapi_api_key"), "")
+        return key or os.environ.get("SEARCHAPI_API_KEY", "").strip()
+    if provider == "serpapi":
+        return serpapi.api_key(conf())
     if provider == "keenable":
         key = _conf_str(_tools_web_search_conf().get("keenable_api_key"), "")
         return key or os.environ.get("KEENABLE_API_KEY", "").strip()
     return ""
 
 
+def anonymous_opt_in(value) -> bool:
+    """Whether a config value explicitly enables keyless search. Anything not
+    clearly "on" (e.g. the string "false") stays off, since it sends queries
+    to a third party."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value == 1
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes", "on")
+    return False
+
+
 def _anysearch_anonymous_enabled() -> bool:
     """Check if AnySearch anonymous mode is enabled via config."""
-    return bool(_tools_web_search_conf().get("anysearch_anonymous"))
+    return anonymous_opt_in(_tools_web_search_conf().get("anysearch_anonymous"))
 
 
 def _keenable_anonymous_enabled() -> bool:
     """Check if Keenable anonymous (keyless) mode is enabled via config."""
-    return bool(_tools_web_search_conf().get("keenable_anonymous"))
+    return anonymous_opt_in(_tools_web_search_conf().get("keenable_anonymous"))
 
 
 def _get_searxng_url() -> str:
@@ -130,13 +210,31 @@ def _get_searxng_url() -> str:
     return url or os.environ.get("SEARXNG_URL", "").strip()
 
 
+def parse_provider_list(raw) -> List[str]:
+    """Normalize a provider list config value (list, or comma-separated string)."""
+    if isinstance(raw, str):
+        raw = raw.split(",")
+    if not isinstance(raw, list):
+        return []
+    return [p.strip().lower() for p in raw if isinstance(p, str) and p.strip()]
+
+
+def disabled_providers() -> List[str]:
+    """Providers the user switched off for search while keeping their credential."""
+    return parse_provider_list(_tools_web_search_conf().get("disabled_providers"))
+
+
 def configured_providers() -> List[str]:
     """Configured providers in canonical order. anysearch and keenable qualify
-    with a real key OR an explicit anonymous opt-in (still last in fallback
-    order); nothing goes keyless unless the user turned it on. searxng
-    qualifies when an instance URL is configured."""
+    with a real key OR an explicit anonymous opt-in; nothing goes keyless
+    unless the user turned it on. searxng
+    qualifies when an instance URL is configured. Providers listed in
+    tools.web_search.disabled_providers are skipped."""
+    disabled = set(disabled_providers())
     result = []
     for p in PROVIDER_ORDER:
+        if p in disabled:
+            continue
         if _get_api_key(p):
             result.append(p)
         elif p == "anysearch" and _anysearch_anonymous_enabled():
@@ -159,6 +257,7 @@ class WebSearch(BaseTool):
     """Tool for searching the web across multiple providers."""
 
     name: str = "web_search"
+    external_content: bool = True
     description: str = "Search the web for real-time information. Returns titles, URLs, and snippets."
 
     params: dict = {
@@ -178,13 +277,15 @@ class WebSearch(BaseTool):
                     "Time range filter. Options: "
                     "'noLimit' (default), 'oneDay', 'oneWeek', 'oneMonth', 'oneYear', "
                     "or date range like '2025-01-01..2025-02-01'. "
-                    "Honored by bocha/zhipu/qianfan/linkai/keenable; ignored by anysearch."
+                    "Honored by bocha/zhipu/qianfan/linkai/deepseek/keenable; ignored by anysearch. "
+                    "DeepSeek has no native freshness parameter, so it is translated into the "
+                    "documented after:/before: query operators."
                 )
             },
             "summary": {
                 "type": "boolean",
                 "description": "Whether to include text summary for each result (default: false). "
-                               "Bocha/linkai/keenable only; ignored by anysearch."
+                               "Bocha/linkai/deepseek/keenable only; ignored by anysearch."
             }
         },
         "required": ["query"]
@@ -290,7 +391,7 @@ class WebSearch(BaseTool):
             return ToolResult.fail(
                 "Error: No search provider configured. "
                 "Configure one of BOCHA_API_KEY / zhipu_ai_api_key / qianfan_api_key / linkai_api_key / "
-                "anysearch_api_key / SERPLY_API_KEY / TAVILY_API_KEY / SEARXNG_URL."
+                "deepseek_api_key / anysearch_api_key / SERPLY_API_KEY / TAVILY_API_KEY / OUTCRAWL_API_KEY / FIRECRAWL_API_KEY / CONTEXT_DEV_API_KEY / SPECSTREAM_API_KEY / OLOSTEP_API_KEY / SEARCHAPI_API_KEY / SEARXNG_URL / SERPAPI_API_KEY."
             )
 
         # Always log the routing decision so multi-provider deployments can
@@ -310,18 +411,36 @@ class WebSearch(BaseTool):
                 return self._search_zhipu(query, count, freshness)
             if provider == "qianfan":
                 return self._search_qianfan(query, count, freshness)
+            if provider == "cowagent":
+                return self._search_cowagent(query, count, freshness, summary)
             if provider == "linkai":
-                return self._search_linkai(query, count, freshness)
+                return self._search_linkai(query, count, freshness, summary)
+            if provider == "deepseek":
+                return self._search_deepseek(query, count, freshness, summary)
             if provider == "anysearch":
                 return self._search_anysearch(query, count, freshness, summary)
             if provider == "serply":
                 return self._search_serply(query, count)
             if provider == "tavily":
                 return self._search_tavily(query, count)
+            if provider == "outcrawl":
+                return self._search_outcrawl(query, count)
+            if provider == "firecrawl":
+                return self._search_firecrawl(query, count)
+            if provider == "context":
+                return self._search_context(query, count)
+            if provider == "specstream":
+                return self._search_specstream(query, count)
+            if provider == "olostep":
+                return self._search_olostep(query, count)
+            if provider == "searchapi":
+                return self._search_searchapi(query, count)
             if provider == "searxng":
                 return self._search_searxng(query, count)
             if provider == "keenable":
                 return self._search_keenable(query, count, freshness, summary)
+            if provider == "serpapi":
+                return self._search_serpapi(query, count)
             return ToolResult.fail(f"Error: Unknown provider '{provider}'")
         except requests.Timeout:
             return ToolResult.fail(f"Error: Search request timed out after {DEFAULT_TIMEOUT}s")
@@ -363,7 +482,8 @@ class WebSearch(BaseTool):
             msg = data.get("msg") or "Unknown error"
             return ToolResult.fail(f"Error: bocha API error (code={api_code}): {msg}")
 
-        pages = (data.get("data") or {}).get("webPages", {}).get("value", []) or []
+        # No-result queries come back with "webPages": null, not a missing key.
+        pages = ((data.get("data") or {}).get("webPages") or {}).get("value", []) or []
         results = []
         for p in pages:
             item = {
@@ -376,7 +496,7 @@ class WebSearch(BaseTool):
             if p.get("summary"):
                 item["summary"] = p["summary"]
             results.append(item)
-        total = (data.get("data") or {}).get("webPages", {}).get("totalEstimatedMatches", len(results))
+        total = ((data.get("data") or {}).get("webPages") or {}).get("totalEstimatedMatches", len(results))
         return ToolResult.success({
             "query": query, "backend": "bocha",
             "total": total, "count": len(results), "results": results,
@@ -518,7 +638,7 @@ class WebSearch(BaseTool):
     # LinkAI (plugin)
     # ------------------------------------------------------------------
 
-    def _search_linkai(self, query: str, count: int, freshness: str) -> ToolResult:
+    def _search_linkai(self, query: str, count: int, freshness: str, summary: bool) -> ToolResult:
         api_key = _get_api_key("linkai")
         api_base = (conf().get("linkai_api_base") or "https://api.link-ai.tech").rstrip("/")
         url = f"{api_base}/v1/plugin/execute"
@@ -526,7 +646,9 @@ class WebSearch(BaseTool):
         from common.utils import get_cloud_headers
         headers = get_cloud_headers(api_key)
 
-        payload = {"code": "web-search", "args": {"query": query, "count": count, "freshness": freshness}}
+        payload = {"code": "web-search",
+                   "args": {"query": query, "count": count, "freshness": freshness,
+                            "summary": bool(summary)}}
         logger.debug(f"[WebSearch] linkai: query='{query}', count={count}")
         resp = requests.post(url, headers=headers, json=payload, timeout=DEFAULT_TIMEOUT)
 
@@ -550,30 +672,158 @@ class WebSearch(BaseTool):
                     "total": 1, "count": 1, "results": [{"content": raw}],
                 })
 
-        if isinstance(raw, dict):
-            pages = (raw.get("webPages") or {}).get("value", []) or []
-            if pages:
-                results = []
-                for p in pages:
-                    item = {
-                        "title": p.get("name", ""),
-                        "url": p.get("url", ""),
-                        "snippet": p.get("snippet", ""),
-                        "siteName": p.get("siteName", ""),
-                        "datePublished": p.get("datePublished") or p.get("dateLastCrawled", ""),
-                    }
-                    if p.get("summary"):
-                        item["summary"] = p["summary"]
-                    results.append(item)
-                total = (raw.get("webPages") or {}).get("totalEstimatedMatches", len(results))
-                return ToolResult.success({
-                    "query": query, "backend": "linkai",
-                    "total": total, "count": len(results), "results": results,
-                })
+        if isinstance(raw, dict) and "webPages" in raw:
+            # Same shape bocha documents: a no-result query comes back with
+            # `"webPages": null` or an empty `value`, not with a missing key.
+            # Reporting that as one hit made the model answer "found 1 result"
+            # with nothing to cite, so an empty page has to stay empty.
+            web_pages = raw.get("webPages") or {}
+            pages = web_pages.get("value", []) or []
+            results = []
+            for p in pages:
+                item = {
+                    "title": p.get("name", ""),
+                    "url": p.get("url", ""),
+                    "snippet": p.get("snippet", ""),
+                    "siteName": p.get("siteName", ""),
+                    "datePublished": p.get("datePublished") or p.get("dateLastCrawled", ""),
+                }
+                if p.get("summary"):
+                    item["summary"] = p["summary"]
+                results.append(item)
+            total = web_pages.get("totalEstimatedMatches", len(results))
+            return ToolResult.success({
+                "query": query, "backend": "linkai",
+                "total": total, "count": len(results), "results": results,
+            })
 
         return ToolResult.success({
             "query": query, "backend": "linkai",
             "total": 1, "count": 1, "results": [{"content": str(raw)}],
+        })
+
+    # ------------------------------------------------------------------
+    # CowAgent (POST {api_base}/search)
+    # ------------------------------------------------------------------
+
+    def _search_cowagent(self, query: str, count: int, freshness: str, summary: bool) -> ToolResult:
+        from models.cowagent_provider import resolve_cowagent_credentials
+        api_key, api_base = resolve_cowagent_credentials()
+        payload = {
+            "query": query,
+            "count": max(1, min(int(count or 10), 50)),
+            "freshness": freshness or "noLimit",
+            "summary": bool(summary),
+        }
+        logger.debug(f"[WebSearch] cowagent: query='{query}', count={payload['count']}")
+        resp = requests.post(
+            f"{api_base}/search",
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json=payload,
+            timeout=DEFAULT_TIMEOUT,
+        )
+        try:
+            data = resp.json()
+        except ValueError:
+            data = {}
+        if resp.status_code != 200:
+            err = data.get("error") if isinstance(data, dict) else None
+            msg = err.get("message") if isinstance(err, dict) else ""
+            if resp.status_code == 401:
+                return ToolResult.fail(f"Error: Invalid CowAgent API key. {msg}".rstrip())
+            return ToolResult.fail(f"Error: CowAgent API returned HTTP {resp.status_code}. {msg}".rstrip())
+
+        results = []
+        for p in (data.get("results") or []) if isinstance(data, dict) else []:
+            item = {
+                "title": p.get("title", ""),
+                "url": p.get("url", ""),
+                "snippet": p.get("snippet", ""),
+                "siteName": p.get("site_name", ""),
+                "datePublished": p.get("published_at", ""),
+            }
+            if p.get("summary"):
+                item["summary"] = p["summary"]
+            results.append(item)
+        return ToolResult.success({
+            "query": query, "backend": "cowagent",
+            "total": len(results), "count": len(results), "results": results,
+        })
+
+    # ------------------------------------------------------------------
+    # DeepSeek (official Search API)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _deepseek_build_query(query: str, freshness: str) -> str:
+        """Translate the shared freshness vocabulary into DeepSeek's query
+        operators. The Search API has no freshness parameter; the docs define
+        after:/before: operators (YYYY or YYYY-MM-DD), so the time filter is
+        appended to the query instead of being dropped silently."""
+        if not freshness or freshness == "noLimit":
+            return query
+        delta_days = {"oneDay": 1, "oneWeek": 7, "oneMonth": 30, "oneYear": 365}.get(freshness)
+        if delta_days:
+            from datetime import datetime, timedelta
+            after = (datetime.now() - timedelta(days=delta_days)).strftime("%Y-%m-%d")
+            return f"{query} after:{after}"
+        start, sep, end = freshness.partition("..")
+        if sep and start.strip() and end.strip():
+            return f"{query} after:{start.strip()} before:{end.strip()}"
+        return query
+
+    def _search_deepseek(self, query: str, count: int, freshness: str, summary: bool) -> ToolResult:
+        api_key = _get_api_key("deepseek")
+        url = deepseek_tools_url(conf().get("deepseek_api_base"), "search")
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        payload: Dict[str, Any] = {
+            "query": self._deepseek_build_query(query, freshness),
+            "count": max(1, min(int(count or 10), 50)),
+        }
+
+        logger.debug(f"[WebSearch] deepseek: query='{payload['query']}', count={payload['count']}")
+        resp = requests.post(url, headers=headers, json=payload, timeout=DEFAULT_TIMEOUT)
+
+        if resp.status_code == 401:
+            return ToolResult.fail("Error: Invalid DeepSeek API key.")
+        if resp.status_code == 402:
+            return ToolResult.fail("Error: DeepSeek API — insufficient balance. Top up at https://platform.deepseek.com")
+        if resp.status_code == 429:
+            return ToolResult.fail("Error: DeepSeek Search API rate limit reached (5 QPS per account).")
+        if resp.status_code != 200:
+            return ToolResult.fail(f"Error: DeepSeek Search API returned HTTP {resp.status_code}: {resp.text[:200]}")
+
+        data = resp.json()
+        # Business-level errors use the OpenAI-compatible {"error": {...}}
+        # envelope, with param always null.
+        if isinstance(data, dict) and data.get("error"):
+            err = data["error"] or {}
+            return ToolResult.fail(f"Error: DeepSeek Search returned {err.get('code')}: {err.get('message', '')}")
+
+        items = data.get("results") or []
+        results = []
+        for it in items:
+            item = {
+                "title": it.get("title", ""),
+                "url": it.get("url", ""),
+                "snippet": it.get("snippet", ""),
+                "siteName": it.get("site_name") or "",
+                "datePublished": it.get("date") or "",
+                # DeepSeek-specific signals, kept for callers that want them.
+                "authority": it.get("authority"),
+                "rerank_score": it.get("rerank_score"),
+            }
+            # The API always returns a long summary; only surface it when the
+            # caller asked for summaries, matching the shared `summary` flag.
+            if summary and it.get("summary"):
+                item["summary"] = it["summary"]
+            results.append(item)
+        return ToolResult.success({
+            "query": query, "backend": "deepseek",
+            "total": len(results), "count": len(results), "results": results,
         })
 
     def _search_anysearch(self, query: str, count: int, freshness: str = "noLimit", summary: bool = False) -> ToolResult:
@@ -913,6 +1163,320 @@ class WebSearch(BaseTool):
             })
         return ToolResult.success({
             "query": query, "backend": "tavily",
+            "total": len(results), "count": len(results), "results": results,
+        })
+
+    # ------------------------------------------------------------------
+    # Outcrawl
+    # ------------------------------------------------------------------
+
+    def _search_outcrawl(self, query: str, count: int) -> ToolResult:
+        api_key = _get_api_key("outcrawl")
+        url = "https://api.outcrawl.ai/v1/search"
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        limit = max(1, min(int(count or 10), 20))
+        payload: Dict[str, Any] = {"query": query, "limit": limit}
+
+        logger.debug(f"[WebSearch] outcrawl: query='{query}', limit={limit}")
+        resp = requests.post(url, headers=headers, json=payload, timeout=DEFAULT_TIMEOUT)
+
+        if resp.status_code == 401:
+            return ToolResult.fail("Error: Invalid Outcrawl API key.")
+        if resp.status_code == 429:
+            return ToolResult.fail("Error: Outcrawl API rate limit reached.")
+        if resp.status_code != 200:
+            return ToolResult.fail(f"Error: Outcrawl API returned HTTP {resp.status_code}: {resp.text[:200]}")
+
+        data = resp.json()
+        results = []
+        for it in data.get("hits") or []:
+            results.append({
+                "title": it.get("title", ""),
+                "url": it.get("url", ""),
+                "snippet": it.get("snippet", ""),
+            })
+        return ToolResult.success({
+            "query": query, "backend": "outcrawl",
+            "total": len(results), "count": len(results), "results": results,
+        })
+
+    # ------------------------------------------------------------------
+    # Firecrawl
+    # ------------------------------------------------------------------
+
+    def _search_firecrawl(self, query: str, count: int) -> ToolResult:
+        api_key = _get_api_key("firecrawl")
+        url = "https://api.firecrawl.dev/v2/search"
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        limit = max(1, min(int(count or 10), 20))
+        payload: Dict[str, Any] = {"query": query, "limit": limit, "origin": "cowagent"}
+
+        logger.debug(f"[WebSearch] firecrawl: query='{query}', limit={limit}")
+        resp = requests.post(url, headers=headers, json=payload, timeout=DEFAULT_TIMEOUT)
+
+        if resp.status_code == 401:
+            return ToolResult.fail("Error: Invalid Firecrawl API key.")
+        if resp.status_code == 402:
+            return ToolResult.fail("Error: Firecrawl API credits exhausted.")
+        if resp.status_code == 429:
+            return ToolResult.fail("Error: Firecrawl API rate limit reached.")
+        if resp.status_code != 200:
+            return ToolResult.fail(f"Error: Firecrawl API returned HTTP {resp.status_code}: {resp.text[:200]}")
+
+        data = resp.json()
+        if data.get("success") is False:
+            return ToolResult.fail(f"Error: Firecrawl API error: {data.get('error') or 'unknown error'}")
+        results = []
+        for it in (data.get("data") or {}).get("web") or []:
+            results.append({
+                "title": it.get("title", ""),
+                "url": it.get("url", ""),
+                "snippet": it.get("description", ""),
+            })
+        return ToolResult.success({
+            "query": query, "backend": "firecrawl",
+            "total": len(results), "count": len(results), "results": results,
+        })
+
+    # ------------------------------------------------------------------
+    # Context.dev
+    # ------------------------------------------------------------------
+
+    def _search_context(self, query: str, count: int) -> ToolResult:
+        if len(query) > 500:
+            return ToolResult.fail("Error: Context.dev search queries must be at most 500 characters.")
+        try:
+            resp = requests.post(
+                "https://api.context.dev/v1/web/search",
+                headers={"Authorization": f"Bearer {_get_api_key('context')}", "Content-Type": "application/json"},
+                json={
+                    "query": query, "numResults": count,
+                    "highlightsOptions": {"enabled": True, "maxCharacters": 1000},
+                    "timeoutOpts": {"milliseconds": 25000, "behavior": "fail"},
+                },
+                timeout=DEFAULT_TIMEOUT, allow_redirects=False,
+            )
+            if resp.status_code != 200:
+                reason = {
+                    401: "Invalid Context.dev API key.",
+                    402: "Context.dev API credits exhausted.",
+                    403: "Context.dev API access denied.",
+                    429: "Context.dev API rate limit reached.",
+                }.get(resp.status_code, f"Context.dev API returned HTTP {resp.status_code}.")
+                return ToolResult.fail(f"Error: {reason}")
+            data = resp.json()
+            if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+                return ToolResult.fail("Error: Context.dev returned an invalid search response.")
+            if data.get("partial", False) is not False:
+                return ToolResult.fail("Error: Context.dev returned incomplete search results. Try again.")
+            results = []
+            for item in data["results"][:count]:
+                if not isinstance(item, dict) or not isinstance(item.get("title"), str) or not isinstance(item.get("url"), str):
+                    return ToolResult.fail("Error: Context.dev returned an invalid search result.")
+                title, url = item["title"].strip(), item["url"].strip()
+                parsed_url = urlsplit(url)
+                if not title or parsed_url.scheme not in ("http", "https") or not parsed_url.hostname or parsed_url.username or parsed_url.password:
+                    return ToolResult.fail("Error: Context.dev returned an invalid source URL or title.")
+                highlights = item.get("highlights")
+                snippet = ""
+                if highlights is not None:
+                    if not isinstance(highlights, dict) or highlights.get("code") not in (
+                        "SUCCESS", "NOT_REQUESTED", "TIMEOUT", "CONTENT_TOO_LARGE", "WEBSITE_ACCESS_ERROR", "WEBSITE_BLOCKED", "ERROR",
+                    ):
+                        return ToolResult.fail("Error: Context.dev returned invalid Highlights.")
+                    if highlights["code"] == "SUCCESS":
+                        passages = highlights.get("highlights")
+                        if not isinstance(passages, list) or any(not isinstance(passage, str) for passage in passages):
+                            return ToolResult.fail("Error: Context.dev returned invalid Highlights.")
+                        snippet = "\n".join(passage.strip() for passage in passages).strip()
+                if not snippet:
+                    description = item.get("description")
+                    if description is not None and not isinstance(description, str):
+                        return ToolResult.fail("Error: Context.dev returned an invalid search description.")
+                    snippet = "[Highlights unavailable; search description only.] " + (description or "")
+                results.append({"title": title, "url": url, "snippet": snippet})
+            return ToolResult.success({
+                "query": query, "backend": "context",
+                "total": len(results), "count": len(results), "results": results,
+            })
+        except requests.Timeout:
+            return ToolResult.fail(f"Error: Context.dev search timed out after {DEFAULT_TIMEOUT}s.")
+        except Exception:
+            # Transport and validation exceptions can contain credentials or upstream payloads.
+            return ToolResult.fail("Error: Context.dev search failed. Check your API key and provider availability.")
+
+    # ------------------------------------------------------------------
+    # SpecStream
+    # ------------------------------------------------------------------
+
+    def _search_specstream(self, query: str, count: int) -> ToolResult:
+        api_key = _get_api_key("specstream")
+        url = "https://api.specstream.ai/v1/web-search"
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Accept": "application/json",
+        }
+        # The API has no result-count parameter, so the list is trimmed here.
+        limit = max(1, min(int(count or 10), 20))
+
+        logger.debug(f"[WebSearch] specstream: query='{query}', limit={limit}")
+        resp = requests.get(url, headers=headers, params={"q": query}, timeout=DEFAULT_TIMEOUT)
+
+        if resp.status_code == 401:
+            return ToolResult.fail("Error: Invalid SpecStream API key.")
+        if resp.status_code == 402:
+            return ToolResult.fail("Error: SpecStream balance is empty. Add funds at https://specstream.ai")
+        if resp.status_code == 503:
+            retry_after = (resp.headers or {}).get("Retry-After")
+            suffix = f" Retry after {retry_after} seconds." if retry_after else ""
+            return ToolResult.fail(f"Error: SpecStream API is temporarily unavailable.{suffix}")
+        if resp.status_code != 200:
+            return ToolResult.fail(f"Error: SpecStream API returned HTTP {resp.status_code}: {resp.text[:200]}")
+
+        data = (resp.json() or {}).get("data") or {}
+        results = []
+        for it in (data.get("sources") or [])[:limit]:
+            results.append({
+                "title": it.get("title") or "",
+                "url": it.get("url") or "",
+                "snippet": it.get("snippet") or "",
+                "siteName": it.get("site") or "",
+                "datePublished": it.get("published") or "",
+            })
+        return ToolResult.success({
+            "query": query, "backend": "specstream",
+            "total": len(results), "count": len(results), "results": results,
+        })
+
+    # ------------------------------------------------------------------
+    # Olostep
+    # ------------------------------------------------------------------
+
+    def _search_olostep(self, query: str, count: int) -> ToolResult:
+        api_key = _get_api_key("olostep")
+        url = "https://api.olostep.com/v1/searches"
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        # The API accepts a limit of 1 to 25 and answers HTTP 400 above that.
+        limit = max(1, min(int(count or 10), 25))
+        payload: Dict[str, Any] = {"query": query, "limit": limit}
+
+        logger.debug(f"[WebSearch] olostep: query='{query}', limit={limit}")
+        resp = requests.post(url, headers=headers, json=payload, timeout=DEFAULT_TIMEOUT)
+
+        if resp.status_code == 401:
+            return ToolResult.fail("Error: Invalid Olostep API key.")
+        if resp.status_code == 402:
+            return ToolResult.fail("Error: Olostep API key is invalid or out of credits. Check https://www.olostep.com/dashboard")
+        if resp.status_code == 429:
+            return ToolResult.fail("Error: Olostep API rate limit reached.")
+        if resp.status_code != 200:
+            return ToolResult.fail(f"Error: Olostep API returned HTTP {resp.status_code}: {resp.text[:200]}")
+
+        data = (resp.json() or {}).get("result") or {}
+        results = []
+        for it in data.get("links") or []:
+            results.append({
+                "title": it.get("title") or "",
+                "url": it.get("url") or "",
+                "snippet": it.get("description") or "",
+            })
+        return ToolResult.success({
+            "query": query, "backend": "olostep",
+            "total": len(results), "count": len(results), "results": results,
+        })
+
+    # ------------------------------------------------------------------
+    # SearchApi
+    # ------------------------------------------------------------------
+
+    def _search_searchapi(self, query: str, count: int) -> ToolResult:
+        api_key = _get_api_key("searchapi")
+        url = "https://www.searchapi.io/api/v1/search"
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Accept": "application/json",
+        }
+        # Google no longer honors a per-request result count, so the API
+        # returns one page (about 10 organic results) and the list is trimmed
+        # here. Only engine and q are sent; the key never travels in the URL.
+        limit = max(1, min(int(count or 10), 50))
+
+        logger.debug(f"[WebSearch] searchapi: query='{query}', limit={limit}")
+        resp = requests.get(url, headers=headers, params={"engine": "google", "q": query}, timeout=DEFAULT_TIMEOUT)
+
+        if resp.status_code == 401:
+            return ToolResult.fail("Error: Invalid SearchApi API key.")
+        if resp.status_code == 429:
+            return ToolResult.fail("Error: SearchApi rate limit reached.")
+        if resp.status_code != 200:
+            return ToolResult.fail(f"Error: SearchApi returned HTTP {resp.status_code}: {resp.text[:200]}")
+
+        data = resp.json() or {}
+        results = []
+        for it in (data.get("organic_results") or [])[:limit]:
+            results.append({
+                "title": it.get("title") or "",
+                "url": it.get("link") or "",
+                "snippet": it.get("snippet") or "",
+                "siteName": it.get("source") or "",
+                "datePublished": it.get("date") or "",
+            })
+        return ToolResult.success({
+            "query": query, "backend": "searchapi",
+            "total": len(results), "count": len(results), "results": results,
+        })
+
+    # ------------------------------------------------------------------
+    # SerpApi
+    # ------------------------------------------------------------------
+
+    def _search_serpapi(self, query: str, count: int) -> ToolResult:
+        key = _get_api_key("serpapi")
+        try:
+            data = serpapi.request_json({"engine": "google", "q": query}, key,
+                                        connect_timeout=DEFAULT_TIMEOUT, read_timeout=DEFAULT_TIMEOUT,
+                                        max_bytes=2 * 1024 * 1024, read_seconds=DEFAULT_TIMEOUT)
+        except serpapi.SerpApiError as e:
+            return ToolResult.fail(f"Error: {e}")
+
+        pages = data.get("organic_results", [] if "search_metadata" in data else None)
+        if not isinstance(pages, list):
+            return ToolResult.fail("Error: Invalid SerpApi organic results.")
+        results = []
+        for page in pages:
+            if not isinstance(page, dict):
+                continue
+            url = serpapi.text(page.get("link"), key)
+            try:
+                parsed = urlsplit(url)
+                if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                    continue
+            except ValueError:
+                continue
+            results.append({
+                "title": serpapi.text(page.get("title"), key), "url": url,
+                "snippet": serpapi.text(page.get("snippet"), key),
+                "siteName": serpapi.text(page.get("source"), key),
+                "datePublished": serpapi.text(page.get("date"), key),
+            })
+            if len(results) >= min(count, 10):
+                break
+        if pages and not results:
+            return ToolResult.fail("Error: No usable links in SerpApi organic results.")
+        return ToolResult.success({
+            "query": serpapi.text(query, key), "backend": "serpapi",
             "total": len(results), "count": len(results), "results": results,
         })
 

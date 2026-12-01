@@ -13,21 +13,25 @@ from common.sorted_dict import SortedDict
 from config import write_plugin_config, get_data_root, get_resource_root
 
 from .event import *
+from common.deployment import is_desktop, is_mobile
 
 
 def _plugins_resource_dir():
     """Read-only plugins source dir. In a frozen bundle it lives under the
-    resource root (sys._MEIPASS); from source it's the CWD-relative ./plugins."""
+    resource root (sys._MEIPASS); a mobile app keeps its kernel sources apart
+    from the working directory; from source it's the CWD-relative ./plugins."""
     if getattr(sys, "frozen", False):
         return os.path.join(get_resource_root(), "plugins")
+    if is_mobile():
+        return os.path.dirname(os.path.abspath(__file__))
     return "./plugins"
 
 
 def _plugins_data_dir():
     """Writable dir for plugin runtime config (plugins.json). In a frozen
-    bundle the resource dir is read-only, so redirect writes to the data root
-    (~/.cow); from source it stays the CWD-relative ./plugins."""
-    if getattr(sys, "frozen", False):
+    bundle or a mobile app the resource dir is read-only, so redirect writes to
+    the data root (~/.cow); from source it stays the CWD-relative ./plugins."""
+    if getattr(sys, "frozen", False) or is_mobile():
         d = os.path.join(get_data_root(), "plugins")
         os.makedirs(d, exist_ok=True)
         return d
@@ -36,6 +40,14 @@ def _plugins_data_dir():
 
 @singleton
 class PluginManager:
+    """Plugin system v1, event based.
+
+    Deprecated: new plugins should use plugin system v2 in ``agent.plugin``
+    (a ``plugin.yaml`` manifest plus ``apply(ctx)``), which can also provide
+    tools, skills, MCP servers, channels and model providers. This manager
+    keeps working for existing plugins and will be removed in a later version.
+    """
+
     def __init__(self):
         self.plugins = SortedDict(lambda k, v: v.priority, reverse=True)
         self.listening_plugins = {}
@@ -58,7 +70,7 @@ class PluginManager:
             # 首次启动写入 plugins.json 时即为关闭状态，避免拦截用户消息。
             plugincls.enabled = kwargs.get("enabled", True)
             if self.current_plugin_path == None:
-                raise Exception("Plugin path not set")
+                raise RuntimeError("Plugin path not set")
             self.plugins[name.upper()] = plugincls
             logger.debug("Plugin %s_v%s registered, path=%s" % (name, plugincls.version, plugincls.path))
 
@@ -249,6 +261,8 @@ class PluginManager:
                 if name in self.instances:
                     self.instances[name].handlers.clear()
                 self.instances[name] = instance
+                for event in self.listening_plugins:
+                    self.listening_plugins[event] = [plugin for plugin in self.listening_plugins[event] if plugin != name]
                 for event in instance.handlers:
                     if event not in self.listening_plugins:
                         self.listening_plugins[event] = []
@@ -285,7 +299,7 @@ class PluginManager:
         plugins.json (bundle default or user copy) says. Runs after scan (which
         syncs enabled from plugins.json) and before activate, so denied plugins
         are never instantiated and never write into the read-only bundle."""
-        if os.environ.get("COW_DESKTOP") != "1":
+        if not is_desktop():
             return
         for name in list(self.plugins.keys()):
             if name.upper() in self.DESKTOP_DISABLED_PLUGINS and self.plugins[name].enabled:
@@ -392,12 +406,19 @@ class PluginManager:
             except Exception as e:
                 logger.error("Failed to install plugin, {}".format(e))
                 return False, "安装插件失败，请检查仓库地址是否正确"
-        dirname = os.path.join("./plugins", match.group(4))
+        # Only the last path segment names the clone directory, so subgroup
+        # URLs still work and nothing can point it outside ./plugins.
+        repo_name = match.group(4).rsplit("/", 1)[-1]
+        if repo_name in (".", "..") or not re.match(r"^[A-Za-z0-9_.-]+$", repo_name):
+            return False, "安装插件失败，仓库地址不合法"
+        dirname = os.path.join("./plugins", repo_name)
         try:
             repo = porcelain.clone(repo, dirname, checkout=True)
-            if os.path.exists(os.path.join(dirname, "requirements.txt")):
+            requirements_path = os.path.join(dirname, "requirements.txt")
+            if os.path.exists(requirements_path):
                 logger.info("detect requirements.txt，installing...")
-            pkgmgr.install_requirements(os.path.join(dirname, "requirements.txt"))
+                if pkgmgr.install_requirements(requirements_path):
+                    return False, "安装插件失败，依赖安装失败，请手动执行 pip install -r " + requirements_path
             return True, "安装插件成功，请使用 #scanp 命令扫描插件或重启程序，开启前请检查插件是否需要配置"
         except Exception as e:
             logger.error("Failed to install plugin, {}".format(e))
@@ -430,9 +451,11 @@ class PluginManager:
         dirname = self.plugins[name].path
         try:
             porcelain.pull(dirname, "origin")
-            if os.path.exists(os.path.join(dirname, "requirements.txt")):
+            requirements_path = os.path.join(dirname, "requirements.txt")
+            if os.path.exists(requirements_path):
                 logger.info("detect requirements.txt，installing...")
-            pkgmgr.install_requirements(os.path.join(dirname, "requirements.txt"))
+                if pkgmgr.install_requirements(requirements_path):
+                    return False, "更新插件失败，依赖安装失败，请手动执行 pip install -r " + requirements_path
             return True, "更新插件成功，请重新运行程序"
         except Exception as e:
             logger.error("Failed to update plugin, {}".format(e))

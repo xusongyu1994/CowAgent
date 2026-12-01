@@ -20,6 +20,12 @@ DASHSCOPE_QWEN38_VALUES = ["low", "medium", "xhigh"]
 DASHSCOPE_HIGH_MAX_VALUES = ["high", "max"]
 DASHSCOPE_MAX_ONLY_VALUES = ["max"]
 KIMI_K3_VALUES = ["low", "high", "max"]
+# Gemini 4 always thinks; depth is set via generationConfig.thinkingConfig.thinkingLevel.
+GEMINI4_VALUES = ["low", "medium", "high"]
+GEMINI4_MODELS = ("gemini-4",)
+# Neon and Hydrogen also accept xhigh and think at high by default.
+GEMINI4_XHIGH_VALUES = ["low", "medium", "high", "xhigh"]
+GEMINI4_XHIGH_MODELS = ("gemini-4-neon", "gemini-4-hydrogen")
 CLAUDE_XHIGH_MODELS = (
     "claude-fable-5-1",
     "claude-fable-5",
@@ -28,6 +34,7 @@ CLAUDE_XHIGH_MODELS = (
     "claude-opus-4-8",
     "claude-opus-4-7",
     "claude-sonnet-5",
+    "claude-haiku-5",
 )
 CLAUDE_MAX_ONLY_MODELS = (
     "claude-mythos-preview",
@@ -97,6 +104,21 @@ def get_reasoning_capability(provider_id: str, model_name: str = "") -> dict:
     base_pid = _base_provider_id(provider_id)
     model = (model_name or "").strip().lower()
 
+    # GPT-6 Responses and Codex use explicit reasoning effort. Keep the
+    # selectable set scoped to known GPT-6 variants rather than advertising
+    # unsupported options for arbitrary OpenAI-compatible models.
+    if base_pid == "codex":
+        # The CLI catalog is authoritative for all models it knows.
+        try:
+            from models.codex.app_server import cached_reasoning_capability
+            known = cached_reasoning_capability(model)
+            if known:
+                return known
+        except (ImportError, OSError, ValueError):
+            pass
+    if base_pid in ("openai", "codex") and model.startswith("gpt-6"):
+        return _capability(["low", "medium", "high", "xhigh", "max"], default="low", thinking_only=True)
+
     if base_pid == "deepseek" and model.startswith(DEEPSEEK_THINKING_MODELS):
         return _capability(DEEPSEEK_VALUES, default="high")
 
@@ -131,8 +153,17 @@ def get_reasoning_capability(provider_id: str, model_name: str = "") -> dict:
         if model.startswith(DASHSCOPE_MAX_ONLY_MODELS):
             return _capability(DASHSCOPE_MAX_ONLY_VALUES, default="max")
 
+    if base_pid == "minimax" and model == "minimax-m3.1-flash":
+        return _capability(["low", "medium", "high", "xhigh", "max"], default="max", thinking_only=True)
+
     if base_pid == "moonshot" and model.startswith("kimi-k3"):
         return _capability(KIMI_K3_VALUES, default="max", thinking_only=True)
+
+    if base_pid == "gemini" and model.startswith(GEMINI4_XHIGH_MODELS):
+        return _capability(GEMINI4_XHIGH_VALUES, default="high", param="thinking_level", thinking_only=True)
+
+    if base_pid == "gemini" and model.startswith(GEMINI4_MODELS):
+        return _capability(GEMINI4_VALUES, default="medium", param="thinking_level", thinking_only=True)
 
     if base_pid == "linkai":
         # LinkAI is a gateway; only expose passthrough effort for models whose
@@ -251,6 +282,10 @@ def resolve_reasoning_effort(
         if key in by_model:
             return _validate_effort(by_model[key], capability)
 
+    # The global effort predates catalogs that carry their own default; using
+    # it there would silently change how hard an unconfigured model thinks.
+    if capability.get("inherit_global") is False:
+        return capability.get("default")
     return normalize_reasoning_effort(base, model, legacy_value)
 
 

@@ -8,7 +8,9 @@ Three modes, ordered from most to least restrictive:
                       writes, env edits) are refused.
 - ``workspace-write`` Free rein inside the session's working directory (the
                       project, plus the Agent's own state dir and the system
-                      temp dir); writes that land outside it are refused.
+                      temp dir); writes that land outside it are refused, as
+                      are writes to the files that widen the Agent's reach
+                      (MCP servers, config, credentials, session settings).
                       Reading anywhere is still allowed.
 - ``full-access``     No confinement. The historical behavior, kept as the
                       default so existing installs are untouched.
@@ -18,10 +20,13 @@ falls back to the global ``agent_permission_mode`` setting.
 
 Scope, and honesty about it: these checks are argument-level, not an OS sandbox.
 ``write``/``edit`` are exact - the target path is a parameter we resolve. ``bash``
-is best effort: we parse the command line and refuse the recognizable
-out-of-scope cases (redirects, ``rm``/``mv`` outside the roots, privilege
-escalation), but a program the shell starts can still write wherever the OS lets
-it. The UI says as much; anyone who needs a hard boundary wants a container.
+is best effort: we parse the command line (following ``cd`` and the scripts
+handed to ``sh -c`` / ``eval``) and refuse the recognizable out-of-scope cases
+(redirects, ``rm``/``mv`` outside the roots, privilege escalation) as well as
+a POSIX line we cannot parse, but a program the shell starts can still write
+wherever the OS lets it. The UI says as much; anyone who needs a hard boundary
+turns on ``agent_security.sandbox`` (see ``agent.security.sandbox``) or uses a
+container.
 """
 
 from __future__ import annotations
@@ -33,6 +38,22 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+from agent.permission.powershell import POSIX_NAMED_ALIASES as _PWSH_NATIVE_NAMES
+from agent.permission.powershell import write_targets as _powershell_write_targets
+from agent.permission.sed_awk import awk_effects as _awk_effects
+from agent.permission.sed_awk import awk_invocation as _awk_invocation
+from agent.permission.sed_awk import sed_effects as _sed_effects
+from agent.permission.sed_awk import sed_invocation as _sed_invocation
+from agent.permission.shell_syntax import SUBSTITUTION as _SUBSTITUTION
+from agent.permission.shell_syntax import abbreviates as _abbreviates
+from agent.permission.shell_syntax import backticks_to_substitutions as _backticks_to_substitutions
+from agent.permission.shell_syntax import is_operator as _is_operator
+from agent.permission.shell_syntax import long_option as _long_option
+from agent.permission.shell_syntax import normalize_line as _normalize_line
+from agent.permission.shell_syntax import split_substitutions as _split_substitutions
+
+from common.deployment import is_desktop, is_mobile
 
 READ_ONLY = "read-only"
 WORKSPACE_WRITE = "workspace-write"
@@ -64,15 +85,21 @@ _ALIASES = {
 _IS_WIN = sys.platform == "win32"
 
 
+def available_modes() -> Tuple[str, ...]:
+    """The modes this deployment offers.
+
+    The phone's agent lives inside the app's sandbox and never reaches the
+    rest of the device, so "full access" would promise what it cannot do.
+    """
+    return tuple(m for m in MODES if m != FULL_ACCESS) if is_mobile() else MODES
+
+
 def normalize_mode(value: Any, default: Optional[str] = None) -> str:
-    """Coerce anything the API or config may hold into a known mode id."""
+    """Coerce anything the API or config may hold into a mode this deployment offers."""
     fallback = default if default in MODES else DEFAULT_MODE
-    if not isinstance(value, str):
-        return fallback
-    v = value.strip().lower()
-    if v in MODES:
-        return v
-    return _ALIASES.get(v, fallback)
+    v = value.strip().lower() if isinstance(value, str) else ""
+    mode = v if v in MODES else _ALIASES.get(v, fallback)
+    return mode if mode in available_modes() else WORKSPACE_WRITE
 
 
 def global_mode() -> str:
@@ -82,7 +109,7 @@ def global_mode() -> str:
 
         return normalize_mode(conf().get(CONFIG_KEY))
     except Exception:
-        return DEFAULT_MODE
+        return normalize_mode(None)
 
 
 @dataclass
@@ -115,6 +142,7 @@ _ACTION_TOOLS: Dict[str, Tuple[str, frozenset]] = {
     # navigating and reading it does not.
     "browser": ("action", frozenset({"click", "fill", "select", "press", "evaluate"})),
     "scheduler": ("action", frozenset({"create", "delete", "enable", "disable"})),
+    "phone_calendar": ("action", frozenset({"create"})),
     "env_config": ("action", frozenset({"set", "delete"})),
 }
 
@@ -124,6 +152,12 @@ _KNOWN_TOOLS = frozenset({
     "read", "ls", "search_files", "memory_search", "memory_get", "web_search",
     "web_fetch", "vision", "send", "subagent", "bash", "write", "edit",
     "browser", "scheduler", "env_config", "evolution_undo", "time",
+    # Confined while it runs, write by write (see check_write_path).
+    "python",
+    # phone_open and phone_share only hand over to another app, where the user
+    # finishes it, and phone_photos shares only what the user picks.
+    "phone_open", "phone_location", "phone_contacts", "phone_photos", "phone_share", "phone_device",
+    "phone_health",
 })
 
 # MCP tools arrive with names we have never seen. Rather than guess "safe", read
@@ -167,29 +201,63 @@ _READ_ONLY_COMMANDS = frozenset({
     "dir", "findstr", "where", "ver", "systeminfo", "tasklist", "chdir", "cd",
 })
 
-# Allowlisted read-only commands that write a file through a flag rather than
-# a shell redirect (which is refused separately).
+_PWSH_READ_ONLY_COMMANDS = frozenset({
+    "get-content", "gc", "get-childitem", "gci", "select-string", "sls",
+    "get-item", "test-path",
+})
+
+# Allowlisted read-only commands that write a file or start another program
+# through a flag rather than a shell redirect (which is refused separately).
 _READ_ONLY_WRITE_FORMS = {
     "find": ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fls",
-             "-fprint", "-fprintf"),
+             "-fprint", "-fprint0", "-fprintf"),
     "fd": ("--exec", "--exec-batch"),
-    "sort": ("--output",),
     "xxd": ("-r", "-revert"),
-    "sed": ("--in-place",),
+}
+
+# The same through long options, which getopt_long accepts abbreviated
+# (`sort --out=f`), so any prefix of these counts.
+_READ_ONLY_WRITE_LONG = {
+    "sort": ("output", "compress-program"),
+    "yq": ("inplace", "in-place", "split-exp"),
+    "rg": ("pre", "hostname-bin"),
+    "ag": ("pager",),
+    "ack": ("pager",),
+    "less": ("log-file", "LOG-FILE"),
+    "file": ("compile",),
 }
 
 # Short write options, which may be clustered (`-uo`) or carry a value (`-i.bak`).
-_READ_ONLY_WRITE_SHORT = {"fd": "xX", "sort": "o", "sed": "i"}
+_READ_ONLY_WRITE_SHORT = {
+    "fd": "xX", "sort": "o", "yq": "is", "tree": "oR", "less": "oO", "file": "C",
+}
 
 _XXD_VALUE_FLAGS = frozenset({"-c", "-cols", "-g", "-groupsize", "-l", "-len",
                               "-n", "-name", "-o", "-offset", "-s", "-seek"})
 
-# `sed` also writes through its `w` command (`sed -e 'w out.txt' in.txt`), which
-# takes a bare path inside the script rather than a flag.
-_SED_WRITE_COMMAND_RE = re.compile(r"(?:^|[;{}])\s*w\s+\S")
+# `uniq IN OUT` writes OUT.
+_UNIQ_VALUE_FLAGS = frozenset({"-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars"})
 
-# awk can hand a string to the shell, which makes any statement a write.
-_AWK_SHELL_RE = re.compile(r"\bsystem\s*\(|\bgetline\b[^\n]*\||\bprint\b[^\n]*>\s*\"")
+# Where gawk's --profile, --pretty-print and --dump-variables write when
+# given no file name.
+_AWK_DEFAULT_OUTPUT = {"profile": "awkprof.out", "pretty-print": "awkprof.out",
+                       "dump-variables": "awkvars.out"}
+
+# Inline environment (`VAR=x cmd`) a read-only command may not be given: these
+# point a program at code to run, or at config that does (GIT_CONFIG_*,
+# LD_PRELOAD, RIPGREP_CONFIG_PATH, HOME for ~/.gitconfig, ...). Anything else,
+# such as `LC_ALL=C` or `NODE_ENV=production`, is passed through.
+_READ_ONLY_RISKY_ENV = frozenset({
+    "PATH", "HOME", "ENV", "BASH_ENV", "PROMPT_COMMAND", "PS4", "IFS", "SHELL",
+    "EDITOR", "VISUAL", "LESSOPEN", "LESSCLOSE", "ZDOTDIR", "PERL5LIB",
+    "PERL5OPT", "RUBYOPT",
+})
+_READ_ONLY_RISKY_ENV_PREFIXES = ("GIT_", "LD_", "DYLD_", "XDG_", "PYTHON")
+_READ_ONLY_RISKY_ENV_SUFFIXES = ("PATH", "_OPTIONS", "_OPTS", "_CONFIG")
+# git variables among those that cannot run anything.
+_READ_ONLY_GIT_ENV = frozenset({"GIT_TERMINAL_PROMPT", "GIT_OPTIONAL_LOCKS"})
+# `PAGER=cat`, `GIT_PAGER=less`: a pager variable is fine with these values.
+_SAFE_PAGERS = frozenset({"", "cat", "less", "more"})
 
 # git sub-commands that only read the repository.
 _GIT_READ_SUBCOMMANDS = frozenset({
@@ -215,6 +283,28 @@ _GIT_BRANCH_WRITE_FLAGS = frozenset({"-c", "-C", "--copy"})
 _GIT_GLOBAL_VALUE_OPTIONS = frozenset({
     "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env",
 })
+
+# Config a read-only `git -c KEY=VALUE` may set. Most other keys can name a
+# program git runs (core.fsmonitor, diff.external, core.sshCommand, ...).
+_GIT_SAFE_CONFIG_PREFIXES = (
+    "color.", "column.", "advice.", "i18n.", "log.", "pretty.", "grep.",
+    "blame.", "status.", "format.", "user.", "init.",
+)
+_GIT_SAFE_CONFIG_KEYS = frozenset({
+    "safe.directory", "core.quotepath", "core.abbrev", "core.autocrlf",
+    "core.safecrlf", "core.filemode", "core.ignorecase", "core.precomposeunicode",
+    "core.longpaths", "diff.renames", "diff.renamelimit",
+    "diff.algorithm", "diff.noprefix", "diff.mnemonicprefix", "diff.context",
+    "diff.interhunkcontext", "diff.indentheuristic", "diff.colormoved",
+    "diff.relative", "diff.statgraphwidth", "diff.submodule",
+    "diff.ignoresubmodules", "diff.suppressblankempty", "diff.wserrorhighlight",
+})
+
+# Long options of the read sub-commands that write a file (`diff --output`)
+# or run a program (`grep --open-files-in-pager`, `ls-remote --upload-pack`).
+_GIT_UNSAFE_LONG = ("output", "open-files-in-pager", "upload-pack")
+# Their short forms, per sub-command.
+_GIT_UNSAFE_SHORT = {"grep": "O", "ls-remote": "u"}
 
 # git sub-commands that only read in their "list" form.
 _GIT_LIST_ONLY = {"stash": "list", "worktree": "list", "notes": "list"}
@@ -259,14 +349,64 @@ _PATH_MUTATING_COMMANDS = frozenset({
     "find", "fd", "sort", "xxd", "awk",
 })
 
+# Read-only tools that also write through an option or operand (`git diff
+# --output`, `tree -o`, `uniq IN OUT`, `yq -i`); workspace-write checks only
+# those destinations.
+_FLAG_WRITE_COMMANDS = frozenset({"git", "tree", "less", "uniq", "yq"})
+
+# Shells whose `-c` script is checked like the outer line.
+_SHELL_COMMANDS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "mksh", "ash"})
+
+# Options of ln / cp that take the next word as their value.
+_LINK_VALUE_FLAGS = frozenset({"-S", "--suffix", "-t", "--target-directory"})
+# Their short option letters; a cluster with anything else is not theirs
+# (`cp -Destination x` is PowerShell's Copy-Item spelling).
+_LINK_SHORT_OPTIONS = {"cp": "abdfHilLnPpRrsStTuvxZ", "ln": "bdfFinLPrsStTv"}
+
+# A destination _workspace_write_paths cannot name: sed's `e` runs a command
+# the script builds.
+_RUNTIME_ONLY = "\x01"
+
+# Directories a line may be in after its `cd`s; more fails closed.
+_MAX_CWDS = 8
+
 # For these only the destination (last positional) is written; reading a source
 # from outside the workspace is fine.
 _DESTINATION_ONLY_COMMANDS = frozenset({
     "cp", "copy", "rsync", "install", "ln", "unzip", "tar", "zip",
 })
 
+# When their last operand is a directory, the sources land inside it by name.
+_INTO_DIRECTORY_COMMANDS = frozenset({
+    "mv", "move", "cp", "copy", "rsync", "install", "ln",
+})
+
 # Privilege escalation is out of scope for every gated mode.
 _ESCALATION_COMMANDS = frozenset({"sudo", "doas", "su", "runas", "pkexec"})
+
+# PowerShell can start an elevated child without spelling `runas` as the
+# command. Refuse the explicit Verb=RunAs form in every gated mode.
+_PWSH_ELEVATION_RE = re.compile(
+    r"(?is)\b(?:Start-Process|saps|start)\b(?:(?![;&|\n]).)*?\s-Verb(?:\s+|\s*:\s*)['\"]?RunAs\b"
+)
+# Shells the bash tool can run on Windows; both treat a backslash literally.
+_WINDOWS_SHELLS = frozenset({"pwsh", "cmd"})
+
+# Slash options belong to these CMD builtins. External programs can use a
+# forward slash in a rooted path, so keep their arguments intact.
+_CMD_BUILTIN_SWITCHES = {
+    "copy": {"/?", "/a", "/b", "/d", "/n", "/v", "/y", "/-y", "/z"},
+    "move": {"/?", "/y", "/-y"},
+    "del": {"/?", "/p", "/f", "/s", "/q", "/a"},
+    "erase": {"/?", "/p", "/f", "/s", "/q", "/a"},
+    "rd": {"/?", "/s", "/q"},
+    "rmdir": {"/?", "/s", "/q"},
+    "md": {"/?"},
+    "mkdir": {"/?"},
+    "ren": {"/?"},
+    "rename": {"/?"},
+}
+_CMD_DELETE_ATTRIBUTES = re.compile(r"/a:?(?:-?[adilorhs])+")
 
 # Wrappers that run another command; the real command follows.
 _WRAPPER_COMMANDS = frozenset({
@@ -282,47 +422,157 @@ _NULL_SINKS = frozenset({
 
 # Tokens that end one command and start the next. Redirect operators are absent
 # on purpose: they belong to the command they follow.
-_SEPARATORS = frozenset({";", "&&", "||", "|", "&", "|&", "(", ")", "{", "}", "\n"})
+_SEPARATORS = frozenset({";", "&&", "||", "|", "&", "|&", "(", ")", "{", "}", "\n", ";;", ";&", ";;&"})
 
-_OPERATOR_CHARS = set("<>&|;()")
+# One shell operator, longest first, for splitting a glued operator token.
+_OPERATOR_RE = re.compile(r"&>>|;;&|&&|\|\||;;|;&|\|&|>>|<<<|<<|>&|<&|&>|<>|>\||[;&|()<>]")
+
+# Wrapper options whose value is a separate token; unskipped, the value would
+# be read as the wrapped command. ``env`` has its own parser below: the value
+# of its ``-S`` is the command itself.
+_WRAPPER_VALUE_OPTIONS = {
+    # `exec -a NAME cmd`: NAME is only argv[0], the program is cmd.
+    "exec": frozenset({"-a"}),
+    "time": frozenset({"-f", "--format", "-o", "--output"}),
+    "timeout": frozenset({"-s", "--signal", "-k", "--kill-after"}),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "ionice": frozenset({"-c", "--class", "-n", "--classdata", "-p", "--pid"}),
+    "stdbuf": frozenset({"-i", "-o", "-e", "--input", "--output", "--error"}),
+    "xargs": frozenset({
+        "-I", "-n", "-P", "-d", "-L", "-s", "-E", "-a",
+        "--replace", "--max-args", "--max-procs", "--delimiter",
+        "--max-lines", "--max-chars", "--eof", "--arg-file",
+    }),
+    "watch": frozenset({"-n", "--interval"}),
+}
+
+# GNU env's options; ``-S`` / ``--split-string`` carries the command line itself.
+_ENV_LONG_OPTIONS = (
+    "argv0", "block-signal", "chdir", "debug", "default-signal", "help",
+    "ignore-environment", "ignore-signal", "list-signal-handling", "null",
+    "split-string", "unset", "version",
+)
+_ENV_VALUE_LONG = frozenset({"argv0", "chdir", "split-string", "unset"})
+_ENV_SHORT_VALUE = {"a": "argv0", "C": "chdir", "S": "split-string", "u": "unset"}
+
+_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+# ``timeout``'s mandatory duration operand, e.g. ``10`` or ``1.5h``.
+_TIMEOUT_DURATION_RE = re.compile(r"^\d+(?:\.\d+)?[smhd]?$", re.IGNORECASE)
+
+# Substitutions and `sh -c` scripts nested deeper than this fail closed.
+_MAX_NESTING = 8
 
 
-def _is_operator(token: str) -> bool:
-    return bool(token) and all(ch in _OPERATOR_CHARS for ch in token)
+def _collect_segments(
+    command: str, segments: List[List[str]], shell: Optional[str] = None, depth: int = 0,
+) -> bool:
+    """Append the token lists of ``command`` and of anything it substitutes.
+
+    Returns False when any part cannot be lexed, so the whole line fails closed.
+    """
+    if depth > _MAX_NESTING:
+        return False
+    posix = shell not in _WINDOWS_SHELLS
+    normalized = _normalize_line(command, posix=posix, comments=shell != "cmd")
+    if normalized is None:
+        return False
+    command, expansions = normalized
+    split = _split_substitutions(_backticks_to_substitutions(command), posix=posix)
+    if split is None:
+        return False
+    outer, bodies = split
+    # Classify substituted bodies first so the outer command cannot mask them.
+    for body in expansions + bodies:
+        if not _collect_segments(body, segments, shell, depth + 1):
+            return False
+
+    lexer = shlex.shlex(outer, posix=True, punctuation_chars=True)
+    if shell == "cmd":
+        lexer.commenters = ""
+    lexer.whitespace_split = True
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return False
+
+    current: List[str] = []
+    for token in tokens:
+        # The lexer glues adjacent operators into one token (`);`, `&&(`),
+        # which would hide the command after them inside this segment.
+        for part in _OPERATOR_RE.findall(token) if _is_operator(token) else (token,):
+            if part in _SEPARATORS:
+                if current:
+                    segments.append(current)
+                    current = []
+                continue
+            current.append(part)
+    if current:
+        segments.append(current)
+    return True
 
 
-def _parse_segments(command: str) -> Optional[List[List[str]]]:
+def _parse_segments(command: str, shell: Optional[str] = None) -> Optional[List[List[str]]]:
     """Split a command line into per-command token lists, honoring quotes.
 
     ``punctuation_chars`` makes the lexer emit ``&&``, ``|``, ``>`` and friends
     as their own tokens while leaving quoted text alone, so ``grep "a|b"`` is one
     command and not two. Returns None when the line cannot be lexed at all.
     """
-    lexer = shlex.shlex(command or "", posix=True, punctuation_chars=True)
-    lexer.whitespace_split = True
-    try:
-        tokens = list(lexer)
-    except ValueError:
-        return None
-
     segments: List[List[str]] = []
-    current: List[str] = []
-    for token in tokens:
-        if token in _SEPARATORS:
-            if current:
-                segments.append(current)
-                current = []
-            continue
-        current.append(token)
-    if current:
-        segments.append(current)
+    if not _collect_segments(command or "", segments, shell):
+        return None
     return segments
 
 
-def _command_name(tokens: Sequence[str]) -> Tuple[Optional[str], List[str]]:
+def _split_words(text: str) -> List[str]:
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return [_SUBSTITUTION]
+
+
+def _skip_env_options(args: List[str]) -> Tuple[List[str], Optional[str]]:
+    """Drop ``env``'s own options, returning the rest and the ``-C`` directory.
+
+    ``-S``/``--split-string`` holds the command itself, options included.
+    """
+    chdir = None
+    while args and args[0].startswith("-") and args[0] != "-":
+        arg = args[0]
+        if arg == "--":
+            return args[1:], chdir
+        option, value, taken = None, "", 1
+        if arg.startswith("--"):
+            name, eq, value = arg[2:].partition("=")
+            option = _long_option(name, _ENV_LONG_OPTIONS)
+            if option in _ENV_VALUE_LONG and not eq:
+                value, taken = (args[1] if len(args) > 1 else ""), 2
+        else:
+            for j, letter in enumerate(arg[1:], 1):
+                if letter in _ENV_SHORT_VALUE:
+                    option, value = _ENV_SHORT_VALUE[letter], arg[j + 1:]
+                    if not value:
+                        value, taken = (args[1] if len(args) > 1 else ""), 2
+                    break
+        args = args[taken:]
+        if option == "chdir":
+            chdir = value
+        elif option == "split-string":
+            args = _split_words(value) + args
+    return args, chdir
+
+
+def _command_name(
+    tokens: Sequence[str],
+    assignments: Optional[List[str]] = None,
+    chdirs: Optional[List[str]] = None,
+) -> Tuple[Optional[str], List[str]]:
     """Return ``(command, args)``, unwrapping ``VAR=x``/``env``/``nohup``/... .
 
-    So ``env FOO=1 nohup rm -rf /`` is classified as ``rm``.
+    So ``env FOO=1 nohup rm -rf /`` is classified as ``rm``. The ``VAR=x``
+    words passed over are appended to ``assignments``, and ``env -C`` targets
+    to ``chdirs``, when those lists are given.
     """
     args = list(tokens)
     while args:
@@ -330,15 +580,25 @@ def _command_name(tokens: Sequence[str]) -> Tuple[Optional[str], List[str]]:
         if _is_operator(head):
             args = args[1:]
             continue
-        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", head):
+        if _ASSIGNMENT_RE.match(head):
+            if assignments is not None:
+                assignments.append(head)
             args = args[1:]
             continue
         name = os.path.basename(head).lower()
         if name.endswith(".exe"):
             name = name[:-4]
+        if name == "env":
+            args, chdir = _skip_env_options(args[1:])
+            if chdir is not None and chdirs is not None:
+                chdirs.append(chdir)
+            continue
         if name in _WRAPPER_COMMANDS:
+            value_options = _WRAPPER_VALUE_OPTIONS.get(name, ())
             args = args[1:]
             while args and args[0].startswith("-"):
+                args = args[2:] if args[0] in value_options else args[1:]
+            if name == "timeout" and args and _TIMEOUT_DURATION_RE.match(args[0]):
                 args = args[1:]
             continue
         return name, args[1:]
@@ -389,16 +649,22 @@ def _positional_paths(args: Sequence[str]) -> List[str]:
 # ---------------------------------------------------------------------------
 
 def _real(path: str, cwd: Optional[str]) -> str:
-    expanded = os.path.expanduser(os.path.expandvars(path))
-    if not os.path.isabs(expanded):
-        expanded = os.path.join(cwd or os.getcwd(), expanded)
-    return os.path.realpath(expanded)
+    # A substituted part (`out/"$(date)"`) stands for one path component.
+    expanded = os.path.expanduser(os.path.expandvars(path.replace(_SUBSTITUTION, "_")))
+    # In Windows shells a rooted path without a drive uses the shell's drive.
+    return os.path.realpath(os.path.join(cwd or os.getcwd(), expanded))
+
+
+def _temp_roots() -> List[str]:
+    # The same temp dirs the shell sandbox leaves writable: on macOS the
+    # per-user temp dir is not /tmp, yet scripts write to /tmp all the time.
+    return [tempfile.gettempdir()] + (["/tmp"] if os.name != "nt" else [])
 
 
 def _normalize_roots(roots: Optional[Iterable[str]], cwd: Optional[str]) -> List[str]:
     """Absolute, de-duplicated write roots, always including cwd and temp."""
     out: List[str] = []
-    for root in list(roots or []) + [cwd, tempfile.gettempdir()]:
+    for root in list(roots or []) + [cwd] + _temp_roots():
         if not root:
             continue
         try:
@@ -411,7 +677,10 @@ def _normalize_roots(roots: Optional[Iterable[str]], cwd: Optional[str]) -> List
 
 
 def _inside_roots(path: str, roots: Sequence[str], cwd: Optional[str]) -> bool:
-    real = _real(path, cwd)
+    return _resolved_inside_roots(_real(path, cwd), roots)
+
+
+def _resolved_inside_roots(real: str, roots: Sequence[str]) -> bool:
     for root in roots:
         try:
             if os.path.commonpath([root, real]) == root:
@@ -420,6 +689,52 @@ def _inside_roots(path: str, roots: Sequence[str], cwd: Optional[str]) -> bool:
             # Different drives on Windows: simply not inside this root.
             continue
     return False
+
+
+def _normalize_protected(paths: Optional[Iterable[str]]) -> frozenset:
+    out = set()
+    for path in paths or []:
+        try:
+            out.add(os.path.normcase(os.path.realpath(os.path.expanduser(path))))
+        except Exception:
+            continue
+    return frozenset(out)
+
+
+def _is_protected(path: str, protected: frozenset, cwd: Optional[str]) -> bool:
+    return bool(protected) and os.path.normcase(_real(path, cwd)) in protected
+
+
+def _protected_operand(
+    name: str, paths: Sequence[str], protected: frozenset, cwd: Optional[str]
+) -> Optional[str]:
+    """The operand through which ``name`` would write a protected file, if any."""
+    if not protected or not paths:
+        return None
+    if name in _DESTINATION_ONLY_COMMANDS:
+        targets = paths[-1:] if len(paths) > 1 else []
+    else:
+        targets = paths
+    for path in targets:
+        if _is_protected(path, protected, cwd):
+            return path
+    if name in _INTO_DIRECTORY_COMMANDS and len(paths) > 1:
+        dest = _real(paths[-1], cwd)
+        if os.path.isdir(dest):
+            for src in paths[:-1]:
+                landed = os.path.join(dest, os.path.basename(src.rstrip("/\\")))
+                if _is_protected(landed, protected, cwd):
+                    return paths[-1]
+    return None
+
+
+def _deny_protected(path: str) -> Decision:
+    return _deny(
+        f"'{path}' controls what this Agent may run or reach (MCP servers, "
+        f"permissions, config or credentials), so it can only be changed in "
+        f"full-access mode. Nothing was written.",
+        WORKSPACE_WRITE,
+    )
 
 
 def _roots_hint(roots: Sequence[str]) -> str:
@@ -434,12 +749,12 @@ def _switch_hint() -> str:
     """One line telling the model what to do, without a UI location that could
     mislead a channel user.
 
-    The permission selector lives in the console — the desktop app or the Web
-    console — so a user chatting through a channel (WeChat, Telegram, ...)
+    The permission selector lives in the console — the desktop app, the mobile
+    app or the Web console — so a user chatting through a channel (WeChat, Telegram, ...)
     cannot see anything "under the chat input". We name the console by build so
     the model can point the user to the right place, and keep it short.
     """
-    where = "the desktop app" if os.environ.get("COW_DESKTOP") == "1" else "the Web console"
+    where = "the desktop app" if is_desktop() else "the mobile app" if is_mobile() else "the Web console"
     return (
         f"To allow it, the user can change this session's permission in {where} "
         f"(or the global security setting). Do not retry the same call: use a "
@@ -461,6 +776,8 @@ def check_tool_call(
     arguments: Optional[Dict[str, Any]] = None,
     cwd: Optional[str] = None,
     write_roots: Optional[Iterable[str]] = None,
+    protected_paths: Optional[Iterable[str]] = None,
+    shell: Optional[str] = None,
 ) -> Decision:
     """Decide whether ``tool_name`` may run with ``arguments`` under ``mode``.
 
@@ -471,6 +788,10 @@ def check_tool_call(
         cwd: working directory that relative paths resolve against.
         write_roots: directories writes are confined to in workspace-write mode.
             ``cwd`` and the system temp dir are always included.
+        protected_paths: files workspace-write refuses even inside the roots.
+        shell: the Windows shell the bash tool runs (``"pwsh"`` or ``"cmd"``),
+            or None for a POSIX shell. Windows shells keep backslashes literal,
+            and pwsh binds aliases such as ``rm`` and ``cp`` as cmdlets.
 
     Returns:
         A :class:`Decision` whose ``reason`` is written for the model: what was
@@ -484,11 +805,39 @@ def check_tool_call(
     args = arguments if isinstance(arguments, dict) else {}
 
     if mode == READ_ONLY:
-        return _check_read_only(tool_name, args)
-    return _check_workspace_write(tool_name, args, cwd, write_roots)
+        return _check_read_only(tool_name, args, shell)
+    return _check_workspace_write(tool_name, args, cwd, write_roots, protected_paths, shell)
 
 
-def _check_read_only(tool_name: str, args: Dict[str, Any]) -> Decision:
+def check_write_path(
+    mode: str,
+    path: str,
+    cwd: Optional[str] = None,
+    write_roots: Optional[Iterable[str]] = None,
+    protected_paths: Optional[Iterable[str]] = None,
+) -> Decision:
+    """Whether code running under ``mode`` may write ``path``.
+
+    For tools that run code in-process and so see each write as it happens,
+    rather than reading the targets from their arguments up front.
+    """
+    mode = normalize_mode(mode)
+    if mode == FULL_ACCESS:
+        return ALLOW
+    if mode == READ_ONLY:
+        return _deny(f"'{path}' was not written: this session is read-only.", READ_ONLY)
+    if _is_protected(path, _normalize_protected(protected_paths), cwd):
+        return _deny_protected(path)
+    roots = _normalize_roots(write_roots, cwd)
+    if not _inside_roots(path, roots, cwd):
+        return _deny(
+            f"'{path}' is outside the writable area ({_roots_hint(roots)}), so it was not written.",
+            WORKSPACE_WRITE,
+        )
+    return ALLOW
+
+
+def _check_read_only(tool_name: str, args: Dict[str, Any], shell: Optional[str]) -> Decision:
     if tool_name in _FILE_WRITE_TOOLS:
         path = str(args.get("path") or "")
         return _deny(
@@ -513,7 +862,19 @@ def _check_read_only(tool_name: str, args: Dict[str, Any]) -> Decision:
         return ALLOW
 
     if tool_name == "bash":
-        return _check_bash_read_only(args)
+        return _check_bash_read_only(args, shell)
+
+    if tool_name not in _KNOWN_TOOLS:
+        from agent import plugin
+        writes = plugin.tool_writes(tool_name)
+        if writes is not None:
+            if writes:
+                return _deny(
+                    f"'{tool_name}' comes from a plugin that declares write access, "
+                    f"and this session is read-only.",
+                    READ_ONLY,
+                )
+            return ALLOW
 
     if tool_name not in _KNOWN_TOOLS and _MUTATING_NAME_RE.search(tool_name):
         return _deny(
@@ -530,11 +891,16 @@ def _check_workspace_write(
     args: Dict[str, Any],
     cwd: Optional[str],
     write_roots: Optional[Iterable[str]],
+    protected_paths: Optional[Iterable[str]] = None,
+    shell: Optional[str] = None,
 ) -> Decision:
     roots = _normalize_roots(write_roots, cwd)
+    protected = _normalize_protected(protected_paths)
 
     if tool_name in _FILE_WRITE_TOOLS:
         path = str(args.get("path") or "")
+        if path and _is_protected(path, protected, cwd):
+            return _deny_protected(path)
         if path and not _inside_roots(path, roots, cwd):
             return _deny(
                 f"'{path}' is outside the writable area ({_roots_hint(roots)}), so "
@@ -545,7 +911,7 @@ def _check_workspace_write(
         return ALLOW
 
     if tool_name == "bash":
-        return _check_bash_workspace_write(args, cwd, roots)
+        return _check_bash_workspace_write(args, cwd, roots, protected, shell)
 
     return ALLOW
 
@@ -560,42 +926,131 @@ def _xxd_output(args: Sequence[str]) -> List[str]:
     return _positional_paths(operands)[1:2]
 
 
+def _option_values(args: Sequence[str], letters: str = "", longs: Sequence[str] = ()) -> List[str]:
+    """Values given to the short options in ``letters`` or the long ``longs``
+    (abbreviations included), attached or as the next word."""
+    values: List[str] = []
+    for i, arg in enumerate(args):
+        nxt = args[i + 1] if i + 1 < len(args) else ""
+        if arg.startswith("--"):
+            if _abbreviates(arg, longs):
+                values.append(arg.split("=", 1)[1] if "=" in arg else nxt)
+        elif letters and _is_short_cluster(arg):
+            for j, letter in enumerate(arg[1:], 1):
+                if letter in letters:
+                    values.append(arg[j + 1:] or nxt)
+                    break
+    return [value for value in values if value]
+
+
+def _operands(args: Sequence[str], value_flags: Iterable[str] = ()) -> List[str]:
+    """Operands, with ``-`` (stdin) kept and the values of ``value_flags`` dropped."""
+    out: List[str] = []
+    skip = False
+    for i, arg in enumerate(args):
+        if skip:
+            skip = False
+            continue
+        if _is_operator(arg) or arg in value_flags:
+            skip = True
+            continue
+        if arg.startswith("-") and arg != "-":
+            continue
+        nxt = args[i + 1] if i + 1 < len(args) else None
+        if arg.isdigit() and nxt and _is_operator(nxt):
+            continue
+        out.append(arg)
+    return out
+
+
+def _sed_write_form(args: Sequence[str]) -> Optional[str]:
+    scripts, in_place, script_file, _ = _sed_invocation(args)
+    if in_place or script_file:
+        return in_place or script_file
+    for script in scripts:
+        effects = _sed_effects(script)
+        if effects is None:
+            return f"'{script}' (a script it cannot read)"
+        if effects:
+            return effects[0][0]
+    return None
+
+
+def _awk_write_form(args: Sequence[str]) -> Optional[str]:
+    programs, options, _ = _awk_invocation(args)
+    if options:
+        return "--" + options[0][0] if len(options[0][0]) > 1 else "-" + options[0][0]
+    for program in programs:
+        for kind, target in _awk_effects(program):
+            if kind == ">" and target in _NULL_SINKS:
+                continue
+            return f'print > "{target}"' if kind == ">" and target else kind
+    return None
+
+
 def _read_only_write_form(
     name: str,
     args: Sequence[str],
 ) -> Optional[str]:
-    """The flag or script form through which *name* writes a file, or None."""
+    """The flag or script form through which *name* writes a file or runs a
+    program, or None."""
     forms = _READ_ONLY_WRITE_FORMS.get(name, ())
+    longs = _READ_ONLY_WRITE_LONG.get(name, ())
     letters = _READ_ONLY_WRITE_SHORT.get(name, "")
     for arg in args:
         if any(arg == form or arg.startswith(form + "=") for form in forms):
+            return arg
+        if longs and _abbreviates(arg, longs):
             return arg
         if letters and _is_short_cluster(arg) and any(c in letters for c in arg[1:]):
             return arg
 
     if name == "sed":
-        if any(_SED_WRITE_COMMAND_RE.search(a) for a in args if not a.startswith("-")):
-            return "w"
-    elif name == "xxd" and _xxd_output(args):
+        return _sed_write_form(args)
+    if name == "awk":
+        return _awk_write_form(args)
+    if name == "xxd" and _xxd_output(args):
         return _xxd_output(args)[0]
-    elif name == "awk" and any(_AWK_SHELL_RE.search(a) for a in args):
-        return "system()"
+    if name == "uniq":
+        operands = _operands(args, _UNIQ_VALUE_FLAGS)
+        return operands[1] if len(operands) > 1 else None
     return None
 
 
-def _check_bash_read_only(args: Dict[str, Any]) -> Decision:
+def _unsafe_read_only_assignment(assignments: Sequence[str]) -> Optional[str]:
+    """The first inline ``VAR=value`` that could make a read-only command run code."""
+    for assignment in assignments:
+        var, _, value = assignment.partition("=")
+        upper = var.upper()
+        if upper.endswith("PAGER"):
+            if value.strip().lower() not in _SAFE_PAGERS:
+                return var
+        elif upper in _READ_ONLY_GIT_ENV:
+            continue
+        elif (
+            upper in _READ_ONLY_RISKY_ENV
+            or upper.startswith(_READ_ONLY_RISKY_ENV_PREFIXES)
+            or upper.endswith(_READ_ONLY_RISKY_ENV_SUFFIXES)
+        ):
+            return var
+    return None
+
+
+def _check_bash_read_only(args: Dict[str, Any], shell: Optional[str]) -> Decision:
     command = str(args.get("command") or "").strip()
     if not command:
         # Reading from or killing a background job the agent itself started.
         return ALLOW
 
-    segments = _parse_segments(command)
+    segments = _parse_segments(command.replace("\\", "\\\\") if shell in _WINDOWS_SHELLS else command, shell)
     if segments is None:
         return _deny(
             "this command could not be parsed, and an unparsable command cannot be "
             "confirmed read-only.",
             READ_ONLY,
         )
+    if _PWSH_ELEVATION_RE.search(command):
+        return _deny("'Start-Process -Verb RunAs' escalates privileges.", READ_ONLY)
 
     for tokens in segments:
         real_targets = [t for t in _redirect_targets(tokens) if t not in _NULL_SINKS]
@@ -606,7 +1061,15 @@ def _check_bash_read_only(args: Dict[str, Any]) -> Decision:
                 READ_ONLY,
             )
 
-        name, rest = _command_name(tokens)
+        assignments: List[str] = []
+        name, rest = _command_name(tokens, assignments)
+        unsafe_var = _unsafe_read_only_assignment(assignments)
+        if unsafe_var:
+            return _deny(
+                f"setting '{unsafe_var}' can point a program at other code to run, so "
+                f"this session cannot set it. Run the command without it.",
+                READ_ONLY,
+            )
         if name is None:
             continue
         if name in _ESCALATION_COMMANDS:
@@ -619,10 +1082,12 @@ def _check_bash_read_only(args: Dict[str, Any]) -> Decision:
         write_form = _read_only_write_form(name, rest)
         if write_form is not None:
             return _deny(
-                f"'{name} {write_form}' writes a file without redirecting, so this "
-                f"session cannot run it.",
+                f"'{name} {write_form}' writes a file or runs another program without "
+                f"a redirect, so this session cannot run it.",
                 READ_ONLY,
             )
+        if shell == "pwsh" and tokens[0].lower() in _PWSH_READ_ONLY_COMMANDS:
+            continue
         if name not in _READ_ONLY_COMMANDS:
             return _deny(
                 f"'{name}' is not on the read-only command allowlist, so it may change "
@@ -641,14 +1106,62 @@ def _skip_git_global_options(args: Sequence[str]) -> Sequence[str]:
     return args[i:]
 
 
+def _git_config_overrides(args: Sequence[str]) -> List[Tuple[str, Optional[str]]]:
+    """``(key, value)`` for each leading ``-c`` / ``--config-env``; the value of
+    ``--config-env`` comes from the environment, so it is None."""
+    overrides: List[Tuple[str, Optional[str]]] = []
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        arg = args[i]
+        nxt = args[i + 1] if i + 1 < len(args) else ""
+        if arg == "-c":
+            key, _, value = nxt.partition("=")
+            overrides.append((key, value))
+        elif arg == "--config-env" or arg.startswith("--config-env="):
+            spec = arg.split("=", 1)[1] if "=" in arg else nxt
+            overrides.append((spec.split("=", 1)[0], None))
+        i += 2 if arg in _GIT_GLOBAL_VALUE_OPTIONS else 1
+    return overrides
+
+
+def _safe_git_config(key: str, value: Optional[str]) -> bool:
+    key = key.lower()
+    if key == "core.pager" or key.startswith("pager."):
+        return value is not None and value.strip().lower() in _SAFE_PAGERS | {"true", "false"}
+    return key in _GIT_SAFE_CONFIG_KEYS or key.startswith(_GIT_SAFE_CONFIG_PREFIXES)
+
+
+def _git_output_paths(args: Sequence[str]) -> List[str]:
+    """Files ``git ... --output=FILE`` writes."""
+    return _option_values(args, longs=("output",))
+
+
 def _check_git_read_only(args: Sequence[str]) -> Decision:
+    overrides = _git_config_overrides(args)
     args = _skip_git_global_options(args)
     positional = [a for a in args if not a.startswith("-") and not _is_operator(a)]
     sub = positional[0].lower() if positional else ""
+    if sub and sub not in _GIT_READ_SUBCOMMANDS:
+        return _deny(f"'git {sub}' can change the repository.", READ_ONLY)
+    for key, value in overrides:
+        if not _safe_git_config(key, value):
+            return _deny(
+                f"'git -c {key}=...' can make git run another program, so it was "
+                f"refused. Run the git command without that override.",
+                READ_ONLY,
+            )
     if not sub:
         return ALLOW
-    if sub not in _GIT_READ_SUBCOMMANDS:
-        return _deny(f"'git {sub}' can change the repository.", READ_ONLY)
+    letters = _GIT_UNSAFE_SHORT.get(sub, "")
+    for arg in args:
+        if _abbreviates(arg, _GIT_UNSAFE_LONG) or (
+            letters and _is_short_cluster(arg) and any(c in letters for c in arg[1:])
+        ):
+            return _deny(
+                f"'git {sub} {arg}' writes a file or runs another program, so this "
+                f"session cannot run it.",
+                READ_ONLY,
+            )
     if sub in _GIT_LIST_ONLY:
         second = positional[1].lower() if len(positional) > 1 else ""
         if second != _GIT_LIST_ONLY[sub]:
@@ -689,85 +1202,392 @@ def _check_git_read_only(args: Sequence[str]) -> Decision:
     return ALLOW
 
 
+def _awk_write_paths(args: Sequence[str]) -> List[str]:
+    programs, options, operands = _awk_invocation(args)
+    files = [operand for operand in operands if not _ASSIGNMENT_RE.match(operand)]
+    paths: List[str] = []
+    for option, value in options:
+        if option in _AWK_DEFAULT_OUTPUT:
+            paths.append(value or _AWK_DEFAULT_OUTPUT[option])
+        elif option == "include" and value in ("inplace", "inplace.awk"):
+            paths.extend(files)
+    for program in programs:
+        for kind, target in _awk_effects(program):
+            # A computed name (`print > $1".csv"`) is out of scope, as for `$VAR`.
+            if kind == ">" and target is not None:
+                paths.append(target)
+            elif kind == "@load":
+                paths.extend(files)
+    return paths
+
+
 def _workspace_write_paths(name: str, args: Sequence[str]) -> List[str]:
-    """Paths a path-mutating command writes, including flag-driven forms."""
+    """Paths a path-mutating command writes, including flag-driven forms.
+
+    A command run in place of a write comes back as ``_RUNTIME_ONLY``, which
+    the caller refuses.
+    """
     if name == "sort":
-        paths = []
-        for i, arg in enumerate(args):
-            nxt = args[i + 1] if i + 1 < len(args) else ""
-            if arg.startswith("--output"):
-                paths.append(arg.split("=", 1)[1] if "=" in arg else nxt)
-            elif _is_short_cluster(arg) and "o" in arg[1:]:
-                paths.append(arg[arg.index("o", 1) + 1:] or nxt)
-        return [p for p in paths if p]
+        return _option_values(args, "o", ("output",))
 
     if name == "sed":
-        # A `w` command names its destination inside the script text.
-        found = [f.group(0).split()[1:]
-                 for f in (_SED_WRITE_COMMAND_RE.search(a) for a in args
-                           if not a.startswith("-")) if f]
-        return found[0] if found else _positional_paths(args)
+        scripts, in_place, _script_file, operands = _sed_invocation(args)
+        paths = list(operands) if in_place else []
+        for script in scripts:
+            # A script the scanner cannot read is left alone here; read-only
+            # refuses it.
+            effects = _sed_effects(script) or []
+            # `e` runs a command the script builds: nothing to check statically.
+            paths.extend(value if kind == "w" else _RUNTIME_ONLY for kind, value in effects)
+        return paths
+
+    if name == "awk":
+        return _awk_write_paths(args)
 
     if name == "xxd":
         return _xxd_output(args)
 
-    if name in ("find", "fd", "awk"):
+    if name in ("find", "fd"):
         # Their write forms act on whatever they match, so the search roots
         # must stay inside the workspace.
         if _read_only_write_form(name, args) is None:
             return []
         return _positional_paths(args)
 
+    if name == "tree":
+        return _option_values(args, "o")
+    if name == "less":
+        return _option_values(args, "oO", ("log-file", "LOG-FILE"))
+    if name == "uniq":
+        return _operands(args, _UNIQ_VALUE_FLAGS)[1:2]
+    if name == "yq":
+        return _positional_paths(args) if _read_only_write_form(name, args) else []
+    if name == "git":
+        return _git_output_paths(args)
+
     return _positional_paths(args)
 
 
+def _is_absolute_path(path: str) -> bool:
+    expanded = os.path.expanduser(os.path.expandvars(path))
+    return os.path.isabs(expanded) and (os.name != "nt" or bool(os.path.splitdrive(expanded)[0]))
+
+
+def _change_dir(cwds: Sequence[Optional[str]], target: Optional[str]) -> List[Optional[str]]:
+    """Where each of ``cwds`` ends up after ``cd target``.
+
+    A target only known at run time (``cd "$(git rev-parse --show-toplevel)"``,
+    ``cd -``) leaves ``cwds`` as they are: like a ``$VAR`` path, it is out of
+    scope for a best-effort check.
+    """
+    if target is None:
+        return list(cwds)
+    expanded = os.path.expanduser(os.path.expandvars(target or "~"))
+    if target == "-" or "$" in expanded or _SUBSTITUTION in expanded or "`" in expanded:
+        return list(cwds)
+    return [None if c is None else os.path.realpath(os.path.join(c, expanded)) for c in cwds]
+
+
+def _cd_target(name: str, args: Sequence[str]) -> Optional[str]:
+    """The directory ``cd``/``pushd`` moves to: "" for home, None when unknown."""
+    operands = [a for a in args if not (a.startswith("-") and a not in ("-", "--")) and not _is_operator(a)]
+    operands = [a for a in operands if a != "--"]
+    if not operands:
+        return None if name == "pushd" else ""
+    target = operands[0]
+    if name == "pushd" and target[:1] in "+-":
+        return None
+    return target
+
+
+def _shell_script(args: Sequence[str]) -> Tuple[str, Optional[str]]:
+    """How a shell gets its commands: ``("c", script)``, ``("file", path)`` or
+    ``("stdin", None)``."""
+    words: List[str] = []
+    skip = False
+    for i, arg in enumerate(args):
+        if skip:
+            skip = False
+        elif _is_operator(arg):
+            # A redirect and its operand: `sh <<EOF`, `sh < script.sh`.
+            skip = True
+        elif not (arg.isdigit() and i + 1 < len(args) and _is_operator(args[i + 1])):
+            words.append(arg)
+    args = words
+    from_string = from_stdin = False
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            i += 1
+            break
+        if arg in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
+            i += 2
+            continue
+        if arg.startswith("--"):
+            i += 1
+            continue
+        if len(arg) > 1 and arg[0] in "-+":
+            if arg[0] == "-":
+                from_string = from_string or "c" in arg[1:]
+                from_stdin = from_stdin or "s" in arg[1:]
+            i += 1
+            continue
+        break
+    rest = args[i:]
+    if from_string:
+        return "c", rest[0] if rest else ""
+    if from_stdin or not rest:
+        return "stdin", None
+    return "file", rest[0]
+
+
+def _link_sources(name: str, args: Sequence[str], cwd: str) -> List[Tuple[str, str, bool]]:
+    """``(operand, resolved, symbolic)`` for what a new link points at: ``ln``,
+    and ``cp -l`` / ``cp -s``. A write through the link lands there."""
+    valid = _LINK_SHORT_OPTIONS[name]
+
+    def short(letter: str) -> bool:
+        for arg in args:
+            if not _is_short_cluster(arg):
+                continue
+            letters = arg[1:]
+            for k, c in enumerate(letters):
+                if c in "St":
+                    letters = letters[:k + 1]
+                    break
+            if all(c in valid for c in letters) and letter in letters:
+                return True
+        return False
+
+    if name == "cp":
+        symbolic = short("s") or any(_abbreviates(a, ("symbolic-link",)) for a in args)
+        if not (symbolic or short("l") or any(_abbreviates(a, ("link",)) for a in args)):
+            return []
+        relative = False
+    else:
+        symbolic = short("s") or any(_abbreviates(a, ("symbolic",)) for a in args)
+        relative = short("r") or any(_abbreviates(a, ("relative",)) for a in args)
+    target_dirs = _option_values(args, "t", ("target-directory",))
+    operands = _operands(args, _LINK_VALUE_FLAGS)
+    if target_dirs:
+        link_dir, sources = target_dirs[-1], operands
+    elif len(operands) == 1:
+        link_dir, sources = ".", operands
+    elif operands:
+        dest, sources = operands[-1], operands[:-1]
+        into = len(sources) > 1 or os.path.isdir(_real(dest, cwd))
+        link_dir = dest if into else (os.path.dirname(dest) or ".")
+    else:
+        return []
+    resolved = []
+    for source in sources:
+        expanded = os.path.expanduser(source)
+        if symbolic and not relative and not os.path.isabs(expanded):
+            # A relative symlink target is relative to the link, not to cwd.
+            resolved.append((source, os.path.realpath(os.path.join(_real(link_dir, cwd), expanded)), True))
+        else:
+            resolved.append((source, _real(source, cwd), symbolic))
+    return resolved
+
+
+def _segment_writes(tokens: Sequence[str]) -> bool:
+    """Whether a segment writes in a way the checks below look at."""
+    if any(target not in _NULL_SINKS for target in _redirect_targets(tokens)):
+        return True
+    name, _ = _command_name(tokens)
+    return name is not None and (
+        name in _PATH_MUTATING_COMMANDS or name in _FLAG_WRITE_COMMANDS
+        or name in _SHELL_COMMANDS or name == "eval"
+    )
+
+
 def _check_bash_workspace_write(
-    args: Dict[str, Any], cwd: Optional[str], roots: Sequence[str]
+    args: Dict[str, Any], cwd: Optional[str], roots: Sequence[str],
+    protected: frozenset = frozenset(),
+    shell: Optional[str] = None,
 ) -> Decision:
     command = str(args.get("command") or "").strip()
     if not command:
         return ALLOW
+    return _check_workspace_line(command, cwd, roots, protected, shell, 0)
 
-    segments = _parse_segments(command)
-    if segments is None:
-        # This mode is explicitly best effort, so an unparsable line goes to the
-        # shell rather than blocking work that is probably fine.
-        return ALLOW
 
-    for tokens in segments:
-        for target in _redirect_targets(tokens):
-            if target in _NULL_SINKS:
+def _check_workspace_line(
+    command: str, cwd: Optional[str], roots: Sequence[str], protected: frozenset,
+    shell: Optional[str], depth: int,
+) -> Decision:
+    if depth > _MAX_NESTING:
+        return _deny("the command nests shells too deeply to be checked.", WORKSPACE_WRITE)
+    if _PWSH_ELEVATION_RE.search(command):
+        return _deny("'Start-Process -Verb RunAs' escalates privileges.", WORKSPACE_WRITE)
+    # Check PowerShell paths before POSIX tokenization can alter backslashes
+    # or split PowerShell-only quoting and argument syntax. CMD has neither
+    # cmdlets nor PowerShell quoting, and `sc` there is the service tool.
+    shell_cwd = cwd or os.getcwd()
+    pwsh_targets = ()
+    if shell != "cmd":
+        location, pwsh_targets = _powershell_write_targets(
+            command, shell_cwd, powershell=shell == "pwsh",
+        )
+        if shell == "pwsh":
+            shell_cwd = location
+    for name, paths in pwsh_targets:
+        for path in paths:
+            if not path:
+                if name == "redirect":
+                    return _deny("the command redirects to a path that cannot be checked statically.", WORKSPACE_WRITE)
+                return _deny(f"'{name}' has no statically checkable destination path.", WORKSPACE_WRITE)
+            if path in _NULL_SINKS:
                 continue
-            if not _inside_roots(target, roots, cwd):
+            # The lexer already resolved string quoting. PowerShell does not
+            # expand percent-delimited variables or variables in single quotes.
+            real = os.path.realpath(path)
+            if os.path.normcase(real) in protected:
+                return _deny_protected(path)
+            if not _resolved_inside_roots(real, roots):
+                if name == "redirect":
+                    return _deny(
+                        f"the command writes to '{path}', outside the writable area ({_roots_hint(roots)}).",
+                        WORKSPACE_WRITE,
+                    )
                 return _deny(
-                    f"the command writes to '{target}', outside the writable area "
-                    f"({_roots_hint(roots)}).",
+                    f"'{name}' would change '{path}', outside the writable area ({_roots_hint(roots)}).",
                     WORKSPACE_WRITE,
                 )
 
-        name, rest = _command_name(tokens)
+    # A backslash is a path separator in cmd and pwsh, not an escape. Doubling
+    # it keeps `del C:\x` from lexing as the drive-relative `C:x`.
+    segments = _parse_segments(command.replace("\\", "\\\\") if shell in _WINDOWS_SHELLS else command, shell)
+    if segments is None:
+        # cmd and PowerShell quote differently from the POSIX lexer (`echo
+        # don't`, `@'...'@`), so a line it cannot read is usually fine there,
+        # and PowerShell paths were checked above.
+        if shell in _WINDOWS_SHELLS:
+            return ALLOW
+        return _deny(
+            "this command could not be parsed (an unterminated quote or a trailing "
+            "backslash, for example), so its writes cannot be checked. Nothing was run.",
+            WORKSPACE_WRITE,
+        )
+    # Every directory the line may be in by now. A `cd` is tracked rather than
+    # trusted: it may sit in a subshell, a pipeline or a failed `&&`, so the
+    # directory before it stays possible too. None is a directory that cannot
+    # be known statically.
+    cwds: List[Optional[str]] = [shell_cwd]
+    # A symlink to outside the roots made earlier in this line: a later write
+    # through it would be checked against the path, not where it lands.
+    outside_link: Optional[str] = None
+    for tokens in segments:
+        if outside_link is not None and _segment_writes(tokens):
+            return _deny(
+                f"the command links to '{outside_link}', outside the writable area, and "
+                f"then writes in the same line, so where the write lands cannot be "
+                f"checked. Create the link in a separate command.",
+                WORKSPACE_WRITE,
+            )
+        for target in _redirect_targets(tokens) if shell != "pwsh" else ():
+            if target in _NULL_SINKS:
+                continue
+            if None in cwds and not _is_absolute_path(target):
+                return _deny("the command redirects to a path that cannot be checked statically.", WORKSPACE_WRITE)
+            for base in cwds:
+                if _is_protected(target, protected, base):
+                    return _deny_protected(target)
+                if not _inside_roots(target, roots, base):
+                    return _deny(
+                        f"the command writes to '{target}', outside the writable area "
+                        f"({_roots_hint(roots)}).",
+                        WORKSPACE_WRITE,
+                    )
+
+        chdirs: List[str] = []
+        name, rest = _command_name(tokens, chdirs=chdirs)
         if name is None:
             continue
+        here = cwds
+        for chdir in chdirs:
+            here = _change_dir(here, chdir)
         if name in _ESCALATION_COMMANDS:
             return _deny(f"'{name}' escalates privileges.", WORKSPACE_WRITE)
-        if name not in _PATH_MUTATING_COMMANDS:
+        if shell is None and name in ("cd", "pushd"):
+            moved = _change_dir(cwds, _cd_target(name, rest))
+            cwds = list(dict.fromkeys(cwds + moved))
+            if len(cwds) > _MAX_CWDS:
+                return _deny("the command changes directory too often to be checked.", WORKSPACE_WRITE)
             continue
-        if name == "sed" and _read_only_write_form(name, rest) is None:
+        if name in _SHELL_COMMANDS or name == "eval":
+            kind, script = ("c", " ".join(rest)) if name == "eval" else _shell_script(rest)
+            if kind == "c":
+                if None in here:
+                    return _deny(
+                        f"'{name}' runs in a directory that cannot be determined statically.",
+                        WORKSPACE_WRITE,
+                    )
+                for base in here:
+                    decision = _check_workspace_line(script or "", base, roots, protected, None, depth + 1)
+                    if not decision.allowed:
+                        return decision
+            # A script file or standard input (`curl ... | sh`) is a program the
+            # shell starts: out of scope, as for `python script.py`.
             continue
+        if name not in _PATH_MUTATING_COMMANDS and name not in _FLAG_WRITE_COMMANDS:
+            continue
+        if shell == "pwsh" and name in _PWSH_NATIVE_NAMES and tokens[0].lower() == name:
+            # The PowerShell pass bound this alias as a cmdlet. Keep the
+            # generic checks for explicit native executables such as cp.exe.
+            continue
+        if shell == "cmd" and tokens[0].lower() in _CMD_BUILTIN_SWITCHES:
+            switches = _CMD_BUILTIN_SWITCHES[name]
+            attributes = _CMD_DELETE_ATTRIBUTES if name in {"del", "erase"} else None
+            rest = [arg for arg in rest if arg.lower() not in switches
+                    and not (attributes and attributes.fullmatch(arg.lower()))]
 
         paths = _workspace_write_paths(name, rest)
         if name == "dd":
             paths = [a.split("=", 1)[1] for a in rest if a.startswith("of=")]
-        elif name in _DESTINATION_ONLY_COMMANDS:
-            paths = paths[-1:] if len(paths) > 1 else []
-
-        for path in paths:
-            if not path or path in _NULL_SINKS:
-                continue
-            if not _inside_roots(path, roots, cwd):
+        if _RUNTIME_ONLY in paths:
+            return _deny(
+                f"'{name}' runs a command its script builds, which cannot be checked. "
+                f"Run that command directly instead.",
+                WORKSPACE_WRITE,
+            )
+        links = _link_sources(name, rest, os.getcwd()) if name in ("ln", "cp") else []
+        if None in here and any(
+            path not in _NULL_SINKS and not _is_absolute_path(path)
+            for path in list(paths) + [source for source, _, _ in links]
+            if path
+        ):
+            return _deny(f"'{name}' has no statically checkable destination path.", WORKSPACE_WRITE)
+        checked = paths
+        if name in _DESTINATION_ONLY_COMMANDS:
+            checked = paths[-1:] if len(paths) > 1 else []
+        for base in here:
+            base = base or os.getcwd()
+            hit = _protected_operand(name, paths, protected, base)
+            if hit:
+                return _deny_protected(hit)
+            for path in checked:
+                if not path or path in _NULL_SINKS:
+                    continue
+                if not _inside_roots(path, roots, base):
+                    return _deny(
+                        f"'{name}' would change '{path}', outside the writable area "
+                        f"({_roots_hint(roots)}). Reading it is still allowed.",
+                        WORKSPACE_WRITE,
+                    )
+            for source, real, symbolic in _link_sources(name, rest, base) if links else ():
+                if _resolved_inside_roots(real, roots):
+                    continue
+                if symbolic:
+                    # A later command writing through the link resolves it and
+                    # is refused there; only this line needs watching.
+                    outside_link = source
+                    continue
                 return _deny(
-                    f"'{name}' would change '{path}', outside the writable area "
-                    f"({_roots_hint(roots)}). Reading it is still allowed.",
+                    f"'{name}' would hard-link '{source}', outside the writable area "
+                    f"({_roots_hint(roots)}); writes to the link would change that file. "
+                    f"Copy the file in instead.",
                     WORKSPACE_WRITE,
                 )
     return ALLOW
@@ -806,6 +1626,8 @@ def describe_mode(mode: str, language: str = "zh", cwd: Optional[str] = None) ->
                 f"files inside {area}.",
                 "",
                 "- Writes outside it are refused; reading anywhere is fine.",
+                "- `mcp.json`, `config.json`, `.env` and the session settings files "
+                "are not writable in this mode, even inside it.",
                 "- If the task genuinely needs to write elsewhere, explain why and let "
                 "the user switch the permission mode.",
             ]
@@ -825,6 +1647,7 @@ def describe_mode(mode: str, language: str = "zh", cwd: Optional[str] = None) ->
             f"当前会话为**工作区可写模式**：可以在 {area} 内自由创建和修改文件。",
             "",
             "- 该目录之外的写入会被拒绝；读取不受限制。",
+            "- `mcp.json`、`config.json`、`.env` 和会话设置文件在该模式下不可修改，即使位于该目录内。",
             "- 如果任务确实需要写到其他位置，请说明原因，由用户切换权限模式。",
         ]
     return ["## 🔐 权限", ""] + body + [""]

@@ -24,23 +24,7 @@ async function regenerateResponse(botMsgEl) {
     // (because /message will create a fresh user message + new bot reply)
     // Must await to ensure delete completes before /message is sent
     const userSeq = prevEl.dataset.seq;
-    if (userSeq) {
-        try {
-            const resp = await fetch('/api/messages/delete', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ 
-                    session_id: sessionId, 
-                    user_seq: parseInt(userSeq),
-                    delete_user: true
-                })
-            });
-            const data = await resp.json();
-            if (data.status === 'success') console.log(`Deleted ${data.deleted} old messages`);
-        } catch (err) {
-            console.error('Failed to delete old messages:', err);
-        }
-    }
+    if (userSeq && !await deletePersistedMessage(userSeq, { delete_user: true })) return;
 
     // Remove both the old user message and bot message from DOM
     if (prevEl.parentNode) prevEl.parentNode.removeChild(prevEl);
@@ -77,7 +61,7 @@ async function regenerateResponse(botMsgEl) {
                     addBotMessage(data.inline_reply, new Date());
                 } else if (data.stream) {
                     setSendBtnCancelMode(data.request_id);
-                    startSSE(data.request_id, loadingEl, timestamp, null);
+                    startSSE(data.request_id, loadingEl, timestamp);
                 } else {
                     loadingContainers[data.request_id] = loadingEl;
                 }
@@ -140,6 +124,7 @@ function sendMessage() {
     resetComposerHeight();
     pendingAttachments = [];
     renderAttachmentPreview();
+    saveComposerDraft();
     sendBtn.disabled = true;
     if (typeof resetTurnArtifacts === 'function') resetTurnArtifacts();
 
@@ -171,6 +156,11 @@ function sendMessage() {
             if (data.status === 'success') {
                 rememberLiveSpeaker(data);
                 setLoadingSpeaker(loadingEl, data.request_id);
+                // Title on acceptance, not on the reply's "done": a session the
+                // user leaves mid-reply stops rendering, and would never be titled.
+                if (titleInfo && !data.inline_reply) {
+                    generateSessionTitle(titleInfo.sid, titleInfo.userMsg, '');
+                }
                 if (data.inline_reply) {
                     // Channel handled synchronously (e.g. /cancel fast-path);
                     // render as a bot bubble and skip SSE entirely.
@@ -178,7 +168,7 @@ function sendMessage() {
                     addBotMessage(data.inline_reply, new Date());
                 } else if (data.stream) {
                     setSendBtnCancelMode(data.request_id);
-                    startSSE(data.request_id, loadingEl, timestamp, titleInfo);
+                    startSSE(data.request_id, loadingEl, timestamp);
                 } else {
                     loadingContainers[data.request_id] = loadingEl;
                 }
@@ -219,7 +209,7 @@ function reloadHistoryView() {
 
 // `resume` ({ el, afterSeq }) picks up a reply already in flight: events up to
 // afterSeq are skipped, and `el`, the bubble of its stored steps, is written on.
-function startSSE(requestId, loadingEl, timestamp, titleInfo, replayItems, resume) {
+function startSSE(requestId, loadingEl, timestamp, replayItems, resume) {
     let botEl = null;
     let stepsEl = null;    // .agent-steps  (thinking summaries + tool indicators)
     let contentEl = null;  // .answer-content (final streaming answer)
@@ -287,6 +277,7 @@ function startSSE(requestId, loadingEl, timestamp, titleInfo, replayItems, resum
     const isActive = () => ownerSession === sessionId && ownerAgent === activeAgentId;
     sessionActiveRequest[ownerKey] = requestId;
     updateEditButtonsState();
+    refreshSessionStatus();
     // Per-request event buffer used to rebuild the bubble on re-attach.
     const buffer = streamBuffers[requestId] || { items: [], timestamp };
     streamBuffers[requestId] = buffer;
@@ -294,6 +285,7 @@ function startSSE(requestId, loadingEl, timestamp, titleInfo, replayItems, resum
         if (sessionActiveRequest[ownerKey] === requestId) {
             delete sessionActiveRequest[ownerKey];
             updateEditButtonsState();
+            refreshSessionStatus();
         }
         delete streamBuffers[requestId];
     };
@@ -330,27 +322,28 @@ function startSSE(requestId, loadingEl, timestamp, titleInfo, replayItems, resum
             <span class="bot-face">${agentAvatarHTML(speaker, 32)}</span>
             <div class="min-w-0 flex-1 max-w-[85%]">
                 ${speakerName}
-                <div class="bg-white dark:bg-[#1A1A1A] border border-slate-200 dark:border-white/10 rounded-2xl px-4 py-3 text-sm leading-relaxed msg-content text-slate-700 dark:text-slate-200">
+                <div class="bg-panel border border-slate-200 dark:border-white/10 rounded-2xl px-4 py-3 text-sm leading-relaxed msg-content text-slate-700 dark:text-slate-200">
                     <div class="agent-steps"></div>
                     <div class="answer-content sse-streaming"></div>
                     <div class="media-content"></div>
                     <div class="bot-audio-slot"></div>
                 </div>
-                <div class="flex items-center gap-2 mt-1.5">
+                <div class="bot-message-meta flex items-center gap-2 mt-1.5 flex-wrap">
                     <span class="text-xs text-slate-400 dark:text-slate-500">${formatTime(timestamp)}</span>
-                    <button class="copy-msg-btn text-xs text-slate-300 dark:text-slate-600 hover:text-slate-500 dark:hover:text-slate-400 transition-colors cursor-pointer" title="${currentLang === 'zh' ? '复制' : 'Copy'}" style="display:none">
+                    <button class="copy-msg-btn text-xs text-slate-300 dark:text-slate-600 hover:text-slate-500 dark:hover:text-slate-400 transition-colors cursor-pointer" data-tip-float data-tooltip="${currentLang === 'zh' ? '复制' : 'Copy'}" style="display:none">
                         <i class="fas fa-copy"></i>
                     </button>
-                    <button class="speak-msg-btn text-xs text-slate-300 dark:text-slate-600 hover:text-slate-500 dark:hover:text-slate-400 transition-colors cursor-pointer" title="${t('speak_msg')}" style="display:none;">
+                    <button class="speak-msg-btn text-xs text-slate-300 dark:text-slate-600 hover:text-slate-500 dark:hover:text-slate-400 transition-colors cursor-pointer" data-tip-float data-tooltip="${t('speak_msg')}" style="display:none;">
                         <i class="fas fa-volume-up"></i>
                     </button>
-                    <button class="regenerate-msg-btn text-xs text-slate-300 dark:text-slate-600 hover:text-primary-400 dark:hover:text-primary-400 transition-colors cursor-pointer" title="${t('regenerate_response')}" style="display:none;">
+                    <button class="regenerate-msg-btn text-xs text-slate-300 dark:text-slate-600 hover:text-primary-400 dark:hover:text-primary-400 transition-colors cursor-pointer" data-tip-float data-tooltip="${t('regenerate_response')}" style="display:none;">
                         <i class="fas fa-rotate-right"></i>
                     </button>
                 </div>
             </div>
         `;
         messagesDiv.appendChild(botEl);
+        refreshChatScrollControls();
         stepsEl = botEl.querySelector('.agent-steps');
         contentEl = botEl.querySelector('.answer-content');
         mediaEl = botEl.querySelector('.media-content');
@@ -382,9 +375,34 @@ function startSSE(requestId, loadingEl, timestamp, titleInfo, replayItems, resum
     // can close it. During replay there is no live connection (null).
     let currentEs = null;
 
+    // Deltas may arrive in a burst (an upstream that buffers the reply and
+    // flushes it at once). Re-rendering the whole answer per delta would then
+    // block the main thread, so renders are coalesced to at most one per frame.
+    let deltaRenderRaf = null;
+    function renderAccumulatedText() {
+        if (contentEl) contentEl.innerHTML = renderMarkdown(accumulatedText);
+    }
+    function scheduleDeltaRender() {
+        if (deltaRenderRaf !== null) return;
+        deltaRenderRaf = requestAnimationFrame(() => {
+            deltaRenderRaf = null;
+            renderAccumulatedText();
+            scrollChatToBottom();
+        });
+    }
+    // Any non-delta event may read or replace contentEl, so the pending text
+    // must be on screen before it runs.
+    function flushDeltaRender() {
+        if (deltaRenderRaf === null) return;
+        cancelAnimationFrame(deltaRenderRaf);
+        deltaRenderRaf = null;
+        renderAccumulatedText();
+    }
+
     // Render one SSE event into the bubble. Used by the live handler and by
     // re-attach replay alike, so both paths produce identical UI.
     function processSSEItem(item) {
+            if (item.type !== 'delta') flushDeltaRender();
             if (item.type === 'reasoning') {
                 ensureBotEl();
                 reasoningText += item.content;
@@ -455,8 +473,7 @@ function startSSE(requestId, loadingEl, timestamp, titleInfo, replayItems, resum
                     reasoningText = '';
                 }
                 accumulatedText += item.content;
-                contentEl.innerHTML = renderMarkdown(accumulatedText);
-                scrollChatToBottom();
+                scheduleDeltaRender();
 
             } else if (item.type === 'message_end') {
                 if (item.has_tool_calls && accumulatedText.trim()) {
@@ -635,6 +652,9 @@ function startSSE(requestId, loadingEl, timestamp, titleInfo, replayItems, resum
                         if (outputSection) outputSection.remove();
                     }
                     if (isError) toolEl.classList.add('tool-failed');
+                    if (!isError && item.tool === 'task' && item.display && typeof appendTaskCard === 'function') {
+                        appendTaskCard(mediaEl, item.display);
+                    }
                     // A permission refusal is not an ordinary failure: surface a
                     // one-click way to raise this session's permission instead of
                     // leaving the user to decode the model's error text.
@@ -653,8 +673,9 @@ function startSSE(requestId, loadingEl, timestamp, titleInfo, replayItems, resum
             } else if (item.type === 'image') {
                 ensureBotEl();
                 const imgEl = document.createElement('img');
+                imgEl.onerror = () => _onImageLoadError(imgEl);
                 imgEl.src = item.content;
-                imgEl.alt = 'screenshot';
+                imgEl.alt = item.file_name || 'image';
                 imgEl.style.cssText = 'max-width:600px;border-radius:8px;margin:8px 0;cursor:zoom-in;box-shadow:0 1px 4px rgba(0,0,0,0.1);';
                 imgEl.onclick = () => _openImageLightbox(imgEl.src);
                 mediaEl.appendChild(imgEl);
@@ -786,6 +807,7 @@ function startSSE(requestId, loadingEl, timestamp, titleInfo, replayItems, resum
                     ? messagesDiv.querySelector(`[data-request-id="${requestId}"]:not([data-peer-bubble])`)
                     : null);
                 if (targetBotEl) {
+                    attachMessageUsage(targetBotEl, item.usage);
                     if (item.bot_seq !== undefined && item.bot_seq !== null) {
                         targetBotEl.dataset.seq = item.bot_seq;
                     }
@@ -813,12 +835,7 @@ function startSSE(requestId, loadingEl, timestamp, titleInfo, replayItems, resum
 
                 if (typeof maybeAutoOpenArtifact === 'function') maybeAutoOpenArtifact();
 
-                if (titleInfo) {
-                    generateSessionTitle(titleInfo.sid, titleInfo.userMsg, '');
-                    titleInfo = null;
-                } else if (sessionPanelOpen) {
-                    loadSessionList();
-                }
+                if (sessionPanelOpen) loadSessionList();
 
             } else if (item.type === 'voice_attach') {
                 // TTS finished — attach a playable audio element to the
@@ -916,8 +933,12 @@ function startSSE(requestId, loadingEl, timestamp, titleInfo, replayItems, resum
                 if (!isSchedulerRequest(requestId)) {
                     notifyTaskFinished(ownerSession, 'done', item.content, ownerAgent);
                 }
+                markSessionUnread(ownerSession, ownerAgent);
             } else if (item.type === 'error') {
-                if (!cancelled && !mainDone && !isSchedulerRequest(requestId)) notifyTaskFinished(ownerSession, 'error', '', ownerAgent);
+                if (!cancelled && !mainDone) {
+                    markSessionUnread(ownerSession, ownerAgent);
+                    if (!isSchedulerRequest(requestId)) notifyTaskFinished(ownerSession, 'error', '', ownerAgent);
+                }
             } else if (
                 item.type === 'voice_attach'
                 && item.url
@@ -1063,7 +1084,9 @@ function startPolling() {
                     const welcomeScreen = document.getElementById('welcome-screen');
                     if (welcomeScreen) welcomeScreen.remove();
                     addBotMessage(data.content, new Date(data.timestamp * 1000), rid);
+                    if (typeof linkTaskPushBubbles === 'function') linkTaskPushBubbles();
                     scrollChatToBottom();
+                    markSessionUnread(sessionId, activeAgentId);
                     // Scheduler executions are notified by the global runs poll
                     // (maybeNotifyScheduledRun) — it forces a notice across ALL
                     // sessions, including this one and manual "run now", and

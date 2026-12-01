@@ -83,7 +83,7 @@ function renderActiveChannels() {
         const iid = ch.iid;
         const label = (typeof ch.label === 'object') ? (ch.label[currentLang] || ch.label.en) : ch.label;
         const card = document.createElement('div');
-        card.className = 'bg-white dark:bg-[#1A1A1A] rounded-xl border border-slate-200 dark:border-white/10 p-6';
+        card.className = 'bg-panel rounded-xl border border-slate-200 dark:border-white/10 p-6';
         card.id = `channel-card-${iid}`;
 
         const fieldsHtml = buildChannelFieldsHtml(iid, ch.fields || []);
@@ -96,6 +96,9 @@ function renderActiveChannels() {
         // An instance card (multi-Agent feishu) shows the bound agent inline and
         // uses the instance id as its subtitle instead of the bare type name.
         const isInstance = isMultiInstanceType(ch.name) && !!ch.instance_id;
+        // The directory lives on a channel_instances record, which only
+        // multi-instance types have (a per-type card maps to the one named after it).
+        const projectEditable = multiInstanceTypes.indexOf(ch.name) !== -1 && (!channelsMultiAgent || !!ch.instance_id);
         let statusDot, statusText;
         if (weixinWaiting) {
             statusDot = WEIXIN_WAITING_DOT;
@@ -122,13 +125,23 @@ function renderActiveChannels() {
                     </div>
                     <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5 font-mono">${escapeHtml(isInstance ? `${label} · ${iid}` : iid)}</p>
                 </div>
-                <button onclick="disconnectChannel('${ch.name}', '${isInstance ? iid : ''}')"
-                    class="px-3 py-1.5 rounded-lg text-xs font-medium
-                           bg-red-50 dark:bg-red-900/20 text-red-500 dark:text-red-400
-                           hover:bg-red-100 dark:hover:bg-red-900/40
-                           cursor-pointer transition-colors flex-shrink-0">
-                    ${t('channels_disconnect')}
-                </button>
+                <div class="flex items-center gap-2 flex-shrink-0">
+                    ${projectEditable ? `<button type="button" data-project-open data-tip-float data-tooltip-pos="bottom"
+                        data-tooltip="${escapeHtml(ch.project_dir ? t('channels_project_current').replace('{path}', ch.project_dir) : t('channels_project_set'))}"
+                        class="w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer transition-colors
+                               ${ch.project_dir
+                                   ? 'text-primary-500 bg-primary-50 dark:bg-primary-900/20 hover:bg-primary-100 dark:hover:bg-primary-900/40'
+                                   : 'text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/5'}">
+                        <i class="fas ${ch.project_dir ? 'fa-folder-open' : 'fa-folder'} text-sm"></i>
+                    </button>` : ''}
+                    <button onclick="disconnectChannel('${ch.name}', '${isInstance ? iid : ''}')"
+                        class="px-3 py-1.5 rounded-lg text-xs font-medium
+                               bg-red-50 dark:bg-red-900/20 text-red-500 dark:text-red-400
+                               hover:bg-red-100 dark:hover:bg-red-900/40
+                               cursor-pointer transition-colors">
+                        ${t('channels_disconnect')}
+                    </button>
+                </div>
             </div>
             ${multiAgentMode() ? `<div class="channel-agent-bind">
                 <span class="text-xs text-slate-500 whitespace-nowrap" title="${escapeHtml(t('channel_bound_agent_hint'))}">${escapeHtml(t('channel_bound_agent'))}</span>
@@ -156,6 +169,7 @@ function renderActiveChannels() {
         container.appendChild(card);
         bindSecretFieldEvents(card);
         initChannelTeam(ch);
+        if (projectEditable) bindChannelProject(card, ch);
 
         if (weixinWaiting) {
             startWeixinActiveStatusPoll(iid);
@@ -165,6 +179,38 @@ function renderActiveChannels() {
     startWeixinLoginWatch(activeChannels
         .filter(ch => ch.name === 'weixin' && ch.login_status === 'logged_in')
         .map(ch => ch.iid));
+}
+
+function bindChannelProject(card, ch) {
+    card.querySelector('[data-project-open]').onclick = () => openServerFolderPicker(
+        path => saveChannelProject(ch, path),
+        {
+            title: t('channels_project_label'),
+            description: t('channels_project_hint'),
+            okText: t('channels_project_select_here'),
+            start: ch.project_dir || '',
+            onClear: ch.project_dir ? () => saveChannelProject(ch, '') : null,
+            clearText: t('channels_project_reset'),
+        });
+}
+
+async function saveChannelProject(ch, path) {
+    try {
+        // The first directory moves the channel onto fresh conversations.
+        if (path && !ch.session_namespace && !await new Promise(resolve => showConfirmDialog({
+            title: t('channels_project_isolate_title'), message: t('channels_project_isolate_message'),
+            okText: t('channels_save'), cancelText: t('channels_cancel'),
+            onConfirm: () => resolve(true), onCancel: () => resolve(false)
+        }))) return;
+        const res = await fetch('/api/channels', { method: 'POST', headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({action: 'set_project', channel: ch.name,
+                instance_id: ch.instance_id || '', project_dir: path}) });
+        const data = await res.json();
+        if (data.status !== 'success') throw new Error(data.message || t('channels_save_error'));
+        loadChannelsView();
+    } catch (e) {
+        _wsToast(e.message || t('channels_save_error'));
+    }
 }
 
 // One multi-select per channel card, same idea as creating a team in the chat
@@ -473,7 +519,7 @@ function openAddChannelPanel() {
     if (!anyCards && content) content.classList.add('hidden');
 
     if (available.length === 0) {
-        panel.innerHTML = `<div class="bg-white dark:bg-[#1A1A1A] rounded-xl border border-slate-200 dark:border-white/10 p-6 text-center">
+        panel.innerHTML = `<div class="bg-panel rounded-xl border border-slate-200 dark:border-white/10 p-6 text-center">
             <p class="text-sm text-slate-500 dark:text-slate-400">${currentLang === 'zh' ? '所有通道均已接入' : 'All channels are already connected'}</p>
             <button onclick="closeAddChannelPanel()" class="mt-3 text-xs text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 cursor-pointer">${t('channels_cancel')}</button>
         </div>`;
@@ -490,7 +536,7 @@ function openAddChannelPanel() {
     ];
 
     panel.innerHTML = `
-        <div class="bg-white dark:bg-[#1A1A1A] rounded-xl border border-primary-200 dark:border-primary-800 p-6">
+        <div class="bg-panel rounded-xl border border-primary-200 dark:border-primary-800 p-6">
             <div class="flex items-center gap-3 mb-5">
                 <div class="w-9 h-9 rounded-lg bg-primary-50 dark:bg-primary-900/30 flex items-center justify-center">
                     <i class="fas fa-plus text-primary-500 text-sm"></i>

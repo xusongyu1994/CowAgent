@@ -6,20 +6,28 @@ Usage:
     python generate.py '<json_args>'
 
 Supported model families (each provider is tried in priority order:
-OpenAI → Gemini → Seedream → Qwen → MiniMax → LinkAI; missing API keys
+OpenAI → Gemini → Seedream → Qwen → MiniMax → CowAgent → LinkAI; missing API keys
 are skipped, and the provider that natively owns the requested model is
 promoted to the front of the queue):
 
+    - gpt-image-2.6-flare / gpt-image-2.6-sunburst → OpenAI
     - gpt-image-2.5-flare / gpt-image-2.5-sunburst → OpenAI
     - gpt-image-2 / gpt-image-1                    → OpenAI
     - nano-banana / gemini-*-image-*               → Gemini
     - doubao-seedream-* / seedream-*               → Seedream (Volcengine Ark)
     - qwen-image-2.0 / qwen-image-2.0-pro / etc.   → Qwen (DashScope)
     - image-01 / minimax-image                     → MiniMax
+    - models served by the CowAgent API            → CowAgent (OpenAI-compatible)
     - any model                                    → LinkAI (universal proxy)
 
 Dependencies: requests (stdlib: json, sys, os, base64, io, abc, uuid, pathlib, urllib)
 """
+
+# Defer annotation evaluation so ``X | None`` / ``list[str]`` signatures below
+# do not raise TypeError on Python 3.7-3.9 (PEP 563). This script is executed
+# with the same interpreter as the agent, and 3.9 is the documented
+# recommended version.
+from __future__ import annotations
 
 import json
 import sys
@@ -251,9 +259,22 @@ class ImageProvider(ABC):
         ...
 
 
+# Model families whose `quality` defaults to "high" when the caller omits it.
+_HIGH_QUALITY_DEFAULT_PREFIXES = ("gpt-image-2.6",)
+
+
+def _default_quality(model: str, quality: str | None) -> str | None:
+    if quality:
+        return quality
+    if (model or "").lower().startswith(_HIGH_QUALITY_DEFAULT_PREFIXES):
+        return "high"
+    return None
+
+
 # ---------------------------------------------------------------------------
 # OpenAI-compatible provider
-# (gpt-image-2.5-flare, gpt-image-2.5-sunburst, gpt-image-2, gpt-image-1)
+# (gpt-image-2.6-flare, gpt-image-2.6-sunburst, gpt-image-2.5-flare,
+#  gpt-image-2.5-sunburst, gpt-image-2, gpt-image-1)
 # ---------------------------------------------------------------------------
 
 class OpenAIProvider(ImageProvider):
@@ -345,6 +366,7 @@ class OpenAIProvider(ImageProvider):
         aspect_ratio: str | None = None,
         output_dir: str = ".",
     ) -> list[str]:
+        quality = _default_quality(self.model, quality)
         # OpenAI Images API expects pixel size like 1024x1024.
         resolved = resolve_size(size, aspect_ratio) if (size or aspect_ratio) else None
         if image_url:
@@ -433,6 +455,7 @@ class LinkAIProvider(ImageProvider):
         aspect_ratio: str | None = None,
         output_dir: str = ".",
     ) -> list[str]:
+        quality = _default_quality(self.model, quality)
         url = f"{self.api_base}/v1/images/generations"
         payload: dict = {
             "model": self.model,
@@ -488,10 +511,19 @@ class LinkAIProvider(ImageProvider):
             raise RuntimeError(result["error"].get("message", str(result["error"])))
 
         paths = []
-        for item in result.get("data", []):
+        # `data` is `null` on some proxies when the upstream produced nothing;
+        # iterating it raised `TypeError` where the message below is the useful one.
+        for item in result.get("data") or []:
             raw = _decode_image_item(item, url_first=True)
             if raw:
                 paths.append(_save_image(raw, output_dir))
+        if not paths:
+            # Every other provider raises here, and `main` relies on that: it
+            # reports success for any provider that returns, so an empty list
+            # became `{"images": []}` with exit code 0 — the model was told the
+            # image existed and had nothing to show the user. A 200 response
+            # with no usable `data` entry is a failure, not an empty success.
+            raise RuntimeError("LinkAI returned no image (empty data)")
         return paths
 
 
@@ -1070,10 +1102,13 @@ _MODEL_PREFERRED_PROVIDER: list[tuple[tuple[str, ...], str]] = [
 ]
 
 # Default global priority when the model has no preferred provider.
-_DEFAULT_PROVIDER_ORDER = ["OpenAI", "Gemini", "Seedream", "Qwen", "MiniMax", "LinkAI"]
+_DEFAULT_PROVIDER_ORDER = ["OpenAI", "Gemini", "Seedream", "Qwen", "MiniMax", "CowAgent", "LinkAI"]
 
 # Aggregator providers that also accept these vendors' model ids unchanged.
-_AGGREGATOR_FAMILIES = {"LinkAI": {"OpenAI", "Gemini"}}
+_AGGREGATOR_FAMILIES = {
+    "CowAgent": {"OpenAI", "Gemini", "Seedream"},
+    "LinkAI": {"OpenAI", "Gemini"},
+}
 
 # UI provider id (persisted via the Models page) → internal label used by
 # the factory dict in `_build_providers`. Allows pinning a vendor for
@@ -1084,6 +1119,7 @@ _PROVIDER_ID_TO_LABEL = {
     "doubao": "Seedream",
     "dashscope": "Qwen",
     "minimax": "MiniMax",
+    "cowagent": "CowAgent",
     "linkai": "LinkAI",
 }
 
@@ -1135,7 +1171,7 @@ def _build_providers(model: str, provider_id: str = "") -> list[tuple[str, Image
 
     Behaviour:
       1. All providers with a configured API key are added in the global
-         priority order: OpenAI → Gemini → Seedream → Qwen → MiniMax → LinkAI.
+         priority order: OpenAI → Gemini → Seedream → Qwen → MiniMax → CowAgent → LinkAI.
       2. If `model` natively belongs to one of the providers AND that provider
          is configured, it is promoted to the front so it gets the first
          attempt with the right model id.
@@ -1155,6 +1191,7 @@ def _build_providers(model: str, provider_id: str = "") -> list[tuple[str, Image
         "Seedream": os.environ.get("ARK_API_KEY", ""),
         "Qwen": os.environ.get("DASHSCOPE_API_KEY", ""),
         "MiniMax": os.environ.get("MINIMAX_API_KEY", ""),
+        "CowAgent": os.environ.get("COWAGENT_API_KEY", ""),
         "LinkAI": os.environ.get("LINKAI_API_KEY", ""),
     }
     bases = {
@@ -1163,6 +1200,7 @@ def _build_providers(model: str, provider_id: str = "") -> list[tuple[str, Image
         "Seedream": os.environ.get("ARK_API_BASE", "https://ark.cn-beijing.volces.com/api/v3"),
         "Qwen": os.environ.get("DASHSCOPE_API_BASE", "https://dashscope.aliyuncs.com"),
         "MiniMax": os.environ.get("MINIMAX_API_BASE", "https://api.minimaxi.com"),
+        "CowAgent": os.environ.get("COWAGENT_API_BASE") or "https://api.cowagent.cn/v1",
         "LinkAI": os.environ.get("LINKAI_API_BASE", "https://api.link-ai.tech"),
     }
 
@@ -1191,6 +1229,8 @@ def _build_providers(model: str, provider_id: str = "") -> list[tuple[str, Image
         "Seedream": SeedreamProvider,
         "Qwen": QwenProvider,
         "MiniMax": MinimaxProvider,
+        # OpenAI-compatible images API (generations + multipart edits).
+        "CowAgent": OpenAIProvider,
         "LinkAI": LinkAIProvider,
     }
     available: dict[str, ImageProvider] = {}
@@ -1282,7 +1322,7 @@ def main():
                 f"No API key configured for {target}. "
                 "Set at least one of OPENAI_API_KEY / GEMINI_API_KEY / "
                 "ARK_API_KEY / DASHSCOPE_API_KEY / MINIMAX_API_KEY / "
-                "LINKAI_API_KEY via the env_config tool, then try again."
+                "COWAGENT_API_KEY / LINKAI_API_KEY via the env_config tool, then try again."
             )
         }, ensure_ascii=False))
         sys.exit(1)
@@ -1327,7 +1367,7 @@ def main():
                  "Do NOT retry with the same parameters. "
                  "Ask the user to verify their API key / base URL "
                  "(OPENAI_API_KEY, GEMINI_API_KEY, ARK_API_KEY, "
-                 "DASHSCOPE_API_KEY, MINIMAX_API_KEY, or LINKAI_API_KEY) "
+                 "DASHSCOPE_API_KEY, MINIMAX_API_KEY, COWAGENT_API_KEY, or LINKAI_API_KEY) "
                  "via env_config."
     }, ensure_ascii=False))
     sys.exit(1)

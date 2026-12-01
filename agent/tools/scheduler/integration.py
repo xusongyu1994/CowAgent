@@ -3,9 +3,13 @@ Integration module for scheduler with AgentBridge
 """
 
 import os
+import re
 import threading
-from typing import Dict
+import time
+import unicodedata
+from typing import Dict, Optional
 from config import conf
+from common.const import SILENT_REPLY_MARKER
 from common.log import logger
 from common.utils import expand_path
 from bridge.context import Context, ContextType
@@ -84,8 +88,11 @@ def _migrate_legacy_task_stores(task_store) -> None:
         default_id = registry.default_agent_id
         global_path = os.path.realpath(str(scheduler_file_global()))
 
-        tasks = task_store.load_tasks()
+        # Do not import over a global store that could not be recovered.
+        tasks = task_store.load_tasks(strict=True)
         changed = False
+        retire = []
+        complete = True
 
         # Stamp missing owner on tasks already in the global file.
         for task in tasks.values():
@@ -101,8 +108,9 @@ def _migrate_legacy_task_stores(task_store) -> None:
                 continue
             try:
                 legacy_store = type(task_store)(legacy_path)
-                incoming = legacy_store.load_tasks()
+                incoming = legacy_store.load_tasks(strict=True)
             except Exception as e:
+                complete = False
                 logger.warning(
                     f"[Scheduler] Skip legacy store {legacy_path}: {e}"
                 )
@@ -119,10 +127,19 @@ def _migrate_legacy_task_stores(task_store) -> None:
                 tasks[task_id] = task
                 imported += 1
                 changed = True
+            retire.append((legacy_path, imported, skipped))
+
+        # The imported reminders must be durable before retiring any source.
+        # A failed save then leaves every original discoverable on next boot.
+        if changed:
+            task_store.save_tasks(tasks)
+
+        for legacy_path, imported, skipped in retire:
             migrated_path = legacy_path + ".migrated"
             try:
                 os.replace(legacy_path, migrated_path)
             except OSError as e:
+                complete = False
                 logger.warning(
                     f"[Scheduler] Imported {imported} task(s) from {legacy_path} "
                     f"but could not rename it aside: {e}"
@@ -134,9 +151,7 @@ def _migrate_legacy_task_stores(task_store) -> None:
                     + (f" (skipped {skipped} duplicate id(s))" if skipped else "")
                 )
 
-        if changed:
-            task_store.save_tasks(tasks)
-        _legacy_stores_migrated = True
+        _legacy_stores_migrated = complete
     except Exception as e:
         logger.warning(f"[Scheduler] Legacy task-store migration failed: {e}")
 
@@ -316,6 +331,13 @@ def _primary_channel_type(raw) -> str:
         return "unknown"
     first = str(raw).split(",")[0].strip()
     return first or "unknown"
+
+
+def is_console_only(action) -> bool:
+    """A Web task with no chat session to deliver to: its output stays in the
+    console (the board, the run history and a notification)."""
+    action = action if isinstance(action, dict) else {}
+    return action.get("channel_type") == "web" and not str(action.get("receiver") or "").strip()
 
 
 def _is_live_channel_instance(channel) -> bool:
@@ -541,6 +563,38 @@ def get_scheduler_service(workspace_root: str = None, agent_id: str = None):
     return _scheduler_service
 
 
+def await_run(task_id: str, since: int, timeout: float) -> dict:
+    """Check for due tasks at once, then wait up to ``timeout`` seconds for a
+    run of ``task_id`` started after ``since`` (epoch seconds) to end.
+
+    For a host that only lets the process run for a moment when a task comes
+    due, such as a phone app woken by an alarm, to tell the user the outcome.
+    Returns ``{run_id, status, error, output_preview}``, or {} while it has not
+    ended.
+    """
+    from agent.memory import get_conversation_store
+
+    if _scheduler_service is not None:
+        _scheduler_service.wake()
+    store = get_conversation_store()
+    if store is None:
+        return {}
+    deadline = time.monotonic() + timeout
+    while True:
+        runs = store.list_runs(task_source="scheduler", task_id=task_id, since=since, limit=1)
+        if runs and runs[0].get("status") != "running":
+            run = runs[0]
+            return {
+                "run_id": run.get("run_id") or "",
+                "status": run.get("status") or "",
+                "error": run.get("error") or "",
+                "output_preview": (run.get("extras") or {}).get("output_preview") or "",
+            }
+        if time.monotonic() >= deadline:
+            return {}
+        time.sleep(1)
+
+
 def get_recipient_store(workspace_root: str = None, agent_id: str = None):
     """Get the shared trusted recipient directory.
 
@@ -576,12 +630,47 @@ def stop_scheduler(agent_id: str = None, workspace_root: str = None) -> bool:
     return False
 
 
+# Pauses between in-place retries of a failed send. A task whose result could
+# not be delivered is never re-run to retry the send: by then it has already
+# done its work (LLM calls, tool side effects), and a re-run on every tick of
+# the catch-up window would repeat all of that.
+_DELIVERY_RETRY_DELAYS = (1, 3)
+
+
+def _deliver_result(channel, reply, context, task: dict, output_sink: dict = None) -> bool:
+    """Send a task's result, retrying the send a few times in place.
+
+    Returns False when every attempt failed; the error is then left in
+    ``output_sink["delivery_error"]`` so the run is recorded as failed.
+    """
+    attempts = len(_DELIVERY_RETRY_DELAYS) + 1
+    for attempt in range(attempts):
+        try:
+            channel.send(reply, context)
+            return True
+        except Exception as e:
+            last_error = e
+            if attempt < len(_DELIVERY_RETRY_DELAYS):
+                logger.warning(
+                    f"[Scheduler] Task {task.get('id')}: send failed ({e}), retrying"
+                )
+                time.sleep(_DELIVERY_RETRY_DELAYS[attempt])
+    logger.error(
+        f"[Scheduler] Task {task.get('id')}: failed to deliver the result after "
+        f"{attempts} attempts: {last_error}"
+    )
+    if output_sink is not None:
+        output_sink["delivery_error"] = f"delivery failed: {last_error}"
+    return False
+
+
 def _remember_delivered_output(
     agent_bridge,
     task: dict,
     channel_type: str,
     content: str,
     agent_id: str = None,
+    run_id: str = "",
 ) -> None:
     """Best-effort persistence of the message the scheduler sent to a user.
 
@@ -639,6 +728,20 @@ def _remember_delivered_output(
         }
         if hasattr(agent_bridge, "agent_registry"):
             kwargs["agent_id"] = agent_id
+        # 上游新增：把 run_id 传给能接收它的 remember 实现（用于运行历史关联）
+        if run_id:
+            import inspect
+
+            try:
+                params = inspect.signature(remember).parameters.values()
+                if any(
+                    p.name == "run_id" or p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in params
+                ):
+                    kwargs["run_id"] = run_id
+            except (TypeError, ValueError):
+                pass
+        # 本地定制：收件人会话与发起人会话都要注入（两边都能看到已发送内容）
         for sid in target_sessions:
             try:
                 remember(sid, str(content), **kwargs)
@@ -663,7 +766,8 @@ def _remember_delivered_output(
 _OUTPUT_PREVIEW_LIMIT = 1000
 
 
-def _record_scheduler_run(task: dict, agent_id: str, trigger: str = "scheduled"):
+def _record_scheduler_run(task: dict, agent_id: str, trigger: str = "scheduled",
+                          started_at: Optional[float] = None):
     """Open a ``runs`` row for one scheduler execution, or ``None`` if runs
     tracking is unavailable.
 
@@ -676,7 +780,8 @@ def _record_scheduler_run(task: dict, agent_id: str, trigger: str = "scheduled")
 
     ``trigger`` records how the tick fired — ``"scheduled"`` for the timer,
     ``"manual"`` for a user-initiated "run now" — so history can tell an
-    automatic run apart from one a person kicked off.
+    automatic run apart from one a person kicked off. ``started_at`` is for a
+    run recorded after the fact, so its duration still reads right.
     """
     try:
         import uuid
@@ -702,6 +807,7 @@ def _record_scheduler_run(task: dict, agent_id: str, trigger: str = "scheduled")
                 "task_name": task.get("name", ""),
                 "trigger": trigger,
             },
+            started_at=started_at,
         )
         if not created:
             return None
@@ -709,6 +815,38 @@ def _record_scheduler_run(task: dict, agent_id: str, trigger: str = "scheduled")
     except Exception as e:
         logger.debug(f"[Scheduler] run recording unavailable: {e}")
         return None
+
+
+def _task_permission_mode(task: dict, agent_id: str = None) -> str:
+    """The permission mode a scheduled Agent run executes under.
+
+    A run gets its own ``scheduler_*`` session with no override, which would
+    fall back to the instance-wide mode. Instead it takes the stricter of the
+    mode recorded when the task was created and the mode the originating
+    conversation has now, so a task can neither do more than the conversation
+    that created it nor outlive a later downgrade of that conversation. Tasks
+    stored before the origin was recorded use the conversation they deliver to.
+    """
+    from agent.permission import MODES, global_mode, normalize_mode
+    from agent.workspace import session_prefs
+
+    action = task.get("action") or {}
+    current = global_mode()
+    session_id = action.get("origin_session_id") or action.get("notify_session_id")
+    if session_id:
+        try:
+            pinned = session_prefs.get_prefs(
+                session_id, action.get("origin_agent_id") or agent_id
+            ).get("permission")
+        except Exception as e:
+            logger.warning(f"[Scheduler] Task {task.get('id')}: could not read session permission: {e}")
+            pinned = None
+        if pinned:
+            current = normalize_mode(pinned, current)
+    recorded = action.get("permission_mode")
+    if recorded:
+        return min(normalize_mode(recorded, current), current, key=MODES.index)
+    return current
 
 
 def _run_scheduled_task(
@@ -740,8 +878,21 @@ def _run_scheduled_task(
         )
         return False
 
+    # With background tasks on, an agent task runs on the task board instead,
+    # which records the run and delivers the result when it finishes.
+    if action_type == "agent_task":
+        try:
+            from agent.task.settings import is_enabled as tasks_enabled
+            if tasks_enabled():
+                from agent.task.runner import handoff_scheduled_task
+                if handoff_scheduled_task(task, agent_id, trigger=trigger):
+                    logger.info(f"[Scheduler] Task {task.get('id')}: handed to the task runner")
+                    return True
+        except Exception as e:
+            logger.warning(f"[Scheduler] Task hand-off failed, running inline: {e}")
+
     run = _record_scheduler_run(task, agent_id, trigger=trigger)
-    sink: Dict[str, str] = {}
+    sink: Dict[str, str] = {"run_id": run[1]} if run is not None else {}
     status = "done"
     error = ""
     try:
@@ -754,11 +905,19 @@ def _run_scheduled_task(
         elif action_type == "skill_call":
             ok = _execute_skill_call(task, agent_bridge, agent_id, output_sink=sink)
         else:
-            logger.warning(f"[Scheduler] Unknown action type: {action_type}")
-            ok = True
+            logger.warning(f"[Scheduler] Task {task.get('id')}: unknown action type: {action_type}")
+            # A permanent misconfiguration: retrying every tick can't help, so
+            # report it as handled (like other malformed tasks) but record the run as failed.
+            status = "error"
+            error = f"unknown action type: {action_type}"
+            return True
         if not ok:
             status = "error"
             error = "deferred or delivery failed"
+        elif sink.get("delivery_error"):
+            # The task ran but its result never reached the user.
+            status = "error"
+            error = sink["delivery_error"]
         return ok
     except Exception as e:
         status = "error"
@@ -782,12 +941,76 @@ def _run_scheduled_task(
                 logger.debug(f"[Scheduler] finish_run failed for {run_id}: {e}")
 
 
+_INVISIBLE_EMPTY_CHARS = frozenset(
+    chr(cp) for cp in (0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x2800, 0x3164, 0xFFA0)
+)
+
+_EMPTY_QUOTE_PAIRS = (
+    ('"', '"'),
+    ("'", "'"),
+    (chr(0x201C), chr(0x201D)),
+    (chr(0x2018), chr(0x2019)),
+    ("`", "`"),
+)
+
+_EMPTY_FENCE_RE = re.compile(
+    r"(?m)^(?P<fence>`{3,}|~{3,})[^\n`~]*\r?\n[ \t\r\n]*(?P=fence)[ \t]*$"
+)
+_WRAPPED_FENCE_RE = re.compile(
+    r"^(?P<fence>`{3,}|~{3,})[^\n`~]*\r?\n(?P<body>[\s\S]*?)\r?\n(?P=fence)$"
+)
+_INLINE_EMPTY_FENCE_RE = re.compile(r"^(?P<fence>`{3,}|~{3,})[ \t]*(?P=fence)$")
+
+
+def _strip_invisible_chars(text: str) -> str:
+    return "".join(
+        ch for ch in text
+        if ch not in _INVISIBLE_EMPTY_CHARS and unicodedata.category(ch) != "Cf"
+    )
+
+
+def _is_empty_scheduled_content(content) -> bool:
+    """True when a scheduled reply carries no visible content to deliver.
+
+    That includes a reply that is only ``SILENT_REPLY_MARKER`` (optionally
+    quoted or fenced): the run's way of saying there is nothing to report.
+    Anything else around the marker is delivered, so a real alert is never
+    swallowed.
+    """
+    if not content:
+        return True
+    if not isinstance(content, str):
+        return False
+
+    text = _strip_invisible_chars(content).strip()
+    while text:
+        prev = text
+        text = _EMPTY_FENCE_RE.sub("", text).strip()
+        if _INLINE_EMPTY_FENCE_RE.match(text):
+            return True
+        wrapped = _WRAPPED_FENCE_RE.match(text)
+        if wrapped:
+            text = wrapped.group("body").strip()
+            continue
+        for open_q, close_q in _EMPTY_QUOTE_PAIRS:
+            if (
+                len(text) >= len(open_q) + len(close_q)
+                and text.startswith(open_q)
+                and text.endswith(close_q)
+            ):
+                text = text[len(open_q):-len(close_q)].strip()
+                break
+        if text == prev:
+            break
+    return not text or text.upper() == SILENT_REPLY_MARKER
+
+
 def _execute_agent_task(
     task: dict, agent_bridge, agent_id: str = None, output_sink: dict = None
 ) -> bool:
     """
     Execute an agent_task action - let Agent handle the task.
-    Returns True on successful delivery, False to retry next tick.
+    Returns True once the task has run (delivered or not), False to retry next tick.
     """
     try:
         action = task.get("action", {})
@@ -800,7 +1023,8 @@ def _execute_agent_task(
             logger.error(f"[Scheduler] Task {task['id']}: No task_description specified")
             return True  # malformed task, don't loop forever
         
-        if not receiver:
+        console_only = is_console_only(action)
+        if not receiver and not console_only:
             logger.error(f"[Scheduler] Task {task['id']}: No receiver specified")
             return True
         
@@ -818,17 +1042,19 @@ def _execute_agent_task(
             "这是一个定时任务的立即执行请求，当前已到执行时刻。"
             "请直接完成下面描述的任务并产出最终交付内容，"
             "无需复述、确认或讨论任务规则，不要输出任务指令或调试信息。"
-            "若执行失败，返回简洁明确的失败说明。\n\n"
+            "若执行失败，返回简洁明确的失败说明。"
+            "若任务只要求在满足特定条件时才通知，而当前条件不满足，"
+            f"只输出 {SILENT_REPLY_MARKER}，不要输出其他任何文字。\n\n"
             f"任务描述：\n{task_description}"
         )
 
         # Create a unique session_id for this scheduled task to avoid polluting user's conversation
         # Format: scheduler_<receiver>_<task_id> to ensure isolation
-        scheduler_session_id = f"scheduler_{receiver}_{task['id']}"
+        scheduler_session_id = f"scheduler_{receiver or 'console'}_{task['id']}"
         
         # Create context for Agent
         context = Context(ContextType.TEXT, execution_prompt)
-        context["receiver"] = receiver
+        context["receiver"] = receiver or scheduler_session_id
         context["isgroup"] = is_group
         context["session_id"] = scheduler_session_id
         context["agent_id"] = agent_id
@@ -856,12 +1082,13 @@ def _execute_agent_task(
         # Use Agent to execute the task
         # Mark this as a scheduled task execution to prevent recursive task creation
         context["is_scheduled_task"] = True
+        context["delegated_permission_mode"] = _task_permission_mode(task, agent_id)
         
         try:
             # Don't clear history - scheduler tasks use isolated session_id so they won't pollute user conversations
             reply = agent_bridge.agent_reply(execution_prompt, context=context, on_event=None, clear_history=False)
 
-            if not (reply and reply.content):
+            if not reply or _is_empty_scheduled_content(reply.content):
                 # Empty is a valid outcome: the task ran and decided there was
                 # nothing worth reporting (conditional reminders, monitors with
                 # no alert). Send nothing rather than a placeholder message.
@@ -876,6 +1103,13 @@ def _execute_agent_task(
                 )
                 return True
 
+            if console_only:
+                # No chat to send to: the result stays in the run record.
+                if output_sink is not None:
+                    output_sink["preview"] = str(reply.content)
+                logger.info(f"[Scheduler] Task {task['id']} executed successfully, result kept in the console")
+                return True
+
             channel = _resolve_delivery_channel(channel_type, action.get("instance_id") or "", receiver)
             if not channel:
                 logger.error(f"[Scheduler] Failed to resolve channel: {channel_type}")
@@ -886,16 +1120,15 @@ def _execute_agent_task(
                 if request_id:
                     channel.request_to_session[request_id] = receiver
 
-            try:
-                channel.send(reply, context)
-            except Exception as e:
-                logger.error(f"[Scheduler] Failed to send result: {e}")
-                return False
+            if not _deliver_result(channel, reply, context, task, output_sink):
+                # The agent already ran; don't re-run it just to retry the send.
+                return True
 
             if output_sink is not None:
                 output_sink["preview"] = str(reply.content)
             _remember_delivered_output(
-                agent_bridge, task, channel_type, reply.content, agent_id
+                agent_bridge, task, channel_type, reply.content, agent_id,
+                run_id=(output_sink or {}).get("run_id", ""),
             )
             logger.info(f"[Scheduler] Task {task['id']} executed successfully, result sent to {receiver}")
             return True
@@ -924,6 +1157,14 @@ def _execute_send_message(
         is_group = action.get("is_group", False)
         channel_type = _primary_channel_type(action.get("channel_type"))
         
+        if is_console_only(action):
+            # Nothing to send: the run record carries the text, and the console
+            # turns it into a notification.
+            if output_sink is not None:
+                output_sink["preview"] = str(content)
+            logger.info(f"[Scheduler] Task {task['id']} executed: console reminder")
+            return True
+
         if not receiver:
             logger.error(f"[Scheduler] Task {task['id']}: No receiver specified")
             return True
@@ -989,7 +1230,8 @@ def _execute_send_message(
         if output_sink is not None:
             output_sink["preview"] = str(content)
         _remember_delivered_output(
-            agent_bridge, task, channel_type, content, agent_id
+            agent_bridge, task, channel_type, content, agent_id,
+            run_id=(output_sink or {}).get("run_id", ""),
         )
         logger.info(f"[Scheduler] Task {task['id']} executed: sent message to {receiver}")
         return True
@@ -1060,16 +1302,15 @@ def _execute_tool_call(
         if channel_type == "web" and request_id and hasattr(channel, 'request_to_session'):
             channel.request_to_session[request_id] = receiver
 
-        try:
-            channel.send(reply, context)
-        except Exception as e:
-            logger.error(f"[Scheduler] Failed to send tool result: {e}")
-            return False
+        if not _deliver_result(channel, reply, context, task, output_sink):
+            # The tool already ran; don't re-run it just to retry the send.
+            return True
 
         if output_sink is not None:
             output_sink["preview"] = str(content)
         _remember_delivered_output(
-            agent_bridge, task, channel_type, content, agent_id
+            agent_bridge, task, channel_type, content, agent_id,
+            run_id=(output_sink or {}).get("run_id", ""),
         )
         logger.info(f"[Scheduler] Task {task['id']} executed: sent tool result to {receiver}")
         return True
@@ -1123,6 +1364,11 @@ def _execute_skill_call(
             context["msg"] = None
         elif channel_type == "wecom_bot":
             context["msg"] = None
+        # Same marker as _execute_agent_task: the bridge strips the scheduler
+        # tool for a scheduled run, so this task cannot create another one, and
+        # an empty skill result is a legitimate outcome instead of a retry.
+        context["is_scheduled_task"] = True
+        context["delegated_permission_mode"] = _task_permission_mode(task, agent_id)
 
         try:
             reply = agent_bridge.agent_reply(query, context=context, on_event=None, clear_history=False)
@@ -1132,7 +1378,7 @@ def _execute_skill_call(
             logger.error(f"[Scheduler] Traceback: {traceback.format_exc()}")
             return False
 
-        if not (reply and reply.content):
+        if not reply or _is_empty_scheduled_content(reply.content):
             logger.error(f"[Scheduler] Task {task['id']}: No result from skill execution")
             return True
 
@@ -1164,16 +1410,15 @@ def _execute_skill_call(
             if req_id:
                 channel.request_to_session[req_id] = receiver
 
-        try:
-            channel.send(delivery, context)
-        except Exception as e:
-            logger.error(f"[Scheduler] Failed to send skill result: {e}")
-            return False
+        if not _deliver_result(channel, delivery, context, task, output_sink):
+            # The skill already ran; don't re-run it just to retry the send.
+            return True
 
         if output_sink is not None:
             output_sink["preview"] = str(summary)
         _remember_delivered_output(
-            agent_bridge, task, channel_type, summary, agent_id
+            agent_bridge, task, channel_type, summary, agent_id,
+            run_id=(output_sink or {}).get("run_id", ""),
         )
         logger.info(f"[Scheduler] Task {task['id']} executed: skill result sent to {receiver}")
         return True

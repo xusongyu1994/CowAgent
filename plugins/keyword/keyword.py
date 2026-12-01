@@ -2,12 +2,15 @@
 
 import json
 import os
+import tempfile
+from pathlib import Path
 import requests
 from urllib.parse import urlparse
 import plugins
 from bridge.context import ContextType
 from bridge.reply import Reply, ReplyType
 from common import state_dir
+from common.atomic_write import write_json_atomic
 from common.log import logger
 from plugins import *
 
@@ -36,6 +39,31 @@ class Keyword(Plugin):
                 logger.debug(f"[keyword] loading config file: {config_path}")
                 with open(config_path, "r", encoding="utf-8-sig") as f:
                     conf = json.load(f)
+            # A config.json that exists but is empty or partial used to reach
+            # conf["keyword"] as {} and raise KeyError. `activate_plugins` answers
+            # a plugin that fails to initialise by disabling it and *persisting*
+            # enabled=false, so keyword replies stayed off across restarts even
+            # after the file was put right. Fill in the documented default and
+            # write the repaired config out instead. `self.keyword` is indexed
+            # and `content in self.keyword` is asked of it, so a non-mapping
+            # there is as broken as a missing one.
+            repaired = not isinstance(conf, dict)
+            if repaired:
+                conf = {}
+            if not isinstance(conf.get("keyword"), dict):
+                conf["keyword"] = {}
+                repaired = True
+            if repaired:
+                try:
+                    write_json_atomic(config_path, conf)
+                except OSError as e:
+                    # Repairing the file on disk is a convenience; the default
+                    # above is enough to run. Raising here would reach
+                    # activate_plugins, which persists enabled=false — the very
+                    # outcome this fallback exists to avoid — so a plugin
+                    # directory that is read-only (packaged builds) or a full
+                    # disk must not take the plugin down.
+                    logger.warning(f"[keyword] cannot write {config_path}: {e}")
             # 加载关键词
             self.keyword = conf["keyword"]
 
@@ -43,7 +71,7 @@ class Keyword(Plugin):
             self.handlers[Event.ON_HANDLE_CONTEXT] = self.on_handle_context
             logger.debug("[keyword] inited.")
         except Exception as e:
-            logger.warn("[keyword] init failed, ignore or see https://github.com/zhayujie/chatgpt-on-wechat/tree/master/plugins/keyword .")
+            logger.warn("[keyword] init failed, ignore or see https://github.com/zhayujie/CowAgent/tree/master/plugins/keyword .")
             raise e
 
     def on_handle_context(self, e_context: EventContext):
@@ -72,7 +100,7 @@ class Keyword(Plugin):
                 # 下载到 Agent 受管的 tmp 目录。不要自己拼 "tmp"：那是相对进程 CWD
                 # 解析的，打包后的桌面端控制不了 CWD，甚至可能没有写权限——
                 # 原来那句 makedirs 会直接抛错，被外层 except 吞掉后关键词静默不回复。
-                file_path = state_dir.tmp_dir() / file_name
+                tmp_dir = state_dir.tmp_dir()
                 # Bound the request. The reply is built on the thread handling
                 # this message, and requests with no timeout waits forever, so a
                 # file host that accepts the connection and then stalls would
@@ -102,6 +130,10 @@ class Keyword(Plugin):
                     reply.type = ReplyType.ERROR
                     reply.content = f"下载失败：{failure}"
                 else:
+                    # Replies may wait in the send queue. A fresh directory
+                    # keeps earlier bytes intact without changing the display name.
+                    download_dir = Path(tempfile.mkdtemp(prefix="keyword_", dir=str(tmp_dir)))
+                    file_path = download_dir / file_name
                     file_path.write_bytes(response.content)
                     reply = Reply()
                     reply.type = ReplyType.FILE

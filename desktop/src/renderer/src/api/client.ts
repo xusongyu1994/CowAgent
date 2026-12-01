@@ -1,9 +1,20 @@
+import {
+  activeInstance,
+  deviceInfo,
+  diagnoseInstance,
+  sameDevice,
+  updateInstance,
+  type Instance,
+} from './instances'
 import type {
   ConfigData,
   ChannelInfo,
   ChannelAction,
   SkillInfo,
+  SkillInstallMeta,
   SkillContent,
+  SkillFileEntry,
+  SkillCreateResult,
   ToolInfo,
   McpServerConfig,
   McpServersResult,
@@ -33,6 +44,7 @@ import type {
   KnowledgeGraph,
   KnowledgeAction,
   KnowledgeImportPayload,
+  KnowledgeReadResult,
   WorkspaceEntry,
   WorkspaceReadResult,
   WorkspaceTree,
@@ -50,6 +62,143 @@ export interface ApiResult {
   message?: string
 }
 
+export interface ExternalApiState {
+  enabled: boolean
+  api_key: string
+}
+
+export interface IntegrationsState {
+  public_url: string
+  /** This machine's addresses on the local network, empty while the server only listens locally. */
+  lan_urls: string[]
+  listen: { host: string; port: number }
+  /** The desktop app owns its backend's port. */
+  port_fixed?: boolean
+  local_only: boolean
+  password_set: boolean
+}
+
+export interface PairingCode {
+  pairing_id: string
+  /** Short code to type, as XXXX-XXXX. */
+  code: string
+  expires_in: number
+  urls: string[]
+  link: string
+  qr_image: string
+  password_set: boolean
+}
+
+export interface PairedDevice {
+  id: string
+  name: string
+  platform: string
+  app_version: string
+  created_at: number
+  last_seen_at: number
+  /** How it signed in: a pairing code or the access password. */
+  via?: 'pairing' | 'password'
+  /** The web page it calls from, for a browser console on another address. */
+  origin?: string
+  last_ip?: string
+  online?: boolean
+}
+
+/** The CowAgent device itself, as it introduces itself to signed-in clients. */
+export interface DeviceSelf {
+  id: string
+  name: string
+  version?: string
+  /** Named and reached the way whoever runs it decides; clients don't offer a rename. */
+  managed?: boolean
+}
+
+export interface DeviceList {
+  devices: PairedDevice[]
+  /** The device making this request, empty when it isn't one (e.g. this app on its own backend). */
+  current: string
+  instance?: DeviceSelf
+}
+
+export type GuestShareStatus = 'active' | 'unconfirmed' | 'password_missing' | 'disabled' | 'expired'
+
+export interface GuestShareConfig {
+  name?: string
+  language?: string
+  welcome?: string
+  suggested_questions?: string[]
+  provider?: string
+  model?: string
+  tools?: string[]
+  skills?: string[]
+  references?: { path: string; note?: string }[]
+  expires_at?: string
+  limits?: { daily_messages?: number; [k: string]: unknown }
+  access?: { password_required?: boolean; allowed_origins?: string[]; [k: string]: unknown }
+  network?: { enabled?: boolean; [k: string]: unknown }
+  branding?: { color?: string; footer_text?: string; footer_url?: string; [k: string]: unknown }
+  [k: string]: unknown
+}
+
+export interface GuestShare {
+  slug: string
+  name: string
+  status: GuestShareStatus
+  share_token: string
+  password_set: boolean
+  disabled: boolean
+  pending: string[]
+  notices: string[]
+  file_config: GuestShareConfig
+  effective_config: GuestShareConfig | null
+  logo_version: number | string
+  /** Only on single-share responses. */
+  raw_config?: GuestShareConfig
+  guest_md?: string
+}
+
+export interface GuestFeature {
+  enabled: boolean
+  web_password_set: boolean
+  serving: boolean
+  reason: string
+}
+
+export interface GuestSharesOverview {
+  feature: GuestFeature
+  shares: GuestShare[]
+  skills: { name: string; description?: string; needs_shell?: boolean }[]
+  references: { path: string; agent?: string; category?: string }[]
+  models: { id: string; label: string | { zh: string; en: string }; models: string[] }[]
+}
+
+export interface GuestLogSession {
+  session_id: string
+  updated_at: number
+  last?: string
+  deleted?: boolean
+}
+
+export interface GuestLogRecord {
+  role: 'user' | 'assistant' | 'event'
+  event?: string
+  ts?: number
+  content?: string
+  error?: string
+  status?: string
+  tokens?: number
+  attachments?: string[]
+  files?: { path?: string; file_name?: string }[]
+  steps?: { type: string; name?: string; is_error?: boolean }[]
+}
+
+/** A failed guest-share call, keeping the backend's reason code. */
+export class ShareApiError extends Error {
+  constructor(message: string, readonly reason: string = '') {
+    super(message)
+  }
+}
+
 export interface UploadResult {
   status: string
   file_path: string
@@ -62,30 +211,127 @@ export interface UploadResult {
 const AUTH_TOKEN_KEY = 'cow_auth_token'
 
 class ApiClient {
-  private baseUrl = 'http://127.0.0.1:9876'
+  private localBaseUrl = 'http://127.0.0.1:9876'
   // Bearer token for web_password-protected backends. The desktop renderer
   // runs from a file:// origin, where cross-origin cookies to http://127.0.0.1
   // aren't sent reliably, so we authenticate via an Authorization header
   // instead. Persisted in localStorage so it survives reloads.
-  private authToken: string | null =
+  private localToken: string | null =
     typeof localStorage !== 'undefined' ? localStorage.getItem(AUTH_TOKEN_KEY) : null
+  // Another computer or server this window drives instead of its own backend.
+  // Fixed for the window's lifetime: switching reloads.
+  private readonly instance: Instance | null = activeInstance()
 
+  private get baseUrl(): string {
+    return this.instance ? this.instance.url : this.localBaseUrl
+  }
+
+  // The address of another device can come to lead to a different machine;
+  // its token goes only where the device that issued it still answers. A
+  // check holds for a minute, and until a request finds the address silent.
+  private identity: { at: number; ok: boolean } | null = null
+  private identityCheck: Promise<'ok' | 'unreachable' | 'wrong_device'> | null = null
+  private wrongDeviceListener: (() => void) | null = null
+
+  onWrongDevice(listener: (() => void) | null) {
+    this.wrongDeviceListener = listener
+  }
+
+  /** Whether the active instance's address still leads to the device that issued its token. */
+  confirmInstance(force = false): Promise<'ok' | 'unreachable' | 'wrong_device'> {
+    const item = this.instance
+    if (!item || !item.instance_id) return Promise.resolve('ok')
+    if (!force && this.identity && Date.now() - this.identity.at < 60_000) {
+      return Promise.resolve(this.identity.ok ? 'ok' : 'wrong_device')
+    }
+    if (!this.identityCheck) {
+      this.identityCheck = diagnoseInstance(item.url, 8000)
+        .then((info) => {
+          const ok = sameDevice(item, info)
+          this.identity = { at: Date.now(), ok }
+          if (!ok) this.wrongDeviceListener?.()
+          return ok ? ('ok' as const) : ('wrong_device' as const)
+        })
+        .catch(() => 'unreachable' as const)
+        .finally(() => {
+          this.identityCheck = null
+        })
+    }
+    return this.identityCheck
+  }
+
+  /** Records the id of a device paired before devices had ids. */
+  adoptInstanceId(id: string) {
+    if (!this.instance || this.instance.instance_id || !id) return
+    this.instance.instance_id = id
+    updateInstance(this.instance.id, { instance_id: id })
+    this.identity = { at: Date.now(), ok: true }
+  }
+
+  /** The token to send right now: none to a remote address not confirmed as its device. */
+  private async sendableToken(): Promise<string | null> {
+    if (!this.instance) return this.localToken
+    if (!this.instance.token) return null
+    return (await this.confirmInstance()) === 'ok' ? this.instance.token : null
+  }
+
+  /** Same, for addresses built synchronously (EventSource, <img>): the last check decides. */
+  private get confirmedToken(): string | null {
+    if (!this.instance) return this.localToken
+    if (this.instance.instance_id && !this.identity?.ok) return null
+    return this.instance.token || null
+  }
+
+  /** The backend this app started; requests go elsewhere while an instance is active. */
   setBaseUrl(url: string) {
-    this.baseUrl = url
+    this.localBaseUrl = url
   }
 
   getBaseUrl() {
     return this.baseUrl
   }
 
+  getInstance(): Instance | null {
+    return this.instance
+  }
+
+  isRemote(): boolean {
+    return !!this.instance
+  }
+
   setAuthToken(token: string | null) {
-    this.authToken = token
+    if (this.instance) {
+      this.instance.token = token || ''
+      updateInstance(this.instance.id, { token: this.instance.token })
+      return
+    }
+    this.localToken = token
     try {
       if (token) localStorage.setItem(AUTH_TOKEN_KEY, token)
       else localStorage.removeItem(AUTH_TOKEN_KEY)
     } catch {
       // localStorage may be unavailable; in-memory token still works this session
     }
+  }
+
+  // Told about every 401, so the app can bring back the login screen once the
+  // token stops working (the password was changed elsewhere, or it expired).
+  private unauthorizedListener: (() => void) | null = null
+
+  onUnauthorized(listener: (() => void) | null) {
+    this.unauthorizedListener = listener
+  }
+
+  // A password change in flight: requests answered after the backend switched
+  // passwords but before its reply hands over the new token fail with the old
+  // one, so hold their 401s until the new token is in place.
+  private passwordChange: Promise<unknown> | null = null
+
+  private noteStatus(res: Response) {
+    if (res.status !== 401) return
+    const notify = () => this.unauthorizedListener?.()
+    if (this.passwordChange) this.passwordChange.then(notify, notify)
+    else notify()
   }
 
   // The Agent whose workspace scoped endpoints (skills/knowledge/scheduler,
@@ -150,20 +396,39 @@ class ApiClient {
     return { path: url, options: opts }
   }
 
+  // The renderer is a file:// page, so the backend sees its writes as
+  // cross-site and only lets them through with the desktop shell's token.
+  private async authHeaders(): Promise<Record<string, string>> {
+    const desktopToken = this.isLoopbackBackend() ? await this.getDesktopToken() : ''
+    const token = await this.sendableToken()
+    return {
+      ...(desktopToken ? { 'X-Cow-Desktop-Token': desktopToken } : {}),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    }
+  }
+
   private async request<T>(path: string, rawOptions?: RequestInit): Promise<T> {
     const { path: url, options } = this.carryAgent(path, rawOptions)
-    const res = await fetch(`${this.baseUrl}${url}`, {
-      ...options,
-      // Cookies still work for browser access; the desktop app relies on the
-      // Authorization header below.
-      credentials: 'include',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(this.authToken ? { Authorization: `Bearer ${this.authToken}` } : {}),
-        ...options?.headers,
-      },
-    })
+    const headers = await this.authHeaders()
+    let res: Response
+    try {
+      res = await fetch(`${this.baseUrl}${url}`, {
+        ...options,
+        // Cookies still work for browser access; the desktop app relies on the
+        // Authorization header below.
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          ...headers,
+          ...options?.headers,
+        },
+      })
+    } catch (e) {
+      if (this.instance) this.identity = null
+      throw e
+    }
     if (!res.ok) {
+      this.noteStatus(res)
       throw new Error(`HTTP ${res.status}: ${res.statusText}`)
     }
     return res.json()
@@ -202,9 +467,10 @@ class ApiClient {
           method: 'POST',
           body: formData,
           credentials: 'include',
-          headers: this.authToken ? { Authorization: `Bearer ${this.authToken}` } : undefined,
+          headers: await this.authHeaders(),
         })
         if (!res.ok) {
+          this.noteStatus(res)
           // The backend returns JSON errors even on failure; surface its message
           // when present so the user sees the real reason (e.g. file too large).
           let detail = res.statusText
@@ -230,6 +496,21 @@ class ApiClient {
     throw new Error(t('upload_network_error'))
   }
 
+  /** A file's bytes in memory, for a multipart body to carry.
+   *
+   * In Electron, `fetch` streaming a File straight from disk intermittently
+   * rejects with a bare "Failed to fetch" (see `uploadFile`), and a retry of the
+   * same File hits the same backing path. Reading the bytes first sidesteps it;
+   * on failure the File itself is returned so behavior only degrades.
+   */
+  private async fileBytes(file: File): Promise<Blob | File> {
+    try {
+      return new Blob([await file.arrayBuffer()], { type: file.type })
+    } catch {
+      return file
+    }
+  }
+
   // ---------------------------------------------------------
   // Chat / messages
   // ---------------------------------------------------------
@@ -247,8 +528,17 @@ class ApiClient {
       /** A teammate addressed for this turn (group chat); the owner still owns
        *  the conversation, this only changes who answers. */
       speakerAgentId?: string
+      /** Shown for this turn instead of `message`, which the agent still gets in full. */
+      display?: string
     }
-  ): Promise<{ status: string; request_id: string; stream: boolean; inline_reply?: string; speaker?: string }> {
+  ): Promise<{
+    status: string
+    request_id: string
+    stream: boolean
+    inline_reply?: string
+    speaker?: string
+    message?: string
+  }> {
     // Route to a specific Agent when asked, else the active one. Empty (legacy
     // single-Agent) omits agent_id entirely, so the backend uses its default.
     const agentId = opts?.agentId || this.activeAgentId
@@ -262,6 +552,7 @@ class ApiClient {
     }
     if (agentId) body.agent_id = agentId
     if (opts?.speakerAgentId) body.speaker_agent_id = opts.speakerAgentId
+    if (opts?.display) body.display = opts.display
     return this.request('/message', {
       method: 'POST',
       body: JSON.stringify(body),
@@ -291,9 +582,10 @@ class ApiClient {
   // EventSource can't set an Authorization header, so append the auth token as
   // a query param for SSE endpoints (the backend accepts it there).
   private withToken(url: string): string {
-    if (!this.authToken) return url
+    const token = this.confirmedToken
+    if (!token) return url
     const sep = url.includes('?') ? '&' : '?'
-    return `${url}${sep}token=${encodeURIComponent(this.authToken)}`
+    return `${url}${sep}token=${encodeURIComponent(token)}`
   }
 
   createSSEStream(requestId: string): EventSource {
@@ -327,7 +619,11 @@ class ApiClient {
 
   // Whether the backend runs on this machine. Only then does a local file path
   // mean anything to it; a remote backend must receive the bytes.
-  private isLoopbackBackend(): boolean {
+  isLoopbackBackend(): boolean {
+    // A paired instance is another installation even on a loopback address
+    // (an SSH tunnel, a second copy): it gets neither this machine's desktop
+    // token nor its file paths.
+    if (this.instance) return false
     try {
       const host = new URL(this.baseUrl).hostname
       return host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1'
@@ -669,10 +965,157 @@ class ApiClient {
   }
 
   async updateConfig(updates: Record<string, unknown>): Promise<{ status: string; applied: Record<string, unknown> }> {
-    return this.request('/config', {
+    const save = this.request<{ status: string; applied: Record<string, unknown>; auth_token?: string }>('/config', {
       method: 'POST',
       body: JSON.stringify({ updates }),
+    }).then((res) => {
+      // Setting a password voids the current token; the backend returns one
+      // signed with the new password.
+      if (res.auth_token) this.setAuthToken(res.auth_token)
+      return res
     })
+    if (!('web_password' in updates)) return save
+    this.passwordChange = save
+    try {
+      return await save
+    } finally {
+      if (this.passwordChange === save) this.passwordChange = null
+    }
+  }
+
+  /** The OpenAI-compatible chat API: whether it is on, its key, and the Agents it serves. */
+  async getExternalApi(): Promise<ApiResult & ExternalApiState> {
+    return this.request('/api/external_api')
+  }
+
+  async updateExternalApi(
+    action: 'enable' | 'disable' | 'regenerate'
+  ): Promise<ApiResult & ExternalApiState> {
+    return this.request('/api/external_api', { method: 'POST', body: JSON.stringify({ action }) })
+  }
+
+  // ---------------------------------------------------------
+  // Integrations: public address and guest pages
+  // ---------------------------------------------------------
+
+  async getIntegrations(): Promise<ApiResult & IntegrationsState> {
+    return this.request('/api/integrations')
+  }
+
+  async savePublicUrl(publicUrl: string): Promise<ApiResult & IntegrationsState> {
+    return this.request('/api/integrations', { method: 'PUT', body: JSON.stringify({ public_url: publicUrl }) })
+  }
+
+  /** Saves web_host; the server restarts on it right after answering. */
+  async saveListenHost(host: string): Promise<ApiResult & IntegrationsState & { reason?: string }> {
+    return this.request('/api/integrations', { method: 'PUT', body: JSON.stringify({ web_host: host }) })
+  }
+
+  /** `baseUrl` is an address this side knows reaches the server, offered to the phone first. */
+  async createPairing(baseUrl = ''): Promise<ApiResult & PairingCode & { reason?: string }> {
+    return this.request('/api/pairing', { method: 'POST', body: JSON.stringify({ base_url: baseUrl }) })
+  }
+
+  async getPairing(id: string): Promise<ApiResult & { state: 'pending' | 'paired' | 'expired'; device?: PairedDevice }> {
+    return this.request(`/api/pairing/${encodeURIComponent(id)}`)
+  }
+
+  async listDevices(): Promise<ApiResult & DeviceList> {
+    return this.request('/api/devices')
+  }
+
+  /** Names this CowAgent device for every client that connects to it. */
+  async renameSelf(name: string): Promise<ApiResult & { instance?: DeviceSelf }> {
+    return this.request('/api/device', { method: 'PATCH', body: JSON.stringify({ name }) })
+  }
+
+  async renameDevice(id: string, name: string): Promise<ApiResult & { device?: PairedDevice }> {
+    return this.request(`/api/devices/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ name }) })
+  }
+
+  async removeDevice(id: string): Promise<ApiResult> {
+    return this.request(`/api/devices/${encodeURIComponent(id)}`, { method: 'DELETE' })
+  }
+
+  /** Guest pages belong to the instance, not an Agent, and their errors carry a reason code. */
+  private async shareRequest<T>(path: string, method = 'GET', body?: unknown | FormData): Promise<T> {
+    const isForm = body instanceof FormData
+    const res = await fetch(`${this.baseUrl}/api/guest-shares${path}`, {
+      method,
+      credentials: 'include',
+      headers: {
+        ...(body !== undefined && !isForm ? { 'Content-Type': 'application/json' } : {}),
+        ...(await this.authHeaders()),
+      },
+      body: body === undefined ? undefined : isForm ? (body as FormData) : JSON.stringify(body),
+    })
+    let data: Record<string, unknown> = {}
+    try {
+      data = await res.json()
+    } catch {
+      /* empty body */
+    }
+    if (!res.ok || data.status === 'error') {
+      this.noteStatus(res)
+      throw new ShareApiError(String(data.message || `HTTP ${res.status}`), String(data.reason || ''))
+    }
+    return data as T
+  }
+
+  listGuestShares(): Promise<GuestSharesOverview> {
+    return this.shareRequest('')
+  }
+
+  setGuestSharesEnabled(enabled: boolean): Promise<{ feature: GuestFeature }> {
+    return this.shareRequest('', 'PUT', { enabled })
+  }
+
+  getGuestShare(slug: string): Promise<{ share: GuestShare }> {
+    return this.shareRequest(`/${encodeURIComponent(slug)}`)
+  }
+
+  createGuestShare(config: GuestShareConfig, guestMd: string): Promise<{ share: GuestShare }> {
+    return this.shareRequest('', 'POST', { config, guest_md: guestMd })
+  }
+
+  updateGuestShare(slug: string, config: GuestShareConfig, guestMd?: string): Promise<{ share: GuestShare }> {
+    return this.shareRequest(`/${encodeURIComponent(slug)}`, 'PUT', guestMd === undefined ? { config } : { config, guest_md: guestMd })
+  }
+
+  deleteGuestShare(slug: string): Promise<ApiResult> {
+    return this.shareRequest(`/${encodeURIComponent(slug)}`, 'DELETE')
+  }
+
+  guestShareAction(
+    slug: string,
+    action: 'confirm' | 'reset-link' | 'disable' | 'enable' | 'password',
+    body: Record<string, unknown> = {}
+  ): Promise<{ share: GuestShare }> {
+    return this.shareRequest(`/${encodeURIComponent(slug)}/${action}`, 'POST', body)
+  }
+
+  uploadGuestShareLogo(slug: string, file: File): Promise<{ share: GuestShare }> {
+    const form = new FormData()
+    form.append('file', file)
+    return this.shareRequest(`/${encodeURIComponent(slug)}/logo`, 'POST', form)
+  }
+
+  deleteGuestShareLogo(slug: string): Promise<{ share: GuestShare }> {
+    return this.shareRequest(`/${encodeURIComponent(slug)}/logo`, 'DELETE')
+  }
+
+  guestShareLogoUrl(share: Pick<GuestShare, 'slug' | 'logo_version'>): string {
+    return share.logo_version
+      ? this.withToken(`${this.baseUrl}/api/guest-shares/${encodeURIComponent(share.slug)}/logo?v=${share.logo_version}`)
+      : `${this.baseUrl}/assets/logo.jpg`
+  }
+
+  guestShareLogs(slug: string): Promise<{ sessions: GuestLogSession[] }> {
+    return this.shareRequest(`/${encodeURIComponent(slug)}/logs`)
+  }
+
+  guestShareLog(slug: string, sessionId: string): Promise<{ records: GuestLogRecord[] }> {
+    return this.shareRequest(`/${encodeURIComponent(slug)}/logs/${encodeURIComponent(sessionId)}`)
   }
 
   // ---------------------------------------------------------
@@ -959,10 +1402,11 @@ class ApiClient {
   }
 
   /** Install straight from a remote spec (e.g. an https archive URL), without staging. */
-  async installSkill(spec: string): Promise<ApiResult & { installed?: string[] }> {
+  /** `meta` is recorded on the skill when the spec installs exactly one. */
+  async installSkill(spec: string, meta?: SkillInstallMeta): Promise<ApiResult & { installed?: string[] }> {
     return this.request('/api/skills', {
       method: 'POST',
-      body: JSON.stringify({ action: 'install', spec }),
+      body: JSON.stringify({ action: 'install', spec, ...(meta ? { meta } : {}) }),
     })
   }
 
@@ -998,17 +1442,57 @@ class ApiClient {
   }
 
   /**
-   * Read a skill's definition file.
+   * Create a skill from the fields a form collects (multipart: the body carries
+   * files as well as text). `name` is a title, which the server reduces to the
+   * hyphen-case name the directory uses; `files` are bundled beside SKILL.md.
    *
-   * Addressed by name rather than by path: which file a name resolves to is the
-   * loader's business, and a builtin skill's file sits outside the workspace.
+   * An attachment picked as part of a folder keeps the path it sat at, sent in a
+   * field of its own the way an uploaded folder's paths are: a skill's resources
+   * come as a `scripts/` directory as often as they come as loose files.
    */
-  async readSkill(name: string): Promise<SkillContent & ApiResult> {
-    return this.request(`/api/skills/content?name=${encodeURIComponent(name)}`)
+  async createSkill(args: {
+    name: string
+    description: string
+    body?: string
+    files?: File[]
+  }): Promise<SkillCreateResult & ApiResult> {
+    const formData = new FormData()
+    formData.append('name', args.name)
+    formData.append('description', args.description)
+    formData.append('body', args.body || '')
+    for (const file of args.files || []) {
+      formData.append('files', await this.fileBytes(file), file.name)
+      formData.append('relative_paths', file.webkitRelativePath || file.name)
+    }
+    return this.postFormData('/api/skills/create', formData)
   }
 
   /**
-   * Save a skill's definition file.
+   * The files one skill is made of: its SKILL.md, and the `scripts/`,
+   * `references/` and assets installed beside it.
+   */
+  async listSkillFiles(name: string): Promise<SkillFileEntry[]> {
+    const data = await this.request<{ status: string; files: SkillFileEntry[] }>(
+      `/api/skills/files?name=${encodeURIComponent(name)}`
+    )
+    return data.files || []
+  }
+
+  /**
+   * Read one of a skill's files, its SKILL.md by default.
+   *
+   * The skill is addressed by name rather than by path: which directory a name
+   * resolves to is the loader's business, and a builtin skill sits outside the
+   * workspace. `path` then names a file inside that directory.
+   */
+  async readSkill(name: string, path?: string): Promise<SkillContent & ApiResult> {
+    const query = `name=${encodeURIComponent(name)}`
+      + (path ? `&path=${encodeURIComponent(path)}` : '')
+    return this.request(`/api/skills/content?${query}`)
+  }
+
+  /**
+   * Save one of a skill's files.
    *
    * Refuses a skill that ships with the installation, and answers
    * `code === 'conflict'` when the file changed since `expectedMtime` - both
@@ -1016,6 +1500,7 @@ class ApiClient {
    */
   async writeSkill(args: {
     name: string
+    path?: string
     content: string
     expectedMtime?: number | null
   }): Promise<WorkspaceWriteResult & ApiResult> {
@@ -1023,6 +1508,7 @@ class ApiClient {
       method: 'POST',
       body: JSON.stringify({
         name: args.name,
+        path: args.path || '',
         content: args.content,
         expected_mtime: args.expectedMtime ?? null,
       }),
@@ -1072,10 +1558,13 @@ class ApiClient {
     return this.request<{ status: string } & KnowledgeList>(this.scoped('/api/knowledge/list', agentId))
   }
 
+  // `mtime` and `editable` are what an editor needs to offer a safe save: the
+  // baseline a stale write is rejected against, and whether the page may be
+  // written back at all (index.md and log.md are the Agent's to maintain).
   async readKnowledge(
     path: string,
     agentId?: string
-  ): Promise<{ status: string; content: string; path: string; dir?: string }> {
+  ): Promise<KnowledgeReadResult> {
     return this.request(this.scoped(`/api/knowledge/read?path=${encodeURIComponent(path)}`, agentId))
   }
 
@@ -1236,6 +1725,17 @@ class ApiClient {
     return data.recipients || []
   }
 
+  async setChannelProject(channel: string, instanceId: string, projectDir: string): Promise<ApiResult> {
+    return this.request('/api/channels', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'set_project', channel, instance_id: instanceId, project_dir: projectDir }),
+    })
+  }
+
+  async browseChannelProject(path: string): Promise<{ status: string; message?: string; path: string; parent?: string; dirs: {name: string; path: string}[] }> {
+    return this.request(`/api/projects/browse?path=${encodeURIComponent(path)}`)
+  }
+
   // Set a channel instance's friendly display name. Goes through the shared
   // /api/channels endpoint with the 'rename' action; does not touch credentials
   // or the live connection, so renaming never interrupts a running channel.
@@ -1305,10 +1805,10 @@ class ApiClient {
     return this.request('/auth/check')
   }
 
-  async authLogin(password: string): Promise<ApiResult & { token?: string }> {
-    const res = await this.request<ApiResult & { token?: string }>('/auth/login', {
+  async authLogin(password: string): Promise<ApiResult & { token?: string; reason?: string; retry_after?: number }> {
+    const res = await this.request<ApiResult & { token?: string; reason?: string; retry_after?: number }>('/auth/login', {
       method: 'POST',
-      body: JSON.stringify({ password }),
+      body: JSON.stringify({ password, device: await deviceInfo() }),
     })
     if (res.status === 'success' && res.token) {
       this.setAuthToken(res.token)
@@ -1317,9 +1817,23 @@ class ApiClient {
   }
 
   async authLogout(): Promise<ApiResult> {
-    this.setAuthToken(null)
-    return this.request('/auth/logout', { method: 'POST' })
+    // Sent with the token still attached, so the server drops this device.
+    try {
+      return await this.request('/auth/logout', { method: 'POST' })
+    } finally {
+      this.setAuthToken(null)
+    }
   }
+}
+
+/** LAN addresses as the backend reports them, so the web console and mobile app
+ *  show the same ones; this machine's own list only when the backend found none
+ *  and is this machine's. */
+export async function lanUrls(state: IntegrationsState): Promise<string[]> {
+  if (state.local_only || !state.listen?.port) return []
+  if (state.lan_urls?.length || apiClient.isRemote()) return state.lan_urls || []
+  const ips = (await window.electronAPI?.getLanAddresses?.().catch(() => [])) || []
+  return ips.map((ip) => `http://${ip}:${state.listen.port}`)
 }
 
 export const apiClient = new ApiClient()

@@ -32,11 +32,14 @@ Storage (``get_data_root()/system/models.json``)::
     }
 
 A custom (OpenAI-compatible) provider has no presets, so its ``overrides`` are
-simply its whole model list and ``hidden`` stays empty.
+simply its whole model list and ``hidden`` stays empty. Its entries may also
+carry an optional ``alias``, the name shown in model pickers.
 """
 
+from copy import deepcopy
 import json
 import os
+import threading
 
 from common.atomic_write import write_json_atomic
 from common.log import logger
@@ -53,6 +56,11 @@ LEGACY_CATALOG_KEY = "provider_model_catalog"
 # tags (e.g. text + vision for a VL model).
 VALID_CAPABILITIES = ("text", "vision", "video", "image", "embedding", "asr", "tts")
 DEFAULT_CAPABILITIES = ["text"]
+
+# Optional display name for a custom provider's model (e.g. "DeepSeek-Flash"
+# for a gateway's "deepseek/deepseek-flash"). Display only: requests, session
+# prefs and logs always use the real name.
+MAX_ALIAS_LENGTH = 64
 
 
 def _store_path() -> str:
@@ -92,11 +100,15 @@ def normalize_entry(raw) -> dict:
             continue
         try:
             value = int(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise ValueError(f"{key} for {name} must be a positive integer")
         if value <= 0:
             raise ValueError(f"{key} for {name} must be a positive integer")
         entry[key] = value
+
+    alias = str(raw.get("alias") or "").strip()[:MAX_ALIAS_LENGTH]
+    if alias and alias != name:
+        entry["alias"] = alias
     return entry
 
 
@@ -116,13 +128,17 @@ def _normalize_provider_doc(raw) -> dict:
     else:
         return {"overrides": [], "hidden": []}
 
-    for e in entries or []:
+    if not isinstance(entries, list):
+        entries = []
+    if not isinstance(raw_hidden, list):
+        raw_hidden = []
+    for e in entries:
         try:
             overrides.append(normalize_entry(e))
         except (ValueError, TypeError, AttributeError):
             continue  # unparseable entry: skip rather than break reads
     seen = set()
-    for name in raw_hidden or []:
+    for name in raw_hidden:
         name = str(name or "").strip()
         if name and name not in seen:
             seen.add(name)
@@ -225,18 +241,21 @@ def _write_store(store: dict) -> None:
 # In-memory cache so the budget/request paths (called every LLM turn) don't hit
 # disk. Invalidated on every write, which all goes through this module.
 _cache = None
+_store_lock = threading.RLock()
 
 
 def _load() -> dict:
     global _cache
-    if _cache is None:
-        _cache = _read_store()
-    return _cache
+    with _store_lock:
+        if _cache is None:
+            _cache = _read_store()
+        return _cache
 
 
 def _invalidate() -> None:
     global _cache
-    _cache = None
+    with _store_lock:
+        _cache = None
 
 
 def get_catalog_map() -> dict:
@@ -247,7 +266,7 @@ def get_catalog_map() -> dict:
     out = {}
     for pid, doc in _load()["providers"].items():
         if doc["overrides"]:
-            out[pid] = [dict(e) for e in doc["overrides"]]
+            out[pid] = [deepcopy(e) for e in doc["overrides"]]
     return out
 
 
@@ -266,7 +285,7 @@ def get_catalog(provider_id) -> list:
     if not provider_id:
         return []
     doc = _load()["providers"].get(provider_id)
-    return [dict(e) for e in doc["overrides"]] if doc else []
+    return [deepcopy(e) for e in doc["overrides"]] if doc else []
 
 
 def get_hidden(provider_id) -> list:
@@ -287,6 +306,11 @@ def save_catalog(provider_id, models, hidden=None) -> list:
     if not isinstance(models, list):
         raise ValueError("models must be a list")
     entries = [normalize_entry(m) for m in models]
+    if not str(provider_id).startswith("custom:"):
+        # Aliases are for custom providers only: a built-in vendor's model
+        # names are already readable.
+        for entry in entries:
+            entry.pop("alias", None)
     names = [e["name"] for e in entries]
     if len(names) != len(set(names)):
         raise ValueError("duplicate model name in catalog")
@@ -301,14 +325,16 @@ def save_catalog(provider_id, models, hidden=None) -> list:
             seen.add(name)
             tombstones.append(name)
 
-    store = _read_store()  # read fresh so a concurrent edit isn't clobbered
-    providers = store["providers"]
-    if entries or tombstones:
-        providers[provider_id] = {"overrides": entries, "hidden": tombstones}
-    else:
-        providers.pop(provider_id, None)
-    _write_store(store)
-    _invalidate()
+    # Serialize the whole read-modify-write interval, including invalidation.
+    with _store_lock:
+        store = _read_store()
+        providers = store["providers"]
+        if entries or tombstones:
+            providers[provider_id] = {"overrides": entries, "hidden": tombstones}
+        else:
+            providers.pop(provider_id, None)
+        _write_store(store)
+        _invalidate()
 
     logger.info(
         f"[ModelCatalog] provider {provider_id} saved: "

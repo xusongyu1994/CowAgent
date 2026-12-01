@@ -21,6 +21,7 @@ from agent.tools.utils.diff import (
     looks_like_line_numbered_block,
     reindent_replacement,
     strip_line_number_prefixes,
+    trim_outer_newlines,
 )
 from agent.tools.utils.file_state import note_write, staleness_warning
 from agent.tools.utils.memory_path import feeds_memory_index
@@ -65,7 +66,7 @@ class Edit(BaseTool):
         self.memory_manager = self.config.get("memory_manager", None)
     
     def execute(self, args: Dict[str, Any]) -> ToolResult:
-        path = args.get("path", "").strip()
+        path = (args.get("path") or "").strip()
         if not path:
             return ToolResult.fail("Error: path parameter is required")
         key = os.path.normcase(os.path.realpath(self._resolve_path(path)))
@@ -81,7 +82,7 @@ class Edit(BaseTool):
         :param args: Contains file path, old text and new text
         :return: Operation result
         """
-        path = args.get("path", "").strip()
+        path = (args.get("path") or "").strip()
         old_text = args.get("oldText", "")
         new_text = args.get("newText", "")
         replace_all = bool(args.get("replaceAll", False))
@@ -101,6 +102,9 @@ class Edit(BaseTool):
         # Check if file exists
         if not os.path.exists(absolute_path):
             return ToolResult.fail(f"Error: File not found: {path}")
+
+        if not os.path.isfile(absolute_path):
+            return ToolResult.fail(f"Error: {path} is not a regular file")
         
         # Check if readable/writable
         if not os.access(absolute_path, os.R_OK | os.W_OK):
@@ -175,6 +179,11 @@ class Edit(BaseTool):
                 for start, end in reversed(spans):
                     replacement = normalized_new_text
                     if not exact:
+                        # A fuzzy match leaves oldText's outer newlines in the
+                        # file, so newText must not add its own copies of them.
+                        replacement = trim_outer_newlines(
+                            normalized_old_text, replacement, base_content, start, end
+                        )
                         # A fuzzy match swallowed the file's own indentation;
                         # re-anchor the replacement to it instead of silently
                         # reindenting the line to whatever the model sent.

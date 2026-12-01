@@ -37,6 +37,8 @@ import {
 } from './ModelCatalogEditor'
 import { normEntries, providerLabel, resolveVoices, CUSTOM_OPTION } from './modelsHelpers'
 import { product } from '@product'
+import { BasePresetChips, ManageKeyLink, activeBasePreset, initialApiBase, orderedBasePresets } from '../../components/ApiBasePresets'
+import { CODEX_PROVIDER_ID, CodexVendorModal } from './CodexLogin'
 
 // Whether the "add custom provider" entry is available. Defaults to true.
 const allowCustomProviders = product.models?.allowCustomProviders !== false
@@ -72,6 +74,10 @@ const ModelsTab: React.FC<ModelsTabProps> = ({ baseUrl }) => {
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState<string>('') // capability key currently saving
   const [statusMap, setStatusMap] = useState<Record<string, string>>({})
+  // Search chips for Zhipu / Qianfan / LinkAI open the vendor editor, which
+  // lives in VendorSection. A provider id here is consumed once.
+  const [vendorEditId, setVendorEditId] = useState<string | null>(null)
+  const clearVendorEdit = useCallback(() => setVendorEditId(null), [])
 
   const load = useCallback(async () => {
     try {
@@ -128,7 +134,14 @@ const ModelsTab: React.FC<ModelsTabProps> = ({ baseUrl }) => {
 
   return (
     <div className="grid gap-5">
-      <VendorSection data={data} onChanged={load} statusMap={statusMap} flash={flash} />
+      <VendorSection
+        data={data}
+        onChanged={load}
+        statusMap={statusMap}
+        flash={flash}
+        requestedEditId={vendorEditId}
+        onEditRequestHandled={clearVendorEdit}
+      />
 
       {/* Chat — the fallback is a small button on this card's header rather
           than a separate card, since it's a rarely-touched safety net. */}
@@ -251,8 +264,17 @@ const ModelsTab: React.FC<ModelsTabProps> = ({ baseUrl }) => {
               : { action: 'set_search_credential', provider, api_key: value, anonymous }
           )
         }
+        onSaveDeepseek={(apiKey, apiBase) =>
+          run('search_key', {
+            action: 'set_provider',
+            provider_id: 'deepseek',
+            api_base: apiBase,
+            ...(apiKey ? { api_key: apiKey } : {}),
+          })
+        }
         keyStatus={statusMap.search_key}
         keyBusy={busy === 'search_key'}
+        onEditVendor={setVendorEditId}
       />
     </div>
   )
@@ -267,9 +289,16 @@ interface VendorSectionProps {
   onChanged: () => Promise<void>
   statusMap: Record<string, string>
   flash: (key: string, msg: string) => void
+  requestedEditId?: string | null
+  onEditRequestHandled?: () => void
 }
 
-const VendorSection: React.FC<VendorSectionProps> = ({ data, onChanged }) => {
+const VendorSection: React.FC<VendorSectionProps> = ({
+  data,
+  onChanged,
+  requestedEditId,
+  onEditRequestHandled,
+}) => {
   // Edit an existing built-in vendor.
   const [editing, setEditing] = useState<ModelProvider | null>(null)
   // Add flow: open the vendor modal with a provider picker.
@@ -280,6 +309,15 @@ const VendorSection: React.FC<VendorSectionProps> = ({ data, onChanged }) => {
   const isCustomCard = (p: ModelProvider) => p.is_custom && !!p.custom_name
   // Unified grid: configured built-ins + all custom provider cards (web parity).
   const shown = data.providers.filter((p) => p.configured || isCustomCard(p))
+
+  // The search card asks to edit a shared-key vendor (Zhipu, Qianfan, LinkAI).
+  // Open that vendor even when its card is not in the configured grid.
+  useEffect(() => {
+    if (!requestedEditId) return
+    const match = data.providers.find((p) => p.id === requestedEditId && !p.is_custom)
+    if (match) setEditing(match)
+    onEditRequestHandled?.()
+  }, [requestedEditId, data.providers, onEditRequestHandled])
 
   return (
     <Card icon={<Database size={16} />} title={t('models_vendors')} subtitle={t('models_vendors_sub')}>
@@ -330,14 +368,37 @@ const VendorSection: React.FC<VendorSectionProps> = ({ data, onChanged }) => {
   )
 }
 
+// Same logo set as the web console (static/logos, bundled as the public dir).
+// Black marks are inverted in dark mode; a missing file falls back to the
+// label's initial.
+const PROVIDER_LOGO_DARK_INVERT = new Set(['openai', 'moonshot', 'zhipu', 'custom'])
+
+const ProviderLogo: React.FC<{ provider: ModelProvider }> = ({ provider }) => {
+  const [failed, setFailed] = useState(false)
+  const id = provider.id
+  return (
+    <span className="flex-shrink-0 w-7 h-7 rounded-lg bg-surface-2 text-content-secondary flex items-center justify-center text-xs font-bold overflow-hidden">
+      {failed ? (
+        (localizedLabel(provider.label) || provider.id || '?').slice(0, 1).toUpperCase()
+      ) : (
+        <img
+          src={`./logos/${encodeURIComponent(id)}.svg`}
+          alt=""
+          aria-hidden="true"
+          className={`w-[18px] h-[18px] ${PROVIDER_LOGO_DARK_INVERT.has(id) ? 'dark:invert' : ''}`}
+          onError={() => setFailed(true)}
+        />
+      )}
+    </span>
+  )
+}
+
 const VendorChip: React.FC<{ provider: ModelProvider; onClick: () => void }> = ({ provider, onClick }) => (
   <button
     onClick={onClick}
     className="group flex items-center gap-2.5 px-3 py-2.5 rounded-btn border border-default bg-inset-2 hover:border-accent cursor-pointer transition-colors text-left"
   >
-    <span className="flex-shrink-0 w-7 h-7 rounded-lg bg-surface-2 text-content-secondary flex items-center justify-center text-xs font-bold">
-      {(localizedLabel(provider.label) || provider.id || '?').slice(0, 1).toUpperCase()}
-    </span>
+    <ProviderLogo provider={provider} />
     <span className="flex-1 min-w-0 text-sm font-medium text-content truncate">{localizedLabel(provider.label)}</span>
     <Pencil size={12} className="flex-shrink-0 text-content-tertiary group-hover:text-accent transition-colors" />
   </button>
@@ -404,7 +465,11 @@ const VendorModal: React.FC<{
   // the single "custom vendor" option below, so an empty custom placeholder must
   // not show up here as a second, duplicate custom entry.
   const builtins = useMemo(() => data.providers.filter((p) => !p.is_custom), [data.providers])
-  const firstUnconfigured = builtins.find((p) => !p.configured) || builtins[0]
+  // Codex signs in with an account rather than a key, so the add flow never opens on it.
+  const firstUnconfigured =
+    builtins.find((p) => !p.configured && p.id !== CODEX_PROVIDER_ID) ||
+    builtins.find((p) => !p.configured) ||
+    builtins[0]
   const [pickId, setPickId] = useState('')
 
   const effective: ModelProvider | undefined = provider || builtins.find((p) => p.id === pickId)
@@ -429,7 +494,7 @@ const VendorModal: React.FC<{
     const init = provider || (addMode ? firstUnconfigured : undefined)
     setPickId(provider ? provider.id : firstUnconfigured?.id || '')
     setApiKey(init?.api_key_masked || '')
-    setApiBase(init?.api_base || '')
+    setApiBase(initialApiBase(init))
     setKeyDirty(false)
     setKeyVisible(false)
     loadCatalogRows(init)
@@ -457,12 +522,14 @@ const VendorModal: React.FC<{
     setPickId(val)
     const p = builtins.find((x) => x.id === val)
     setApiKey(p?.api_key_masked || '')
-    setApiBase(p?.api_base || '')
+    setApiBase(initialApiBase(p))
     setKeyDirty(false)
     loadCatalogRows(p)
   }
 
   const hasBase = !!effective?.api_base_field
+  const basePresets = hasBase ? orderedBasePresets(effective?.api_base_presets) : []
+  const keysUrl = activeBasePreset(basePresets, apiBase)?.keys_url
 
   const save = async () => {
     if (!effective) return
@@ -495,6 +562,24 @@ const VendorModal: React.FC<{
     }
   }
 
+  const picker = addMode && (
+    <Field label={t('models_provider')}>
+      <Dropdown value={pickId} options={pickOptions} onChange={onPick} />
+    </Field>
+  )
+
+  if (effective?.id === CODEX_PROVIDER_ID) {
+    return (
+      <CodexVendorModal
+        title={addMode ? t('models_add_vendor') : localizedLabel(effective.label)}
+        header={picker}
+        configured={!!effective.configured}
+        onClose={onClose}
+        onSaved={onSaved}
+      />
+    )
+  }
+
   return (
     <Modal
       open={open}
@@ -517,14 +602,12 @@ const VendorModal: React.FC<{
         </>
       }
     >
-      {addMode && (
-        <Field label={t('models_provider')}>
-          <Dropdown value={pickId} options={pickOptions} onChange={onPick} />
-        </Field>
-      )}
+      {picker}
       <Field
         label="API Key"
-        labelAction={effective?.id === 'linkai' ? <ManageLinkAIKeyLink /> : undefined}
+        labelAction={
+          effective?.id === 'linkai' ? <ManageLinkAIKeyLink /> : keysUrl ? <ManageKeyLink href={keysUrl} /> : undefined
+        }
       >
         <div className="relative">
           <TextInput
@@ -553,7 +636,10 @@ const VendorModal: React.FC<{
         </div>
       </Field>
       {hasBase && (
-        <Field label="API Base">
+        <Field
+          label="API Base"
+          labelAction={<BasePresetChips presets={basePresets} value={apiBase} onPick={setApiBase} />}
+        >
           <TextInput
             className="font-mono"
             value={apiBase}
@@ -569,6 +655,9 @@ const VendorModal: React.FC<{
           rows={catalogRows}
           onRowsChange={setCatalogRows}
           isCustom={false}
+          providerId={effective.id}
+          apiBase={apiBase}
+          apiKey={apiKey}
         />
       )}
     </Modal>
@@ -707,6 +796,9 @@ const CustomProviderModal: React.FC<{
         rows={catalogRows}
         onRowsChange={setCatalogRows}
         isCustom
+        providerId={editing ? `custom:${editing.custom_id}` : ''}
+        apiBase={apiBase}
+        apiKey={apiKey}
       />
     </Modal>
   )
@@ -886,14 +978,14 @@ const EmbeddingCard: React.FC<{
   </CapabilityCard>
 )
 
-// Search providers that own a dedicated credential (as opposed to reusing a
-// model-vendor key): a dedicated API key, or — for SearXNG — a self-hosted
-// instance URL. AnySearch additionally supports an anonymous tier, so it
-// counts as "configured" even without a key. Mirrors the web console flow.
-const isDedicatedKeyProvider = (p: SearchProviderMeta): boolean =>
-  p.needs_dedicated_key ||
-  p.needs_url ||
-  ['bocha', 'anysearch', 'serply', 'tavily', 'searxng', 'keenable'].includes(p.id)
+// Dedicated-key backends and DeepSeek keep their own search-card editors.
+// Zhipu, Qianfan, and LinkAI reuse a model-vendor credential, so they open
+// the vendor modal instead. Same split as `_launchSearchProviderConfig`
+// in channel/web/static/js/views/models.js. Listing uses the backend
+// provider list directly — a hardcoded id whitelist used to drop the
+// shared-key backends from the desktop chips.
+const usesVendorCredential = (p: SearchProviderMeta): boolean =>
+  p.id !== 'deepseek' && !p.needs_dedicated_key && !p.needs_url
 
 const SearchCard: React.FC<{
   state: SearchCapabilityState
@@ -901,30 +993,57 @@ const SearchCard: React.FC<{
   status?: string
   onSaveStrategy: (strategy: string, provider: string) => void
   onSaveSearchKey: (provider: string, key: string, anonymous: boolean) => void
+  onSaveDeepseek: (apiKey: string, apiBase: string) => void
+  onEditVendor: (providerId: string) => void
   keyStatus?: string
   keyBusy: boolean
-}> = ({ state, busy, status, onSaveStrategy, onSaveSearchKey, keyStatus, keyBusy }) => {
+}> = ({
+  state,
+  busy,
+  status,
+  onSaveStrategy,
+  onSaveSearchKey,
+  onSaveDeepseek,
+  onEditVendor,
+  keyStatus,
+  keyBusy,
+}) => {
   const [strategy, setStrategy] = useState<string>(state.strategy || 'auto')
-  const [provider, setProvider] = useState<string>(state.fixed_provider || state.current_provider || '')
+  const configuredIds = useMemo(
+    () => state.configured_providers || state.providers.filter((p) => p.configured).map((p) => p.id),
+    [state.configured_providers, state.providers]
+  )
+  const [provider, setProvider] = useState<string>(() => {
+    const saved = state.fixed_provider || state.current_provider || ''
+    return configuredIds.includes(saved) ? saved : configuredIds[0] || ''
+  })
   // The dedicated-key provider currently open in the credential modal, or null.
   const [keyProvider, setKeyProvider] = useState<SearchProviderMeta | null>(null)
-  // Two-step add flow: when >1 dedicated provider is unconfigured, first show a
-  // picker; a single unconfigured one opens its editor directly.
+  // Two-step add flow: when more than one provider is unconfigured, first show
+  // a picker; a single unconfigured one opens its editor directly.
   const [pickerOpen, setPickerOpen] = useState(false)
 
+  // Only configured providers can be pinned; an unconfigured one would
+  // silently fall back. Same as the web console.
   const providerOptions = useMemo(
-    () => state.providers.map((p) => ({ value: p.id, label: localizedLabel(p.label) })),
-    [state.providers]
+    () =>
+      configuredIds.map((id) => {
+        const meta = state.providers.find((p) => p.id === id)
+        return { value: id, label: meta ? localizedLabel(meta.label) : id }
+      }),
+    [configuredIds, state.providers]
   )
 
-  // Providers that hold their own key: split into configured (editable chips)
-  // and unconfigured (offered behind the "+ add" entry).
-  const dedicated = useMemo(() => state.providers.filter(isDedicatedKeyProvider), [state.providers])
-  const configured = dedicated.filter((p) => p.configured)
-  const missing = dedicated.filter((p) => !p.configured)
+  // Every backend provider: configured chips, unconfigured ones behind "+ add".
+  const configured = state.providers.filter((p) => p.configured)
+  const missing = state.providers.filter((p) => !p.configured)
 
   const openProvider = (p: SearchProviderMeta) => {
     setPickerOpen(false)
+    if (usesVendorCredential(p)) {
+      onEditVendor(p.id)
+      return
+    }
     setKeyProvider(p)
   }
   const onAdd = () => {
@@ -957,7 +1076,7 @@ const SearchCard: React.FC<{
           </Field>
         )}
 
-        {/* Dedicated-key providers: configured chips (click to edit) + add entry. */}
+        {/* Configured chips (click to edit) plus an add entry for the rest. */}
         <Field label={t('models_search_bocha_key')}>
           <div className="flex items-center flex-wrap gap-2">
             {configured.map((p) => (
@@ -1028,8 +1147,18 @@ const SearchCard: React.FC<{
         </div>
       </Modal>
 
+      <DeepseekSearchModal
+        provider={keyProvider?.id === 'deepseek' ? keyProvider : null}
+        busy={keyBusy}
+        onClose={() => setKeyProvider(null)}
+        onSave={(apiKey, apiBase) => {
+          onSaveDeepseek(apiKey, apiBase)
+          setKeyProvider(null)
+        }}
+      />
+
       <SearchKeyModal
-        provider={keyProvider}
+        provider={keyProvider?.id === 'deepseek' ? null : keyProvider}
         busy={keyBusy}
         status={keyStatus}
         onClose={() => setKeyProvider(null)}
@@ -1138,6 +1267,83 @@ const SearchKeyModal: React.FC<{
           }}
         />
       </Field>
+    </Modal>
+  )
+}
+
+// DeepSeek search reuses the model vendor's key and base URL. No clear action:
+// clearing would also disable the chat model.
+const DeepseekSearchModal: React.FC<{
+  provider: SearchProviderMeta | null
+  busy: boolean
+  onClose: () => void
+  onSave: (apiKey: string, apiBase: string) => void
+}> = ({ provider, busy, onClose, onSave }) => {
+  const open = !!provider
+  const initialKey = provider?.api_key_masked || ''
+  const initialBase = provider?.api_base || ''
+  const [key, setKey] = useState('')
+  const [base, setBase] = useState('')
+  const [keyDirty, setKeyDirty] = useState(false)
+
+  useEffect(() => {
+    if (open) {
+      setKey(initialKey)
+      setBase(initialBase)
+      setKeyDirty(false)
+    }
+  }, [open, initialKey, initialBase])
+
+  if (!provider) return null
+
+  const handleSave = () => {
+    const keptKey = !keyDirty || MASK_RE.test(key)
+    const apiKey = keptKey ? '' : key.trim()
+    if (!apiKey && !initialKey) return
+    onSave(apiKey, base.trim())
+  }
+
+  return (
+    <Modal
+      open={open}
+      title={t('models_search_deepseek_title')}
+      onClose={onClose}
+      footer={
+        <>
+          <Btn variant="ghost" onClick={onClose}>
+            {t('config_cancel')}
+          </Btn>
+          <Btn variant="primary" disabled={busy} onClick={handleSave}>
+            {busy ? <Loader2 size={14} className="animate-spin" /> : t('config_save')}
+          </Btn>
+        </>
+      }
+    >
+      <p className="text-xs text-content-tertiary mb-3">{t('models_search_deepseek_desc')}</p>
+      <div className="space-y-3">
+        <Field label="Base URL">
+          <TextInput
+            className="font-mono"
+            value={base}
+            placeholder="https://api.deepseek.com/v1"
+            onChange={(e) => setBase(e.target.value)}
+          />
+        </Field>
+        <Field label="API Key">
+          <TextInput
+            className="font-mono"
+            value={key}
+            placeholder="sk-..."
+            onFocus={() => {
+              if (!keyDirty && MASK_RE.test(key)) setKey('')
+            }}
+            onChange={(e) => {
+              setKey(e.target.value)
+              setKeyDirty(true)
+            }}
+          />
+        </Field>
+      </div>
     </Modal>
   )
 }

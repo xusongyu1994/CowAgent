@@ -174,9 +174,9 @@ function initConfigView(data) {
     onProviderChange(cfgProviderValue);
     syncModelSelection(configCurrentModel);
 
-    document.getElementById('cfg-max-tokens').value = data.agent_max_context_tokens ?? 64000;
-    document.getElementById('cfg-max-turns').value = data.agent_max_context_turns || 20;
-    document.getElementById('cfg-max-steps').value = data.agent_max_steps || 20;
+    document.getElementById('cfg-max-tokens').value = data.agent_max_context_tokens ?? 200000;
+    document.getElementById('cfg-max-turns').value = data.agent_max_context_turns || 30;
+    document.getElementById('cfg-max-steps').value = data.agent_max_steps || 100;
     const thinkingEl = document.getElementById('cfg-enable-thinking');
     thinkingEl.checked = data.enable_thinking === true;
     if (!thinkingEl._cfgReasoningBound) {
@@ -198,6 +198,12 @@ function initConfigView(data) {
     syncReasoningEffortOptions();
     document.getElementById('cfg-subagent').checked = data.subagent_enabled !== false;
     document.getElementById('cfg-self-evolution').checked = data.self_evolution_enabled === true;
+    // Background tasks are switched in the config file; /config only says
+    // whether they are on.
+    if (typeof setTaskFeatureEnabled === 'function') {
+        if (data.task_enabled === true) pollTaskSummary();
+        else setTaskFeatureEnabled(false);
+    }
 
     // Reflect the current UI language (already resolved, may include the user's
     // local choice) on the selector so it stays in sync with the top-right toggle.
@@ -228,10 +234,14 @@ function initConfigView(data) {
 
     const pwdInput = document.getElementById('cfg-password');
     const maskedPwd = data.web_password_masked || '';
+    // A managed deployment signs the owner in; a password left over from
+    // before stays visible so it can still be cleared.
+    document.getElementById('cfg-password-row').classList.toggle('hidden', !!data.managed && !maskedPwd);
     pwdInput.value = maskedPwd;
     pwdInput.dataset.masked = maskedPwd ? '1' : '';
     pwdInput.dataset.maskedVal = maskedPwd;
     pwdInput.classList.toggle('cfg-key-masked', !!maskedPwd);
+    updatePasswordStrength('');
 
     if (maskedPwd) {
         pwdInput.placeholder = '••••••••';
@@ -241,14 +251,24 @@ function initConfigView(data) {
 
     if (!pwdInput._cfgBound) {
         pwdInput.addEventListener('focus', function() {
-            if (this.dataset.masked === '1') {
-                this.value = '';
-                this.dataset.masked = '';
-                this.classList.remove('cfg-key-masked');
-            }
+            if (this.dataset.masked !== '1') return;
+            setTimeout(() => this.setSelectionRange(this.value.length, this.value.length));
+        });
+        // The mask stands in for a password this page never sees, so it can
+        // only go as a whole: deleting empties the field, typing replaces it.
+        pwdInput.addEventListener('beforeinput', function(e) {
+            if (this.dataset.masked !== '1') return;
+            e.preventDefault();
+            this.value = e.inputType.startsWith('insert')
+                ? (e.data ?? e.dataTransfer?.getData('text/plain') ?? '')
+                : '';
+            this.dataset.masked = '';
+            this.classList.remove('cfg-key-masked');
+            updatePasswordStrength(this.value.trim());
         });
         pwdInput.addEventListener('input', function() {
             this.dataset.masked = '';
+            updatePasswordStrength(this.value.trim());
         });
         pwdInput._cfgBound = true;
     }
@@ -292,10 +312,16 @@ function onProviderChange(pid) {
     const keyWrap = document.getElementById('cfg-api-key-wrap');
     const keyInput = document.getElementById('cfg-api-key');
 
-    // Only LinkAI (an aggregation platform) gets a link to its console for
-    // managing the aggregated key; other providers manage keys on their sites.
+    // Aggregators get a link to the console that issues their key; other
+    // providers manage keys on their own sites. Providers with base presets
+    // link to the console of the preset matching the API Base (see
+    // syncCfgManageKey).
     const cfgManageKey = document.getElementById('cfg-manage-key');
-    if (cfgManageKey) cfgManageKey.classList.toggle('hidden', cfgProviderValue !== 'linkai');
+    if (cfgManageKey) {
+        if (!cfgManageKey.dataset.defaultHref) cfgManageKey.dataset.defaultHref = cfgManageKey.href;
+        cfgManageKey.href = cfgManageKey.dataset.defaultHref;
+        cfgManageKey.classList.toggle('hidden', cfgProviderValue !== 'linkai');
+    }
     if (keyField) {
         keyWrap.classList.remove('hidden');
         keyInput.classList.add('cfg-key-masked');
@@ -337,11 +363,17 @@ function onProviderChange(pid) {
     const apiBaseInput = document.getElementById('cfg-api-base');
     if (p.api_base_key) {
         document.getElementById('cfg-api-base-wrap').classList.remove('hidden');
-        apiBaseInput.value = configApiBases[p.api_base_key] || p.api_base_default || '';
+        const presets = p.api_base_presets || [];
+        // Unset bases follow the UI language: the China site for zh, otherwise the global one.
+        const presetBase = presets.length ? presets[currentLang === 'zh' ? 0 : presets.length - 1].value : '';
+        apiBaseInput.value = configApiBases[p.api_base_key] || presetBase || p.api_base_default || '';
         // Hint the version-path tail (e.g. /v1) so users are reminded to
         // include it themselves. We don't auto-rewrite anything server-side.
         apiBaseInput.placeholder = p.api_base_placeholder || 'https://...';
+        apiBaseInput.oninput = presets.length ? () => syncCfgManageKey(presets) : null;
+        if (presets.length) syncCfgManageKey(presets);
     } else {
+        apiBaseInput.oninput = null;
         document.getElementById('cfg-api-base-wrap').classList.add('hidden');
         apiBaseInput.value = '';
         apiBaseInput.placeholder = 'https://...';
@@ -415,7 +447,7 @@ function syncReasoningEffortOptions() {
         // the lowercased model name, matching the backend resolve path.
         const savedForModel = configReasoningByModel[`${cfgProviderValue}:${selectedModel.trim().toLowerCase()}`]
             || configReasoningByModel[cfgProviderValue + ':' + selectedModel];
-        const saved = savedForModel || cfgReasoningEffortValue;
+        const saved = savedForModel || (reasoning.inherit_global === false ? '' : cfgReasoningEffortValue);
         // Fall back to the active model's native enum when the saved value is
         // not valid here. Resolved even while hidden so a save never writes
         // another model's enum under this model's key.
@@ -423,7 +455,7 @@ function syncReasoningEffortOptions() {
     }
 
     // Effort only shapes a thinking pass, so the field follows the toggle.
-    if (!thinkingEl || !thinkingEl.checked || !options.length) {
+    if (!options.length || (!reasoning.thinking_only && (!thinkingEl || !thinkingEl.checked))) {
         wrap.classList.add('hidden');
         return;
     }
@@ -442,6 +474,14 @@ function getSelectedModel() {
         return document.getElementById('cfg-model-custom').value.trim();
     }
     return cfgModelValue;
+}
+
+function syncCfgManageKey(presets) {
+    const link = document.getElementById('cfg-manage-key');
+    if (!link) return;
+    const active = matchBasePreset(presets, document.getElementById('cfg-api-base').value);
+    link.classList.toggle('hidden', !(active && active.keys_url));
+    if (active && active.keys_url) link.href = active.keys_url;
 }
 
 function toggleApiKeyVisibility() {
@@ -473,6 +513,10 @@ function saveModelConfig() {
     if (!model) return;
 
     const updates = { model: model };
+    const effortWrap = document.getElementById('cfg-reasoning-effort-wrap');
+    if (effortWrap && !effortWrap.classList.contains('hidden')) {
+        updates.reasoning_effort_by_model = { [`${cfgProviderValue}:${model.trim().toLowerCase()}`]: cfgReasoningEffortValue };
+    }
     const p = configProviders[cfgProviderValue];
     updates.use_linkai = (cfgProviderValue === 'linkai');
     if (cfgProviderValue === 'linkai') {
@@ -503,6 +547,7 @@ function saveModelConfig() {
     .then(data => {
         if (data.status === 'success') {
             configCurrentModel = model;
+            if (updates.reasoning_effort_by_model) Object.assign(configReasoningByModel, updates.reasoning_effort_by_model);
             if (data.applied) {
                 const keyInput = document.getElementById('cfg-api-key');
                 Object.entries(data.applied).forEach(([k, v]) => {
@@ -535,16 +580,11 @@ function saveModelConfig() {
 }
 
 function saveAgentConfig() {
-    const effortKey = `${cfgProviderValue}:${getSelectedModel().trim().toLowerCase()}`;
-    const mergedEffortByModel = Object.assign({}, configReasoningByModel, { [effortKey]: cfgReasoningEffortValue });
     const updates = {
         agent_max_context_tokens: parseInt(document.getElementById('cfg-max-tokens').value) || 0,
-        agent_max_context_turns: parseInt(document.getElementById('cfg-max-turns').value) || 20,
-        agent_max_steps: parseInt(document.getElementById('cfg-max-steps').value) || 20,
+        agent_max_context_turns: parseInt(document.getElementById('cfg-max-turns').value) || 30,
+        agent_max_steps: parseInt(document.getElementById('cfg-max-steps').value) || 100,
         enable_thinking: document.getElementById('cfg-enable-thinking').checked,
-        // Persist effort per model (merge with the existing map so other
-        // models' saved efforts survive the flat config save).
-        reasoning_effort_by_model: mergedEffortByModel,
         subagent_enabled: document.getElementById('cfg-subagent').checked,
         self_evolution_enabled: document.getElementById('cfg-self-evolution').checked,
     };
@@ -591,6 +631,41 @@ function saveGlobalPermission(mode) {
     .catch(() => showStatus('cfg-password-status', 'config_save_error', true));
 }
 
+const PASSWORD_MIN_LENGTH = 6;
+const COMMON_PASSWORDS = new Set([
+    'password', 'passw0rd', 'password1', 'admin', 'admin123', 'administrator', 'root123',
+    'qwerty', 'qwerty123', 'iloveyou', '1q2w3e4r', 'a123456', '123456a', 'abc123456', 'woaini1314',
+]);
+const PASSWORD_SEQUENCES = ['01234567890', '9876543210', 'abcdefghijklmnopqrstuvwxyz', 'qwertyuiopasdfghjklzxcvbnm'];
+const PASSWORD_STRENGTH_COLOR = {
+    short: 'text-red-500', weak: 'text-red-500', medium: 'text-amber-500', strong: 'text-primary-500',
+};
+
+// A rough hint while typing, not a guarantee: length and character variety,
+// with common and keyboard-run passwords always rated weak.
+function passwordStrength(pwd) {
+    if (pwd.length < PASSWORD_MIN_LENGTH) return 'short';
+    const lower = pwd.toLowerCase();
+    if (COMMON_PASSWORDS.has(lower) || /^(.)\1+$/.test(pwd) || PASSWORD_SEQUENCES.some(s => s.includes(lower))) return 'weak';
+    const kinds = [/[a-z]/, /[A-Z]/, /\d/, /[^A-Za-z0-9]/].filter(re => re.test(pwd)).length;
+    if ((pwd.length >= 10 && kinds >= 3) || (pwd.length >= 14 && kinds >= 2)) return 'strong';
+    if (pwd.length >= 8 && kinds >= 2) return 'medium';
+    return 'weak';
+}
+
+function updatePasswordStrength(pwd) {
+    const hint = document.getElementById('cfg-password-hint');
+    const el = document.getElementById('cfg-password-strength');
+    if (!hint || !el) return;
+    const level = pwd ? passwordStrength(pwd) : '';
+    hint.classList.toggle('hidden', !!level);
+    el.classList.toggle('hidden', !level);
+    el.className = el.className.replace(/\btext-(red|amber|primary)-500\b/g, '').trim();
+    if (!level) return;
+    el.classList.add(PASSWORD_STRENGTH_COLOR[level]);
+    el.textContent = t(`config_password_${level}`);
+}
+
 function savePasswordConfig() {
     const input = document.getElementById('cfg-password');
     if (input.dataset.masked === '1') {
@@ -598,6 +673,10 @@ function savePasswordConfig() {
         return;
     }
     const newPwd = input.value.trim();
+    if (newPwd && passwordStrength(newPwd) === 'short') {
+        showStatus('cfg-password-status', 'config_password_short', true);
+        return;
+    }
     const btn = document.getElementById('cfg-password-save');
     btn.disabled = true;
     fetch('/config', {
@@ -609,6 +688,7 @@ function savePasswordConfig() {
     .then(data => {
         console.log('[Password Config] Response:', data); // Debug
         if (data.status === 'success') {
+            updatePasswordStrength('');
             if (newPwd) {
                 showStatus('cfg-password-status', 'config_password_changed', false);
                 // Mark as masked so user needs to re-enter to change again
@@ -649,14 +729,145 @@ function loadConfigView() {
         appConfig = data;
         initConfigView(data);
     }).catch(() => {});
+    loadExternalApi();
+}
+
+// ---- Chat API card: the OpenAI-compatible /v1 endpoint ----------------------
+
+let externalApiState = { enabled: false, api_key: '' };
+let externalApiLang = 'curl';
+
+function _externalApiRevealed() {
+    return !document.getElementById('cfg-api-token').classList.contains('cfg-key-masked');
+}
+
+function externalApiExample(lang, reveal) {
+    const base = `${integrationBaseUrl()}/v1`;
+    const raw = externalApiState.api_key || '';
+    const key = reveal ? raw : raw.slice(0, 7) + '********' + raw.slice(-4);
+    if (lang === 'python') {
+        return [
+            'import requests',
+            '',
+            'resp = requests.post(',
+            `    "${base}/chat/completions",`,
+            `    headers={"Authorization": "Bearer ${key}"},`,
+            '    json={"messages": [{"role": "user", "content": "Hello"}]},',
+            ')',
+            'print(resp.json()["choices"][0]["message"]["content"])',
+        ].join('\n');
+    }
+    if (lang === 'node') {
+        return [
+            `const resp = await fetch("${base}/chat/completions", {`,
+            '  method: "POST",',
+            `  headers: { "Authorization": "Bearer ${key}", "Content-Type": "application/json" },`,
+            '  body: JSON.stringify({ messages: [{ role: "user", content: "Hello" }] }),',
+            '});',
+            'const data = await resp.json();',
+            'console.log(data.choices[0].message.content);',
+        ].join('\n');
+    }
+    return [
+        `curl ${base}/chat/completions \\`,
+        `  -H "Authorization: Bearer ${key}" \\`,
+        '  -H "Content-Type: application/json" \\',
+        `  -d '{"messages": [{"role": "user", "content": "Hello"}]}'`,
+    ].join('\n');
+}
+
+function renderExternalApi() {
+    const s = externalApiState;
+    const docs = document.getElementById('cfg-api-docs');
+    if (docs) docs.href = (currentLang === 'zh' ? 'https://docs.cowagent.ai/zh' : 'https://docs.cowagent.ai') + '/extensions/chat-api';
+    document.getElementById('cfg-api-enabled').checked = !!s.enabled;
+    document.getElementById('cfg-api-detail').classList.toggle('hidden', !s.enabled);
+    if (!s.enabled) return;
+    document.getElementById('cfg-api-base-url').value = `${integrationBaseUrl()}/v1`;
+    document.getElementById('cfg-api-token').value = s.api_key || '';
+    document.querySelectorAll('.cfg-api-lang').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.lang === externalApiLang);
+    });
+    document.getElementById('cfg-api-example').textContent = externalApiExample(externalApiLang, _externalApiRevealed());
+}
+
+function loadExternalApi() {
+    fetch('/api/external_api').then(r => r.json()).then(data => {
+        if (data.status !== 'success') return;
+        externalApiState = data;
+        renderExternalApi();
+    }).catch(() => {});
+}
+
+function _postExternalApi(action) {
+    return fetch('/api/external_api', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action })
+    })
+    .then(r => r.json())
+    .then(data => {
+        if (data.status === 'success') externalApiState = data;
+    })
+    .catch(() => {})
+    .finally(renderExternalApi);
+}
+
+function onExternalApiToggle(input) {
+    // The switch keeps its state until the user confirms either way.
+    const enable = input.checked;
+    input.checked = !enable;
+    showConfirmDialog({
+        title: t(enable ? 'config_api_enable' : 'config_api_disable'),
+        message: t(enable ? 'config_api_enable_confirm' : 'config_api_disable_confirm'),
+        okText: t(enable ? 'config_api_enable_ok' : 'config_api_disable_ok'),
+        tone: enable ? 'primary' : 'danger',
+        onConfirm: () => _postExternalApi(enable ? 'enable' : 'disable'),
+    });
+}
+
+function regenerateExternalApiKey() {
+    showConfirmDialog({
+        title: t('config_api_regenerate'),
+        message: t('config_api_regenerate_confirm'),
+        okText: t('config_api_regenerate'),
+        onConfirm: () => _postExternalApi('regenerate'),
+    });
+}
+
+function switchExternalApiExample(lang) {
+    externalApiLang = lang;
+    renderExternalApi();
+}
+
+function toggleExternalApiKey() {
+    const input = document.getElementById('cfg-api-token');
+    const masked = input.classList.toggle('cfg-key-masked');
+    document.querySelector('#cfg-api-token-toggle i').className = masked ? 'fas fa-eye text-xs' : 'fas fa-eye-slash text-xs';
+    renderExternalApi();
+}
+
+function copyExternalApiField(id, btn) {
+    const text = id === 'cfg-api-example'
+        ? externalApiExample(externalApiLang, true)
+        : document.getElementById(id).value;
+    copyToClipboard(text).then(() => {
+        const icon = btn.querySelector('i');
+        const original = icon.className;
+        icon.className = original.replace(/far fa-copy/, 'fas fa-check');
+        setTimeout(() => { icon.className = original; }, 1200);
+    }).catch(() => {});
 }
 
 function switchConfigTab(tab) {
-    ['basic', 'models'].forEach(name => {
+    ['basic', 'models', 'integrations', 'devices'].forEach(name => {
         document.getElementById(`config-tab-${name}`)?.classList.toggle('active', name === tab);
         document.getElementById(`config-panel-${name}`)?.classList.toggle('hidden', name !== tab);
     });
     if (tab === 'models') loadModelsView();
+    if (tab === 'integrations') loadIntegrationsView();
+    if (tab === 'devices') loadDevicesView();
+    else stopDevicesView();
     // Re-pull /config when returning to Basic: a provider added on the Models
     // tab must show up in the basic main-model provider picker without a manual
     // page refresh. loadConfigView re-renders from the fresh provider list.

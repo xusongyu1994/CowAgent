@@ -7,29 +7,37 @@ page also renders is served by api/models.py.
 
 import json
 import os
+import threading
 
 import web
 
 from agent.permission import (
-    MODES as PERMISSION_MODES,
+    available_modes as permission_modes,
     global_mode as permission_global_mode,
     normalize_mode as permission_normalize_mode,
 )
 from channel.web.core._common import (
     _can_reveal_in_file_manager,
+    _is_password_enabled,
     _read_config_file_for_write,
     _require_auth,
     _write_config_file_for_write,
 )
+from channel.web.core import identity
 from channel.web.core.providers import (
     PROVIDER_MODELS,
     legacy_custom_in_use,
     mask_key,
+    provider_model_names,
 )
 from common import i18n
 from common.log import logger
 from config import conf, get_data_root
 from models.reasoning_capabilities import provider_reasoning_metadata
+from common.deployment import is_desktop, is_managed
+
+
+_settings_save_lock = threading.Lock()
 
 
 class ConfigHandler:
@@ -39,13 +47,16 @@ class ConfigHandler:
         "model", "bot_type", "use_linkai",
         "open_ai_api_base", "deepseek_api_base", "qianfan_api_base", "claude_api_base", "gemini_api_base",
         "zhipu_ai_api_base", "moonshot_base_url", "ark_base_url", "custom_api_base", "mimo_api_base",
+        "cowagent_api_base",
         "open_ai_api_key", "deepseek_api_key", "qianfan_api_key", "claude_api_key", "gemini_api_key",
         "zhipu_ai_api_key", "dashscope_api_key", "moonshot_api_key",
         "ark_api_key", "minimax_api_key", "linkai_api_key", "custom_api_key", "mimo_api_key",
+        "cowagent_api_key",
         "custom_providers",
         "agent_max_context_tokens", "agent_max_context_turns", "agent_max_steps",
         "enable_thinking", "reasoning_effort", "reasoning_effort_by_model", "self_evolution_enabled", "web_password",
         "agent_permission_mode",
+        "skill_hub_url", "skill_hub_api_key",
     }
 
     # Switches the API exposes flat - one key, one control - while the config
@@ -60,6 +71,7 @@ class ConfigHandler:
         try:
             from agent.subagent import SubagentSettings
             from agent.evolution.config import get_evolution_config
+            from agent.task.settings import is_enabled as tasks_enabled
 
             local_config = conf()
             use_agent = local_config.get("agent", True)
@@ -70,7 +82,10 @@ class ConfigHandler:
             for pid, pinfo in PROVIDER_MODELS.items():
                 base_key = pinfo.get("api_base_key")
                 if base_key:
-                    api_bases[base_key] = local_config.get(base_key, pinfo["api_base_default"])
+                    # A vendor with site presets reports an unset base as empty, so the
+                    # console can pick the site that matches the UI language.
+                    fallback = "" if pinfo.get("api_base_presets") else pinfo["api_base_default"]
+                    api_bases[base_key] = local_config.get(base_key) or fallback
                 key_field = pinfo.get("api_key_field")
                 if key_field and key_field not in api_keys_masked:
                     raw = local_config.get(key_field, "")
@@ -79,16 +94,18 @@ class ConfigHandler:
             providers = {}
             provider_model = local_config.get("model", "")
             for pid, p in PROVIDER_MODELS.items():
+                models = provider_model_names(pid)
                 reasoning_by_model = {
                     model: provider_reasoning_metadata(pid, model)
-                    for model in p["models"]
+                    for model in models
                 }
                 providers[pid] = {
                     "label": p["label"],
-                    "models": p["models"],
+                    "models": models,
                     "api_base_key": p["api_base_key"],
                     "api_base_default": p["api_base_default"],
                     "api_base_placeholder": p.get("api_base_placeholder", ""),
+                    "api_base_presets": p.get("api_base_presets") or [],
                     "api_key_field": p.get("api_key_field"),
                     "reasoning": provider_reasoning_metadata(pid, provider_model),
                     "reasoning_by_model": reasoning_by_model,
@@ -132,15 +149,17 @@ class ConfigHandler:
                 "status": "success",
                 "use_agent": use_agent,
                 "title": title,
+                "device": {"id": identity.device_id(), "name": identity.device_name(),
+                           "managed": is_managed()},
                 "model": local_config.get("model", ""),
                 "bot_type": "openai" if local_config.get("bot_type") == "chatGPT" else local_config.get("bot_type", ""),
                 "use_linkai": bool(local_config.get("use_linkai", False)),
                 "channel_type": local_config.get("channel_type", ""),
                 # Manual cap on the input budget (compact once reached); 0
                 # disables the cap and follows the model window.
-                "agent_max_context_tokens": local_config.get("agent_max_context_tokens", 64000),
-                "agent_max_context_turns": local_config.get("agent_max_context_turns", 20),
-                "agent_max_steps": local_config.get("agent_max_steps", 20),
+                "agent_max_context_tokens": local_config.get("agent_max_context_tokens", 200000),
+                "agent_max_context_turns": local_config.get("agent_max_context_turns", 30),
+                "agent_max_steps": local_config.get("agent_max_steps", 100),
                 "enable_thinking": bool(local_config.get("enable_thinking", False)),
                 "reasoning_effort": local_config.get("reasoning_effort", "high"),
                 "reasoning_effort_by_model": local_config.get("reasoning_effort_by_model", {}),
@@ -150,25 +169,35 @@ class ConfigHandler:
                 "subagent_enabled": SubagentSettings.from_config().enabled,
                 # Default permission mode for sessions that have not pinned one.
                 "agent_permission_mode": permission_global_mode(),
-                "permission_modes": list(PERMISSION_MODES),
+                "permission_modes": list(permission_modes()),
                 "api_bases": api_bases,
                 "api_keys": api_keys_masked,
                 "providers": providers,
                 "web_password_masked": masked_pwd,
+                "managed": is_managed(),
+                "skill_hub_url": local_config.get("skill_hub_url", ""),
                 # Whether "show in folder" can open this machine's file manager.
                 "can_reveal_files": _can_reveal_in_file_manager(),
             }
             # The desktop app runs on the local trusted machine, so it can edit
             # the real password in place (cursor at the end, delete to clear).
             # Browser access only ever sees the masked value.
-            if os.environ.get("COW_DESKTOP") == "1":
+            if is_desktop():
                 result["web_password"] = raw_pwd
+            # Absent while off, which is how the console knows to leave tasks out.
+            if tasks_enabled():
+                result["task_enabled"] = True
             return json.dumps(result, ensure_ascii=False)
         except Exception as e:
             logger.error(f"Error getting config: {e}")
             return json.dumps({"status": "error", "message": str(e)})
 
     def POST(self):
+        # Serialized so the file and the live config are updated in the same order.
+        with _settings_save_lock:
+            return self._save_settings()
+
+    def _save_settings(self):
         _require_auth()
         web.header('Content-Type', 'application/json; charset=utf-8')
         try:
@@ -216,14 +245,11 @@ class ConfigHandler:
             if not applied and not nested:
                 return json.dumps({"status": "error", "message": "no valid keys to update"})
 
-            # Apply only after every value coerced, so a rejected save changes nothing.
-            for key, value in applied.items():
-                local_config[key] = value
-
             config_path = os.path.join(get_data_root(), "config.json")
             file_cfg = _read_config_file_for_write()
             # Capture old password before updating
             old_password = file_cfg.get("web_password", "") if "web_password" in applied else ""
+            was_open = not _is_password_enabled()
             file_cfg.update(applied)
             # Merged rather than assigned: the UI sends the one switch it owns,
             # and the rest of the section is the user's to keep.
@@ -231,9 +257,20 @@ class ConfigHandler:
                 merged = dict(file_cfg.get(section) or {})
                 merged.update(values)
                 file_cfg[section] = merged
-                local_config[section] = merged
                 applied[section] = merged
             _write_config_file_for_write(config_path, file_cfg)
+
+            # Looked up under the old password: under the new one the caller's
+            # device no longer verifies.
+            caller_device = ""
+            if "web_password" in applied:
+                from channel.web.api.devices import current_device_id
+
+                caller_device = current_device_id()
+
+            # Publish only after the file is saved, so a failed save changes nothing.
+            for key, value in applied.items():
+                local_config[key] = value
 
             logger.info(f"[WebChannel] Config updated: {list(applied.keys())}")
 
@@ -246,25 +283,18 @@ class ConfigHandler:
                 except Exception as lang_err:
                     logger.warning(f"[WebChannel] Failed to apply language: {lang_err}")
 
-            # Check if password was cleared: if there was a password before clearing,
-            # the service is likely bound to 0.0.0.0 (public), so warn the user.
+            # Clearing the password does not move the server back to this
+            # machine, so warn while it still listens beyond it.
             password_warning = None
-            if "web_password" in applied:
-                new_password = applied["web_password"]
-                configured_host = file_cfg.get("web_host", "")
-                
-                # If password was cleared and there was a password before
-                if not new_password and old_password:
-                    # If web_host is not explicitly set, the service auto-binds based on password
-                    # With password → 0.0.0.0 (public), without password → 127.0.0.1 (local)
-                    # So clearing password when it was previously set means going from public to local
-                    if not configured_host or configured_host == "0.0.0.0":
-                        password_warning = "password_cleared_with_public_host"
-                        logger.warning(
-                            "[WebChannel] Password cleared while service is likely bound to 0.0.0.0. "
-                            "Consider restarting the service to rebind to 127.0.0.1 "
-                            "or explicitly set web_host in config to prevent unauthorized access."
-                        )
+            if "web_password" in applied and not applied["web_password"] and old_password:
+                from channel.web.api.integrations import is_loopback_host, listen_host
+
+                if not is_loopback_host(listen_host()):
+                    password_warning = "password_cleared_with_public_host"
+                    logger.warning(
+                        "[WebChannel] Password cleared while the server still listens beyond this machine; "
+                        "set a password again or change the listen address to 127.0.0.1"
+                    )
 
             # Reset Bridge so that bot routing reflects the new config.
             # Without this, Bridge keeps its cached bot instance (e.g. LinkAIBot)
@@ -278,33 +308,88 @@ class ConfigHandler:
                 except Exception as reset_err:
                     logger.warning(f"[WebChannel] Failed to reset bridge: {reset_err}")
 
-            # Evict cached agent runtimes when a config that is baked into the
-            # Agent at construction time changes. These values (context budget,
-            # turn/step caps) are read once in agent_initializer and cached on
-            # the Agent instance, so without eviction an edit only takes effect
-            # after a restart — the user changes the budget in the UI and sees
-            # no change (the context-usage chart keeps the old limit). Clearing
-            # the instances makes the next turn rebuild each agent from the new
-            # config, no restart needed.
-            agent_rebuild_keys = {
-                "agent_max_context_tokens",
-                "agent_max_context_turns",
-                "agent_max_steps",
-            }
-            if any(k in applied for k in agent_rebuild_keys):
+            # The context budget and step cap are cached on each Agent at build
+            # time, so push them onto the live agents (agent_max_context_turns
+            # is read per run and needs nothing).
+            if any(k in applied for k in ("agent_max_context_tokens", "agent_max_steps")):
                 try:
                     from bridge.bridge import Bridge
                     agent_bridge = Bridge().get_agent_bridge()
                     if agent_bridge is not None:
-                        agent_bridge.clear_all_sessions()
-                        logger.info(
-                            "[WebChannel] Cleared cached agents so new "
-                            f"{sorted(agent_rebuild_keys & applied.keys())} takes effect"
-                        )
-                except Exception as rebuild_err:
-                    logger.warning(f"[WebChannel] Failed to clear agents: {rebuild_err}")
+                        agent_bridge.apply_runtime_limits()
+                except Exception as limits_err:
+                    logger.warning(f"[WebChannel] Failed to apply runtime limits: {limits_err}")
 
-            return json.dumps({"status": "success", "applied": applied, "warning": password_warning}, ensure_ascii=False)
+            result = {"status": "success", "applied": applied, "warning": password_warning}
+            # A new password signs out everyone who got in with the old one;
+            # devices that were paired never knew it and stay. The first
+            # password signs out every device: without one, anybody who
+            # reached the console could have paired. The caller keeps its
+            # device, or gets one if it had none (no password before, or an
+            # old session token).
+            if applied.get("web_password") and applied["web_password"] != old_password:
+                from channel.web.api.devices import issue_password_device
+                from channel.web.core import devices
+
+                current = caller_device
+                removed = devices.remove_where(
+                    lambda d: d.get("id") != current and (was_open or d.get("via") == "password"))
+                if removed:
+                    logger.info(f"[WebChannel] Password changed, signed out {removed} device(s)")
+                if current:
+                    devices.retag(current)
+                else:
+                    result["auth_token"] = issue_password_device(data.get("device"))
+            return json.dumps(result, ensure_ascii=False)
         except Exception as e:
             logger.error(f"Error updating config: {e}")
+            return json.dumps({"status": "error", "message": str(e)})
+
+
+class ExternalApiHandler:
+    """/api/external_api: the OpenAI-compatible chat API's switch and key.
+
+    Turning the API off keeps its key, so callers keep working once it is
+    back on; only regenerating replaces the key.
+    """
+
+    ACTIONS = ("enable", "disable", "regenerate")
+
+    @staticmethod
+    def _state() -> dict:
+        local_config = conf()
+        token = str(local_config.get("external_api_token", "") or "")
+        enabled = bool(local_config.get("external_api_enabled")) and bool(token)
+        return {"status": "success", "enabled": enabled, "api_key": token}
+
+    def GET(self):
+        _require_auth()
+        web.header('Content-Type', 'application/json; charset=utf-8')
+        return json.dumps(self._state(), ensure_ascii=False)
+
+    def POST(self):
+        _require_auth()
+        web.header('Content-Type', 'application/json; charset=utf-8')
+        try:
+            import secrets
+
+            action = (json.loads(web.data() or b"{}") or {}).get("action")
+            if action not in self.ACTIONS:
+                return json.dumps({"status": "error", "message": f"unknown action: {action!r}"})
+            local_config = conf()
+            token = str(local_config.get("external_api_token", "") or "")
+            if action == "regenerate" or (action == "enable" and not token):
+                token = "sk-cow-" + secrets.token_hex(24)
+            updates = {"external_api_token": token}
+            if action != "regenerate":
+                updates["external_api_enabled"] = action == "enable"
+            file_cfg = _read_config_file_for_write()
+            file_cfg.update(updates)
+            _write_config_file_for_write(os.path.join(get_data_root(), "config.json"), file_cfg)
+            for key, value in updates.items():
+                local_config[key] = value
+            logger.info(f"[WebChannel] Chat API {action}d")
+            return json.dumps(self._state(), ensure_ascii=False)
+        except Exception as e:
+            logger.error(f"[WebChannel] Chat API setting failed: {e}")
             return json.dumps({"status": "error", "message": str(e)})

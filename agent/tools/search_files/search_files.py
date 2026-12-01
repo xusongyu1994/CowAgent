@@ -27,8 +27,10 @@ is worth a word.
 """
 
 import fnmatch
+from functools import lru_cache
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -38,6 +40,7 @@ import regex as re  # not stdlib re: .search() takes a real per-call timeout, st
 
 from agent.tools.base_tool import BaseTool, ToolResult
 from agent.tools.utils.truncate import truncate_line
+from common.deployment import is_mobile
 from common.log import logger
 from common.utils import expand_path
 
@@ -154,6 +157,27 @@ def _python_file_glob(pattern: str) -> str:
     if escaped:
         translated.append("\\")
     return "".join(translated)
+
+
+def _matches_file_glob(relative_path: str, pattern: str) -> bool:
+    """Match directory-aware globs while keeping basename filters recursive."""
+    if "/" not in pattern:
+        return fnmatch.fnmatch(relative_path.rsplit("/", 1)[-1], pattern)
+    path_parts = relative_path.split("/")
+    glob_parts = pattern.split("/")
+
+    @lru_cache(maxsize=None)
+    def match(path_index, glob_index):
+        if glob_index == len(glob_parts):
+            return path_index == len(path_parts)
+        segment = glob_parts[glob_index]
+        if segment == "**":
+            return (match(path_index, glob_index + 1)
+                    or (path_index < len(path_parts) and match(path_index + 1, glob_index)))
+        return (path_index < len(path_parts) and fnmatch.fnmatch(path_parts[path_index], segment)
+                and match(path_index + 1, glob_index + 1))
+
+    return match(0, 0)
 
 
 def _pruned_dirs(root: str, max_depth: int = 2) -> List[str]:
@@ -431,6 +455,9 @@ class SearchFiles(BaseTool):
     # ------------------------------------------------------------- backend pick
     def _pick_backend(self):
         """Return the best available backend callable for this machine."""
+        # Android's toybox grep lacks the flags the grep backend needs, and iOS cannot spawn processes.
+        if is_mobile():
+            return self._backend_python
         if shutil.which("rg"):
             return self._backend_rg
         if not _IS_WIN and shutil.which("grep"):
@@ -480,7 +507,9 @@ class SearchFiles(BaseTool):
         if not opts.no_ignore:
             for d in _SKIP_DIR_NAMES:
                 cmd += ["--glob", f"!{d}"]
-        cmd += ["--max-columns", "1000"]
+        # Keep a bounded source preview instead of rg's omission placeholder;
+        # truncate_line applies the same display limit as the other backends.
+        cmd += ["--max-columns", "1000", "--max-columns-preview"]
         if opts.ignore_case:
             cmd.append("-i")
         if opts.no_ignore:
@@ -498,6 +527,10 @@ class SearchFiles(BaseTool):
 
     # ------------------------------------------------------------ grep backend
     def _backend_grep(self, opts: "_SearchOptions") -> "_BackendResult":
+        # grep --include matches basenames, so a directory filter would silently
+        # return no matches. Reuse the path-aware fallback for these filters.
+        if "/" in opts.file_glob:
+            return self._backend_python(opts)
         # -H forces filename even for a single-file target; -r recurses; -E = ERE
         # (aligns alternation/quantifier syntax with rg). -n is added only in
         # content mode — mixing it with -c/-l corrupts their output.
@@ -701,7 +734,7 @@ class SearchFiles(BaseTool):
                     return _BackendResult(self._python_finalize(rows, opts), False, pattern_timeout)
                 if time.monotonic() >= opts.deadline:
                     return _BackendResult(self._python_finalize(rows, opts), True, pattern_timeout)
-                if opts.file_glob and opts.file_glob != "*" and not any(fnmatch.fnmatch(filename, pattern) for pattern in file_globs):
+                if opts.file_glob and opts.file_glob != "*" and not any(_matches_file_glob(self._rel(os.path.join(dirpath, filename), root), pattern) for pattern in file_globs):
                     continue
                 fp = os.path.join(dirpath, filename)
                 if self._is_credential_path(fp):
@@ -716,7 +749,8 @@ class SearchFiles(BaseTool):
 
     def _python_scan_file(self, fp: str, compiled, opts: "_SearchOptions") -> Tuple[List[dict], bool, bool]:
         try:
-            if os.path.getsize(fp) > MAX_FILE_BYTES:
+            info = os.stat(fp)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE_BYTES:
                 return [], False, False
         except OSError:
             return [], False, False
@@ -728,7 +762,10 @@ class SearchFiles(BaseTool):
 
         out: List[dict] = []
         count = 0
-        for line_no, raw in enumerate(content.split("\n"), start=1):
+        lines = content.split("\n")
+        if lines[-1] == "":
+            lines.pop()  # Empty files and final newlines do not add a line.
+        for line_no, raw in enumerate(lines, start=1):
             line = raw[:-1] if raw.endswith("\r") else raw
             if time.monotonic() >= opts.deadline:
                 return out, True, False

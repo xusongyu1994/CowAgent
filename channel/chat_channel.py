@@ -228,7 +228,21 @@ class ChatChannel(Channel):
             session_id=context.get("session_id"),
         )
 
+    def _plugin_info(self, context: Context) -> dict:
+        return {
+            "channel_type": context.get("channel_type") or getattr(self, "channel_type", None),
+            "session_id": context.get("session_id"),
+            "is_group": bool(context.get("isgroup", False)),
+            "context": context,
+        }
+
     def _generate_reply(self, context: Context, reply: Reply = Reply()) -> Reply:
+        if context.type == ContextType.TEXT and isinstance(context.content, str):
+            from agent import plugin
+            handled = plugin.on_message(context.content, **self._plugin_info(context))
+            if handled["reply"] is not None:
+                return Reply(ReplyType.TEXT, handled["reply"])
+            context.content = handled["text"]
         e_context = PluginManager().emit_event(
             EventContext(
                 Event.ON_HANDLE_CONTEXT,
@@ -250,17 +264,20 @@ class ChatChannel(Channel):
                     any_to_wav(file_path, wav_path)
                 except Exception as e:  # 转换失败，直接使用mp3，对于某些api，mp3也可以识别
                     logger.warning("[chat_channel]any to wav error, use raw path. " + str(e))
-                    wav_path = file_path
+                    # pydub creates wav_path before ffmpeg runs, so keep it for cleanup.
+                    stt_path = file_path
+                else:
+                    stt_path = wav_path
                 # 语音识别
-                reply = super().build_voice_to_text(wav_path)
-                # 删除临时文件
-                try:
-                    os.remove(file_path)
-                    if wav_path != file_path:
-                        os.remove(wav_path)
-                except Exception:
-                    pass
-                    # logger.warning("[chat_channel]delete temp file error: " + str(e))
+                reply = self._safe_voice_to_text(stt_path)
+                if reply is None:
+                    reply = Reply(ReplyType.ERROR, "语音识别失败，请重试或发送文字消息")
+                # Remove each temp file independently so one failure doesn't skip the other.
+                for path in {file_path, wav_path}:
+                    try:
+                        os.remove(path)
+                    except Exception:
+                        pass
 
                 if reply.type == ReplyType.TEXT:
                     new_context = self._compose_context(ContextType.TEXT, reply.content, **context.kwargs)
@@ -282,8 +299,53 @@ class ChatChannel(Channel):
                 return
         return reply
 
+    def _safe_text_to_voice(self, text):
+        """Synthesise ``text`` into a voice Reply, or ``None`` when TTS is unusable.
+
+        ``build_text_to_voice`` is not failure-safe: an unknown vendor raises
+        from the voice factory and custom vendors answer ERROR when their
+        endpoint/model is misconfigured. Unprotected, the exception reaches
+        ``_fail_callback`` (log only) and the user loses the turn, and the
+        ERROR Reply replaces the answer with a generic error.
+        ``_safe_voice_to_text`` guards the STT side of the same turn; TTS
+        should too.
+        """
+        try:
+            voice_reply = super().build_text_to_voice(text)
+        except Exception as e:
+            logger.warning("[chat_channel] build_text_to_voice error, fallback to text: " + str(e))
+            return None
+        if voice_reply is None or voice_reply.type != ReplyType.VOICE:
+            bad_type = getattr(voice_reply, "type", None)
+            logger.warning("[chat_channel] build_text_to_voice returned {}, fallback to text".format(bad_type))
+            return None
+        return voice_reply
+
+    def _safe_voice_to_text(self, wav_path):
+        """Transcribe ``wav_path`` into a Reply, or ``None`` when STT is unusable.
+
+        ``build_voice_to_text`` is not failure-safe either: an unknown vendor
+        raises from the voice factory, several vendors (edge, elevenlabs)
+        answer ``None`` because their ``voiceToText`` is an unimplemented
+        no-op, and a vendor network error escapes. Unprotected, the exception
+        reached ``_fail_callback`` (log only) and the user lost the turn, and a
+        ``None`` answer crashed on ``reply.type``. ``_safe_text_to_voice``
+        guards the TTS side of the same turn; this guards its sibling.
+        """
+        try:
+            reply = super().build_voice_to_text(wav_path)
+        except Exception as e:
+            logger.warning("[chat_channel] build_voice_to_text error: " + str(e))
+            return None
+        if reply is None:
+            logger.warning("[chat_channel] build_voice_to_text returned None")
+            return None
+        return reply
+
     def _decorate_reply(self, context: Context, reply: Reply) -> Reply:
         if reply and reply.type:
+            from agent import plugin
+            reply = plugin.render_reply(reply, **self._plugin_info(context))
             e_context = PluginManager().emit_event(
                 EventContext(
                     Event.ON_DECORATE_REPLY,
@@ -302,10 +364,13 @@ class ChatChannel(Channel):
                 if reply.type == ReplyType.TEXT:
                     reply_text = reply.content
                     if desire_rtype == ReplyType.VOICE and ReplyType.VOICE not in self.NOT_SUPPORT_REPLYTYPE:
-                        # Preserve original text for the "text-then-voice" pattern in _send_reply.
-                        context["voice_reply_text"] = reply.content
-                        reply = super().build_text_to_voice(reply.content)
-                        return self._decorate_reply(context, reply)
+                        voice_reply = self._safe_text_to_voice(reply.content)
+                        if voice_reply is not None:
+                            # Preserve original text for the "text-then-voice" pattern in _send_reply.
+                            context["voice_reply_text"] = reply.content
+                            return self._decorate_reply(context, voice_reply)
+                        # TTS unusable: fall through so the answer is still
+                        # delivered as text instead of losing the turn.
                     if context.get("isgroup", False):
                         if not context.get("no_need_at", False):
                             reply_text = "@" + context["msg"].actual_user_nickname + "\n" + reply_text.strip()
@@ -551,6 +616,18 @@ class ChatChannel(Channel):
     def _success_callback(self, session_id, **kwargs):  # 线程正常结束时的回调函数
         logger.debug("Worker return success, session_id = {}".format(session_id))
 
+    def _release_claim(self, context: Context, session_id: str) -> None:
+        """Release the "a task is in flight for this conversation" marker.
+        
+        Normally cleared by the Future done-callback. Paths that answer without
+        queueing (/cancel, /steer, a disabled agent) create no Future, and on a
+        passive-reply channel a stale marker would ignore the user from then on.
+        No-op for channels without such a marker.
+        """
+        release = getattr(self, "_release_passive_claim", None)
+        if callable(release):
+            release(context, session_id)
+
     def _fail_callback(self, session_id, exception, **kwargs):  # 线程异常结束时的回调函数
         logger.exception("Worker return exception: {}".format(exception))
 
@@ -577,6 +654,7 @@ class ChatChannel(Channel):
     _BYPASS_QUEUE_COMMANDS = ("/cancel",)
 
     def produce(self, context: Context):
+        self.prepare_project_context(context)
         session_id = context["session_id"]
         try:
             from bridge.bridge import Bridge
@@ -595,6 +673,7 @@ class ChatChannel(Channel):
                 _t("该助手当前已停用，请联系管理员。",
                    "This assistant is currently disabled. Please contact an administrator."),
             ))
+            self._release_claim(context, session_id)
             return
         except Exception as e:
             logger.warning(f"[chat_channel] Agent route failed, using default: {e}")
@@ -606,10 +685,15 @@ class ChatChannel(Channel):
             stripped = context.content.strip().lower()
             if stripped in self._BYPASS_QUEUE_COMMANDS:
                 self._handle_cancel_command(context, session_id)
+                self._release_claim(context, session_id)
                 return
             if re.match(r"^/steer(?:\s|$)", stripped):
                 instruction = context.content.strip()[len("/steer"):].strip()
                 self._handle_steer_command(context, session_id, instruction)
+                self._release_claim(context, session_id)
+                return
+            if self._handle_approval_reply(context):
+                self._release_claim(context, session_id)
                 return
 
         with self.lock:
@@ -622,6 +706,28 @@ class ChatChannel(Channel):
                 self.sessions[queue_key][0].putleft(context)  # 优先处理管理命令
             else:
                 self.sessions[queue_key][0].put(context)
+
+    def _handle_approval_reply(self, context: Context) -> bool:
+        """Settle an approval answered by chat ("通过 5"), or pass a reply
+        quoting a task's notice to that task; True when handled."""
+        try:
+            from agent.task.settings import is_enabled
+            if not is_enabled():
+                return False
+            from agent.task.commands import try_handle
+            text = try_handle(
+                context.content,
+                context.get("channel_type") or "",
+                str(context.get("receiver") or ""),
+                quoted=str(getattr(context.get("msg"), "quoted_content", "") or ""),
+            )
+        except Exception as e:
+            logger.warning(f"[chat_channel] Approval reply check failed: {e}")
+            return False
+        if text is None:
+            return False
+        self._send_reply(context, Reply(ReplyType.TEXT, text))
+        return True
 
     def _handle_cancel_command(self, context: Context, session_id: str) -> None:
         """Cancel any in-flight agent run for *session_id* and reply inline.
@@ -737,10 +843,17 @@ class ChatChannel(Channel):
                 self.futures[session_id].append(future)
         elif semaphore._initial_value == semaphore._value + 1:  # 除了当前，没有任务再申请到信号量，说明所有任务都处理完毕
             with self.lock:
+                # The empty() check above ran without the lock, so produce()
+                # may have filed a message since then (cancel_session() may
+                # also have swapped in a new queue). Retiring the session now
+                # would drop that message unanswered; dispatch it next tick.
+                refilled = not self.sessions[session_id][0].empty()
                 # futures[session_id] only exists once a context was submitted,
                 # so a session that never got one has no entry here.
                 pending = [t for t in self.futures.get(session_id, []) if not t.done()]
-                if pending:
+                if refilled:
+                    pass
+                elif pending:
                     # Tasks are still running, so keep the session and let the
                     # next tick look again instead of dropping their handles.
                     self.futures[session_id] = pending
@@ -751,7 +864,7 @@ class ChatChannel(Channel):
                 else:
                     self.futures.pop(session_id, None)
                     del self.sessions[session_id]
-            if pending:
+            if refilled or pending:
                 semaphore.release()
         else:
             semaphore.release()

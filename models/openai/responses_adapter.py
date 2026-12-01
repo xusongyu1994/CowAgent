@@ -182,7 +182,12 @@ def _tool_output_text(content: Any) -> str:
 def tools_to_responses(tools: Optional[List[Dict[str, Any]]]) -> Optional[List[Dict[str, Any]]]:
     """Convert Chat-Completions tools (externally tagged) into Responses tools
     (internally tagged): ``{type:function, function:{name,...}}`` ->
-    ``{type:function, name, description, parameters}``."""
+    ``{type:function, name, description, parameters, strict}``.
+
+    A missing ``strict`` is sent as ``False``: Chat Completions treats it as
+    non-strict, but Responses compiles it in strict mode, and one schema using
+    keywords outside the strict subset (e.g. ``dependentRequired`` from an MCP
+    tool) fails the whole request. An explicit value is kept."""
     if not tools:
         return None
     converted: List[Dict[str, Any]] = []
@@ -196,6 +201,7 @@ def tools_to_responses(tools: Optional[List[Dict[str, Any]]]) -> Optional[List[D
                 "name": fn.get("name"),
                 "description": fn.get("description"),
                 "parameters": fn.get("parameters") or {},
+                "strict": fn.get("strict"),
             }
         else:
             # Already internally tagged / Claude-shaped fallback.
@@ -204,7 +210,10 @@ def tools_to_responses(tools: Optional[List[Dict[str, Any]]]) -> Optional[List[D
                 "name": tool.get("name"),
                 "description": tool.get("description"),
                 "parameters": tool.get("parameters") or tool.get("input_schema") or {},
+                "strict": tool.get("strict"),
             }
+        if entry["strict"] is None:
+            entry["strict"] = False
         converted.append({k: v for k, v in entry.items() if v is not None})
     return converted or None
 
@@ -233,7 +242,12 @@ def build_responses_payload(
     r_tools = tools_to_responses(tools)
     if r_tools:
         payload["tools"] = r_tools
-        payload["tool_choice"] = tool_choice or "auto"
+        choice = tool_choice or "auto"
+        if isinstance(choice, dict) and choice.get("type") == "function":
+            function = choice.get("function")
+            if isinstance(function, dict):
+                choice = {"type": "function", "name": function.get("name")}
+        payload["tool_choice"] = choice
     if max_output_tokens:
         payload["max_output_tokens"] = max_output_tokens
     effort = normalize_effort(reasoning_effort, model)
@@ -241,6 +255,10 @@ def build_responses_payload(
         payload["reasoning"] = {"effort": effort}
     if response_format and response_format.get("type") == "json_object":
         payload["text"] = {"format": {"type": "json_object"}}
+    elif response_format and response_format.get("type") == "json_schema":
+        descriptor = response_format.get("json_schema")
+        if isinstance(descriptor, dict):
+            payload["text"] = {"format": {**descriptor, "type": "json_schema"}}
     return payload
 
 
@@ -251,26 +269,41 @@ def build_responses_payload(
 def _cc_usage(usage: Any) -> Optional[Dict[str, Any]]:
     if not isinstance(usage, dict):
         return None
-    return {
+    cc_usage = {
         "prompt_tokens": usage.get("input_tokens") or 0,
         "completion_tokens": usage.get("output_tokens") or 0,
         "total_tokens": usage.get("total_tokens") or 0,
     }
+    # Cache hits are part of input_tokens; the agent reads them from the
+    # Chat Completions field.
+    details = usage.get("input_tokens_details")
+    cached = details.get("cached_tokens") if isinstance(details, dict) else None
+    if cached:
+        cc_usage["prompt_tokens_details"] = {"cached_tokens": cached}
+    return cc_usage
 
 
 def _status_to_finish_reason(response: Dict[str, Any], has_tool_calls: bool) -> str:
     status = response.get("status")
-    if has_tool_calls:
-        return "tool_calls"
     if status == "incomplete":
         details = response.get("incomplete_details") or {}
         if details.get("reason") == "max_output_tokens":
             return "length"
+    if has_tool_calls:
+        return "tool_calls"
     return "stop"
 
 
 def responses_to_chat_completion(response: Dict[str, Any]) -> Dict[str, Any]:
     """Convert a non-streaming Responses object into a Chat-Completions dict."""
+    if response.get("status") == "failed":
+        error = response.get("error") or {}
+        message = error.get("message") if isinstance(error, dict) else str(error)
+        return {
+            "error": error or True,
+            "message": message or "Responses request failed",
+            "status_code": 500,
+        }
     text_parts: List[str] = []
     tool_calls: List[Dict[str, Any]] = []
     for item in response.get("output") or []:
@@ -279,8 +312,9 @@ def responses_to_chat_completion(response: Dict[str, Any]) -> Dict[str, Any]:
         itype = item.get("type")
         if itype == "message":
             for part in item.get("content") or []:
-                if isinstance(part, dict) and part.get("type") == "output_text":
-                    text_parts.append(str(part.get("text") or ""))
+                if isinstance(part, dict) and part.get("type") in ("output_text", "refusal"):
+                    field = "refusal" if part.get("type") == "refusal" else "text"
+                    text_parts.append(str(part.get(field) or ""))
         elif itype == "function_call":
             tool_calls.append({
                 "id": item.get("call_id") or item.get("id") or "",
@@ -357,7 +391,7 @@ def responses_stream_to_chat_chunks(
 
         etype = event.get("type")
 
-        if etype == "response.output_text.delta":
+        if etype in ("response.output_text.delta", "response.refusal.delta"):
             delta = event.get("delta")
             if delta:
                 yield _text_chunk(model, {"content": str(delta)})
@@ -413,12 +447,18 @@ def responses_stream_to_chat_chunks(
         if etype in ("response.failed", "error"):
             response = event.get("response") or {}
             err = event.get("error") or response.get("error") or {}
+            err_type = err.get("type", "") if isinstance(err, dict) else ""
+            if not err and etype == "error":
+                # A Responses ``error`` event carries code/message at the top
+                # level: {"type": "error", "code": ..., "message": ..., "param": ...}
+                err = event
+                err_type = ""
             message = err.get("message") if isinstance(err, dict) else str(err)
             code = err.get("code") if isinstance(err, dict) else ""
             logger.error(f"[Responses] stream error: {message} (code={code})")
             yield {
                 "error": {"message": message or "Responses stream error",
-                          "code": code or "", "type": err.get("type", "") if isinstance(err, dict) else ""},
+                          "code": code or "", "type": err_type},
                 "message": message or "Responses stream error",
                 "status_code": 500,
             }

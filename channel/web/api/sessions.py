@@ -12,11 +12,12 @@ they happen.
 
 from typing import Dict, List, Optional
 import json
+import re
 
 import web
 
 from agent.permission import (
-    MODES as PERMISSION_MODES,
+    available_modes as permission_modes,
     global_mode as permission_global_mode,
     normalize_mode as permission_normalize_mode,
 )
@@ -31,7 +32,7 @@ from channel.web.core._common import (
     _roster_from_members,
 )
 from channel.web.core.channel import WebChannel
-from channel.web.core.providers import PROVIDER_MODELS
+from channel.web.core.providers import PROVIDER_MODELS, provider_model_names
 from common import const
 from common.log import logger
 from config import conf
@@ -78,9 +79,11 @@ def _path_sent_by_step(step: dict) -> str:
         return ""
     if not isinstance(payload, dict) or payload.get("type") != "file_to_send":
         return ""
-    if payload.get("file_type") in ("image", "video") or payload.get("url"):
+    if payload.get("file_type") in ("image", "video"):
         return ""
-    return str(payload.get("path") or "").strip()
+    path = str(payload.get("path") or "").strip()
+    # A local document keeps its card even when it also has a public link.
+    return "" if path.lower().startswith(("http://", "https://")) else path
 
 
 def _artifacts_from_steps(steps, session_id: str = None, agent_id: str = None) -> list:
@@ -192,38 +195,81 @@ def _annotate_sessions_with_projects(store, result: dict, agent_id: Optional[str
                   exactly as before projects existed.
     - ``project`` several spaces in use - group by project, so multi-project
                   users can find a conversation by where it belongs.
+
+    ``spaces`` lists every space in use with its true session count, so a client
+    can show each project even when none of its sessions is on the loaded pages.
     """
     from agent.workspace import project_store
     from common.state_dir import state_root_str
 
     project_map = project_store.get_project_map(agent_id)
-    default_workspace = state_root_str()
-
     for session in result.get("sessions") or []:
-        path = project_map.get(session["session_id"])
-        session["project"] = (
-            {"path": path, "name": project_store.display_name_for(path)}
-            if path else None
-        )
+        _attach_project(session, project_map.get(session["session_id"]))
 
-    # Distinct spaces across every web session, default workspace included as
-    # one space when any session is still using it.
-    space_paths = set()
-    uses_default = False
-    for sid in store.list_session_ids(channel_type="web"):
-        path = project_map.get(sid)
-        if path:
-            space_paths.add(path)
-        else:
-            uses_default = True
-
-    result["space_count"] = len(space_paths) + (1 if uses_default else 0)
-    result["group_mode"] = "project" if result["space_count"] > 1 else "time"
-    result["default_workspace"] = default_workspace
+    births = {
+        sid: (project_map.get(sid), created)
+        for sid, created in store.list_session_births(channel_type="web")
+    }
+    _add_space_summary(result, births)
+    result["default_workspace"] = state_root_str()
     # The user's chosen sidebar order of spaces (project paths + the default
     # sentinel). The client uses it to sort project groups; unspecified spaces
     # fall back after the ordered ones.
     result["project_order"] = project_store.get_order()
+
+
+def _attach_project(session: dict, path: Optional[str]) -> None:
+    from agent.workspace import project_store
+
+    session["project"] = (
+        {"path": path, "name": project_store.display_name_for(path)}
+        if path else None
+    )
+
+
+def _space_key(session: dict) -> str:
+    from agent.workspace import project_store
+
+    return (session.get("project") or {}).get("path") or project_store.DEFAULT_SPACE_KEY
+
+
+def _add_space_summary(result: dict, births: Dict[str, tuple]) -> None:
+    """Fill ``spaces``, ``space_count`` and ``group_mode`` from every session's
+    ``(project path, created_at)``, keyed by session id."""
+    from agent.workspace import project_store
+
+    spaces: Dict[str, dict] = {}
+    for path, created in births.values():
+        key = path or project_store.DEFAULT_SPACE_KEY
+        space = spaces.get(key)
+        if space is None:
+            space = spaces[key] = {
+                "key": key,
+                "path": path or None,
+                "name": project_store.display_name_for(path) if path else "",
+                "count": 0,
+                "born": 0,
+            }
+        space["count"] += 1
+        born = _as_epoch(created)
+        if born and (not space["born"] or born < space["born"]):
+            space["born"] = born
+    result["spaces"] = list(spaces.values())
+    result["space_count"] = len(spaces)
+    result["group_mode"] = "project" if len(spaces) > 1 else "time"
+
+
+def _page_of_space(sessions: List[dict], space: str, page: int, page_size: int) -> dict:
+    """One page of the sessions working in ``space``, already sorted."""
+    inside = [s for s in sessions if _space_key(s) == space]
+    offset = (max(1, page) - 1) * page_size
+    return {
+        "sessions": inside[offset:offset + page_size],
+        "total": len(inside),
+        "page": max(1, page),
+        "page_size": page_size,
+        "has_more": len(inside) > offset + page_size,
+    }
 
 
 def _as_epoch(value) -> int:
@@ -252,7 +298,7 @@ def _as_epoch(value) -> int:
     return 0
 
 
-def _list_sessions_across_agents(page: int, page_size: int) -> dict:
+def _list_sessions_across_agents(page: int, page_size: int, space: str = "") -> dict:
     """One page of every Agent's conversations, merged.
 
     Sessions are stored one database per Agent, so "all conversations" is a
@@ -272,8 +318,7 @@ def _list_sessions_across_agents(page: int, page_size: int) -> dict:
     take = max(1, page) * page_size
     merged: List[dict] = []
     total = 0
-    space_paths = set()
-    uses_default = False
+    births: Dict[str, tuple] = {}
     try:
         members_index = session_prefs.members_index()
     except Exception as e:
@@ -284,9 +329,11 @@ def _list_sessions_across_agents(page: int, page_size: int) -> dict:
     for profile in get_agent_registry().list(include_disabled=False):
         try:
             store = get_conversation_store(profile.workspace)
-            chunk = store.list_sessions(channel_type="web", page=1, page_size=take)
+            agent_births = store.list_session_births(channel_type="web")
+            # A single space can draw its page from anywhere in the list.
+            rows = max(1, len(agent_births)) if space else take
+            chunk = store.list_sessions(channel_type="web", page=1, page_size=rows)
             project_map = project_store.get_project_map(profile.id)
-            session_ids = store.list_session_ids(channel_type="web")
         except Exception as e:
             # One unreadable workspace must not blank out the whole list; the
             # other Agents' conversations are still perfectly readable.
@@ -308,18 +355,11 @@ def _list_sessions_across_agents(page: int, page_size: int) -> dict:
             )
             if len(roster) > 1:
                 session["participants"] = roster
-            session["project"] = (
-                {"path": path, "name": project_store.display_name_for(path)}
-                if path else None
-            )
+            _attach_project(session, path)
             merged.append(session)
 
-        for sid in session_ids:
-            path = project_map.get(sid)
-            if path:
-                space_paths.add(path)
-            else:
-                uses_default = True
+        for sid, created in agent_births:
+            births.setdefault(sid, (project_map.get(sid), created))
 
     # One row per conversation. A session id can exist in more than one Agent's
     # store (an older client once let a conversation change hands mid-way, and
@@ -346,18 +386,20 @@ def _list_sessions_across_agents(page: int, page_size: int) -> dict:
             -_as_epoch(s.get("last_active")),
         )
     )
-    offset = (max(1, page) - 1) * page_size
-    result = {
-        "sessions": merged[offset:offset + page_size],
-        "total": total,
-        "page": max(1, page),
-        "page_size": page_size,
-        "has_more": total > offset + page_size,
-        "space_count": len(space_paths) + (1 if uses_default else 0),
-        "default_workspace": state_root_str(),
-        "project_order": project_store.get_order(),
-    }
-    result["group_mode"] = "project" if result["space_count"] > 1 else "time"
+    if space:
+        result = _page_of_space(merged, space, page, page_size)
+    else:
+        offset = (max(1, page) - 1) * page_size
+        result = {
+            "sessions": merged[offset:offset + page_size],
+            "total": total,
+            "page": max(1, page),
+            "page_size": page_size,
+            "has_more": total > offset + page_size,
+        }
+    _add_space_summary(result, births)
+    result["default_workspace"] = state_root_str()
+    result["project_order"] = project_store.get_order()
     return result
 
 
@@ -367,12 +409,15 @@ class SessionsHandler:
         web.header('Content-Type', 'application/json; charset=utf-8')
         try:
             params = web.input(
-                page='1', page_size='50', agent_id='', agent='', scope=''
+                page='1', page_size='50', agent_id='', agent='', scope='', space=''
             )
-            page = int(params.page)
-            page_size = int(params.page_size)
+            from agent.memory.conversation_store import page_window
+            page, page_size = page_window(params.page, params.page_size, 50)
+            # One project space only: its key is the project path, or the
+            # default-space sentinel for the Agent's own workspace.
+            space = (params.space or '').strip()
             if (params.scope or '').strip() == 'all':
-                result = _list_sessions_across_agents(page, page_size)
+                result = _list_sessions_across_agents(page, page_size, space)
                 return json.dumps({"status": "success", **result}, ensure_ascii=False)
 
             agent_id = _request_agent_id(params)
@@ -381,12 +426,17 @@ class SessionsHandler:
             store = get_conversation_store(
                 _get_workspace_root(agent_id=agent_id)
             )
-            result = store.list_sessions(
-                channel_type="web",
-                page=page,
-                page_size=page_size,
-            )
-            _annotate_sessions_with_projects(store, result, agent_id)
+            if space:
+                everything = store.list_sessions(channel_type="web", page=1, page_size=10 ** 9)
+                _annotate_sessions_with_projects(store, everything, agent_id)
+                result = {**everything, **_page_of_space(everything["sessions"], space, page, page_size)}
+            else:
+                result = store.list_sessions(
+                    channel_type="web",
+                    page=page,
+                    page_size=page_size,
+                )
+                _annotate_sessions_with_projects(store, result, agent_id)
             badge = _agent_badge(
                 get_agent_registry().get(agent_id or None, require_enabled=False)
             )
@@ -424,6 +474,10 @@ class SessionDetailHandler:
             except Exception as e:
                 logger.warning(f"[WebChannel] Cancel on delete failed: {e}")
 
+            from agent.chat.session_service import SessionService
+            sessions = SessionService()
+            teammates = sessions.team_members(session_id, agent_id)
+
             from agent.memory import get_conversation_store
             store = get_conversation_store(_get_workspace_root(agent_id=agent_id))
             store.clear_session(session_id)
@@ -448,6 +502,7 @@ class SessionDetailHandler:
                 ab.clear_session(session_id, agent_id=agent_id)
             except Exception:
                 pass
+            sessions.delete_teammate_copies(session_id, teammates)
 
             channel = WebChannel()
             # Drop messages still waiting in the channel queue: processing them
@@ -517,11 +572,12 @@ def _session_model_catalog() -> List[dict]:
 
     catalog: List[dict] = []
     for pid, pinfo in PROVIDER_MODELS.items():
-        if pid == "custom" or not pinfo.get("models"):
+        presets = provider_model_names(pid)
+        if pid == "custom" or not presets:
             continue
         key_field = pinfo.get("api_key_field")
         has_key = bool(key_field and str(local_config.get(key_field) or "").strip())
-        if not has_key and pid != active_provider:
+        if pid != const.CODEX and not has_key and pid != active_provider:
             continue
         # Overlay onto the presets, then keep only text-tagged entries — only
         # those belong in the conversation switcher. Without an overlay this is
@@ -531,7 +587,7 @@ def _session_model_catalog() -> List[dict]:
                 pid, ModelsHandler._preset_seed(pid), catalog_map, hidden_map)
             models = [e["name"] for e in effective if "text" in (e.get("capabilities") or [])]
         else:
-            models = list(pinfo["models"])
+            models = list(presets)
         if not models:
             continue
         # The user can pin a custom model name to a built-in provider (via the
@@ -581,11 +637,18 @@ def _session_model_catalog() -> List[dict]:
                 # active provider) — skip rather than render an empty group.
                 continue
             name = cp.get("name") or cid
-            catalog.append({
+            group = {
                 "id": pid,
                 "label": {"zh": name, "en": name},
                 "models": models,
-            })
+            }
+            labels = {
+                e["name"]: e["alias"] for e in (entries or [])
+                if e.get("alias") and e["name"] in models
+            }
+            if labels:
+                group["labels"] = labels
+            catalog.append(group)
     except Exception as e:
         logger.debug(f"[WebChannel] custom providers unavailable: {e}")
 
@@ -660,7 +723,7 @@ def _session_settings_state(session_id: str, agent_id: Optional[str]) -> dict:
             ),
             "source": "session" if prefs.get("permission") else "global",
             "global": global_permission,
-            "modes": list(PERMISSION_MODES),
+            "modes": list(permission_modes()),
         },
         "team": _session_team_state(prefs, agent_id),
     }
@@ -825,8 +888,8 @@ class SessionTitleHandler:
 
             from agent.memory import get_conversation_store
             store = get_conversation_store(_get_workspace_root(agent_id=agent_id))
-            updated = store.rename_session(session_id, title)
-            logger.info(f"[WebChannel] Session title set: sid={session_id}, title='{title}', db_updated={updated}")
+            existed = store.upsert_title(session_id, title, channel_type="web")
+            logger.info(f"[WebChannel] Session title set: sid={session_id}, title='{title}', existed={existed}")
 
             return json.dumps({"status": "success", "title": title}, ensure_ascii=False)
         except Exception as e:
@@ -882,6 +945,18 @@ class SessionClearContextHandler:
             return json.dumps({"status": "error", "message": str(e)})
 
 
+def _stored_context_usage(session_id: str, agent_id: Optional[str]) -> Optional[dict]:
+    """The context usage a session's last run ended on, if one was stored."""
+    try:
+        from agent.memory import get_conversation_store
+
+        store = get_conversation_store(_get_workspace_root(agent_id=agent_id))
+        return store.get_context_usage(session_id)
+    except Exception as e:
+        logger.debug(f"[WebChannel] Stored context usage unavailable: {e}")
+        return None
+
+
 class SessionContextUsageHandler:
     def GET(self, session_id: str):
         _require_auth()
@@ -905,7 +980,14 @@ class SessionContextUsageHandler:
             agent = ab.peek_agent(session_id, agent_id=agent_id)
             if agent is None:
                 # No live context yet — a fresh session, or one just cleared
-                # (clear_context drops the instance).
+                # (clear_context drops the instance), or after a restart. Fall
+                # back to the last run's snapshot; a restart restores only part
+                # of the history, so it can overstate the next request.
+                stored = _stored_context_usage(session_id, agent_id)
+                if stored:
+                    stored["status"] = "success"
+                    stored["restored"] = True
+                    return json.dumps(stored)
                 return json.dumps({"status": "success", "available": False})
 
             usage = agent.get_context_usage()
@@ -956,6 +1038,15 @@ class SessionCompactContextHandler:
                 usage = agent.get_context_usage()
             except Exception:
                 pass
+            # Replace the pre-compaction snapshot (or clear it if usage is unknown).
+            try:
+                from agent.memory import get_conversation_store
+
+                get_conversation_store(
+                    _get_workspace_root(agent_id=agent_id)
+                ).set_context_usage(session_id, usage)
+            except Exception as e:
+                logger.debug(f"[WebChannel] Context usage snapshot skipped: {e}")
 
             return json.dumps({
                 "status": "success",
@@ -970,11 +1061,84 @@ class SessionCompactContextHandler:
             return json.dumps({"status": "error", "message": str(e)})
 
 
+def _link_board_tasks(messages, store) -> None:
+    """Give a scheduled run's reply the background task it ran as
+    (``task_id``), while background tasks are on and that task still exists,
+    so the chat can open it."""
+    run_ids = {m.get("run_id") for m in messages if m.get("role") == "assistant" and m.get("run_id")}
+    if not run_ids:
+        return
+    try:
+        from agent.task.settings import is_enabled
+
+        if not is_enabled():
+            return
+        links = {}
+        for run_id, run in store.get_runs(run_ids).items():
+            task_id = (run.get("extras") or {}).get("background_task_id")
+            if run.get("task_source") == "scheduler" and task_id:
+                links[run_id] = int(task_id)
+        if not links:
+            return
+        from agent.task.store import get_task_store
+
+        tasks = get_task_store()
+        alive = {tid for tid in set(links.values()) if tasks.get_task(tid)}
+        for msg in messages:
+            task_id = links.get(msg.get("run_id"))
+            if task_id in alive:
+                msg["task_id"] = task_id
+    except Exception as e:
+        logger.debug(f"[WebChannel] history task links skipped: {e}")
+
+
+_CREATED_TASK_ID = re.compile(r"#(\d+)")
+
+
+def _add_task_displays(messages) -> None:
+    """Give persisted `task` create steps the link they had live.
+
+    Same story as `_add_subagent_displays`; the link is what the chat turns
+    into the task card at the end of the reply. Only for tasks that still
+    exist while background tasks are on, so the card never opens nothing.
+    """
+    created = []
+    for msg in messages:
+        for step in msg.get("steps") or []:
+            if (not isinstance(step, dict) or step.get("name") != "task"
+                    or step.get("is_error") or step.get("display")):
+                continue
+            args = step.get("arguments")
+            if not isinstance(args, dict) or args.get("action") != "create":
+                continue
+            m = _CREATED_TASK_ID.search(str(step.get("result") or ""))
+            if m:
+                created.append((step, int(m.group(1))))
+    if not created:
+        return
+    try:
+        from agent.task.settings import is_enabled
+
+        if not is_enabled():
+            return
+        from agent.task.store import get_task_store
+        from agent.tools.task.task import created_display
+
+        tasks = get_task_store()
+        found = {}
+        for step, task_id in created:
+            if task_id not in found:
+                found[task_id] = tasks.get_task(task_id)
+            if found[task_id]:
+                step["display"] = created_display(found[task_id])
+    except Exception as e:
+        logger.debug(f"[WebChannel] history task displays skipped: {e}")
+
+
 class HistoryHandler:
     def GET(self):
         _require_auth()
         web.header('Content-Type', 'application/json; charset=utf-8')
-        web.header('Access-Control-Allow-Origin', '*')
         try:
             params = web.input(session_id='', page='1', page_size='20', agent_id='', until_seq='')
             session_id = params.session_id.strip()
@@ -1036,6 +1200,8 @@ class HistoryHandler:
                 artifacts = _artifacts_from_steps(msg.get("steps"), session_id, agent_id)
                 if artifacts:
                     msg["artifacts"] = artifacts
+            _link_board_tasks(result.get("messages") or [], store)
+            _add_task_displays(result.get("messages") or [])
             return json.dumps({"status": "success", **result}, ensure_ascii=False)
         except Exception as e:
             logger.error(f"[WebChannel] History API error: {e}")
@@ -1053,7 +1219,6 @@ class UserMessagesHandler:
     def GET(self):
         _require_auth()
         web.header('Content-Type', 'application/json; charset=utf-8')
-        web.header('Access-Control-Allow-Origin', '*')
         try:
             params = web.input(session_id='', agent_id='')
             session_id = params.session_id.strip()
@@ -1076,7 +1241,6 @@ class MessageDeleteHandler:
     def POST(self):
         _require_auth()
         web.header('Content-Type', 'application/json; charset=utf-8')
-        web.header('Access-Control-Allow-Origin', '*')
         try:
             data = json.loads(web.data())
             agent_id = _request_agent_id(data)

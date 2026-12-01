@@ -22,11 +22,13 @@ from common.utils import expand_path
 CORE_FILES = ("AGENT.md", "USER.md", "RULE.md", "MEMORY.md", "BOOTSTRAP.md")
 MAX_CORE_FILE_BYTES = 1024 * 1024
 
-# What a cloned Agent starts from: how it behaves, not what it knows.
+# What a cloned Agent starts from: how it behaves, not what it learned.
 # MEMORY.md is excluded because it is what the source Agent learned about its
 # user, and .env, the session database and the shared asset directories are
 # excluded because copying them would fork credentials, hand one Agent another's
 # conversations, and put the skill library into N places that then drift.
+# The skill selection and a private knowledge base are carried over by
+# ``create_agent`` instead.
 CLONED_FILES = ("AGENT.md", "USER.md", "RULE.md", "BOOTSTRAP.md")
 
 # The keys this service owns. Anything else in the settings it is handed
@@ -72,6 +74,35 @@ def _is_strictly_within(inner: Path, outer: Path) -> bool:
     except ValueError:
         return False
     return True
+
+
+# Conversation tables that carry an agent_id column.
+_AGENT_SCOPED_TABLES = ("messages", "runs", "artifacts", "sessions")
+
+
+def _forget_agent_conversations(agent_id: str):
+    """Erase a deleted Agent's rows from the shared conversation file.
+    
+    Conversations live in the default Agent's index.db, scoped by agent_id, so
+    they outlive the deleted workspace. Returns the number of rows removed and
+    raises if the sweep could not run, so the caller can report it.
+    """
+    if not agent_id:
+        return 0
+
+    from agent.memory.conversation_store import get_conversation_store
+
+    # Rows are matched by agent_id; the default Agent's handle is the shared file itself.
+    conn = get_conversation_store()._connect()
+    removed = 0
+    try:
+        with conn:
+            for table in _AGENT_SCOPED_TABLES:
+                cursor = conn.execute(f"DELETE FROM {table} WHERE agent_id = ?", (agent_id,))
+                removed += cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
+    finally:
+        conn.close()
+    return removed
 
 
 class AgentAdminService:
@@ -310,6 +341,24 @@ class AgentAdminService:
             if candidate.is_file():
                 shutil.copy2(candidate, destination / filename)
 
+    @staticmethod
+    def _clone_own_knowledge(source: Path, destination: Path) -> None:
+        """Copy a source Agent's private knowledge base into a new workspace.
+
+        Only a real ``knowledge/`` directory (not a symlink to the shared base)
+        is copied. The shared library must never be materialised into the clone.
+        """
+        src = source / "knowledge"
+        dst = destination / "knowledge"
+        if src.is_symlink() or not src.is_dir() or dst.exists():
+            return
+        try:
+            shutil.copytree(src, dst)
+        except OSError as e:
+            logger.warning(
+                f"[AgentAdmin] Could not clone knowledge from {src} to {dst}: {e}"
+            )
+
     def _reject_overlapping_workspace(
         self, workspace: Path, registry: AgentRegistry, sanctioned: Path
     ) -> None:
@@ -385,16 +434,34 @@ class AgentAdminService:
             destination = Path(workspace)
             self._reject_overlapping_workspace(destination, registry, sanctioned)
 
+            # A workspace pointing at an existing *file* would otherwise blow
+            # up below with a bare NotADirectoryError from iterdir() instead
+            # of the guided AgentAdminError the API layer maps for the console.
+            if destination.exists() and not destination.is_dir():
+                raise AgentAdminError("workspace must be a directory")
             if destination.exists() and any(destination.iterdir()):
                 raise AgentAdminError("workspace must be empty for a new agent")
 
             source: Optional[Path] = None
+            source_mode: Optional[str] = None
             if clone_from:
-                source = registry.get(clone_from).workspace_path
+                source_profile = registry.get(clone_from, require_enabled=False)
+                source = source_profile.workspace_path
                 if not source.is_dir():
                     raise AgentAdminError(
                         f"source workspace for '{clone_from}' does not exist"
                     )
+                # Whatever the caller leaves unset follows the source. Skills stay
+                # a selection over the shared library, never a forked skills/.
+                if skills is None and source_profile.skills is not None:
+                    skills = list(source_profile.skills)
+                if knowledge is None and source_profile.knowledge is not None:
+                    knowledge = list(source_profile.knowledge)
+                source_mode = self._knowledge_mode_of(
+                    source_profile, registry.default_agent_id
+                )
+                if knowledge_mode is None:
+                    knowledge_mode = source_mode
 
             created_destination = not destination.exists()
             try:
@@ -408,6 +475,9 @@ class AgentAdminService:
                 self._seed_user_profile(registry, destination, cloned=source is not None)
                 self._seed_name(workspace, name)
                 if knowledge_mode == "own":
+                    if source_mode == "own":
+                        self._clone_own_knowledge(source, destination)
+                    # Seeds the index when nothing was copied; leaves a copy alone.
                     self._make_own_knowledge(destination)
                 if skill_mode == "own":
                     self._make_own_skills(destination)
@@ -634,6 +704,15 @@ class AgentAdminService:
                 delete_avatar_files(agent_id)
             except Exception as e:
                 logger.warning(f"[AgentAdmin] avatar cleanup after delete failed: {e}")
+
+            # Conversations live in the default Agent's shared index.db, outside the
+            # deleted workspace, so a recreated Agent with the same id would inherit them.
+            try:
+                _forget_agent_conversations(agent_id)
+            except Exception as e:
+                logger.warning(
+                    f"[AgentAdmin] conversation cleanup after delete failed: {e}"
+                )
 
             return {"id": agent_id, "deleted": True}
 

@@ -1,10 +1,10 @@
 """The knowledge view's endpoints: /api/knowledge/*.
 
 The document tree, a document's contents, the relation graph, and importing
-new documents. Import is the only route here that takes a file upload, which
-is why the size-capped reader sits in this module.
+new documents.
 """
 
+import gzip
 import json
 
 import web
@@ -13,34 +13,26 @@ from channel.web.core._common import (
     _first_value,
     _get_workspace_root,
     _multipart_lists,
+    _read_uploaded_file_bytes_limited,
     _request_agent_id,
     _require_auth,
     _scoped_agent_id,
 )
 from common.log import logger
 
+# A large base lists to megabytes of JSON; compressing shrinks that roughly
+# tenfold for a remote console, and small bodies are not worth the CPU.
+_GZIP_MIN_BYTES = 64 * 1024
 
-def _read_uploaded_file_bytes_limited(file_obj, max_bytes: int) -> bytes:
-    """Read uploaded content and fail once it exceeds max_bytes."""
-    if isinstance(file_obj, bytes):
-        content = file_obj
-    elif isinstance(file_obj, str):
-        content = file_obj.encode("utf-8")
-    elif hasattr(file_obj, "file") and hasattr(file_obj.file, "read"):
-        content = file_obj.file.read(max_bytes + 1)
-    elif hasattr(file_obj, "read"):
-        content = file_obj.read(max_bytes + 1)
-    elif hasattr(file_obj, "value"):
-        content = file_obj.value
-    else:
-        raise ValueError("Unable to read uploaded file content")
-    if isinstance(content, str):
-        content = content.encode("utf-8")
-    if not isinstance(content, bytes):
-        raise TypeError(f"Unsupported uploaded content type: {type(content).__name__}")
-    if len(content) > max_bytes:
-        raise ValueError("file too large")
-    return content
+
+def _json_body(payload):
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    env = getattr(web.ctx, "env", None) or {}
+    if len(body) >= _GZIP_MIN_BYTES and "gzip" in env.get("HTTP_ACCEPT_ENCODING", ""):
+        web.header('Content-Encoding', 'gzip')
+        web.header('Vary', 'Accept-Encoding')
+        return gzip.compress(body, compresslevel=1)
+    return body
 
 
 class KnowledgeListHandler:
@@ -53,8 +45,7 @@ class KnowledgeListHandler:
             svc = KnowledgeService(
                 _get_workspace_root(agent_id=_request_agent_id(params))
             )
-            result = svc.list_tree()
-            return json.dumps({"status": "success", **result}, ensure_ascii=False)
+            return _json_body({"status": "success", **svc.list_tree()})
         except Exception as e:
             logger.error(f"[WebChannel] Knowledge list error: {e}")
             return json.dumps({"status": "error", "message": str(e)})
@@ -95,7 +86,7 @@ class KnowledgeGraphHandler:
             svc = KnowledgeService(
                 _get_workspace_root(agent_id=_request_agent_id(params))
             )
-            return json.dumps(svc.build_graph(), ensure_ascii=False)
+            return _json_body(svc.build_graph())
         except Exception as e:
             logger.error(f"[WebChannel] Knowledge graph error: {e}")
             return json.dumps({"nodes": [], "links": []})
@@ -110,8 +101,12 @@ class KnowledgeActionHandler:
             action = body.get("action", "")
             payload = body.get("payload") or {}
             from agent.knowledge.service import KnowledgeService
+            # Answer once the files are written; the reindex - a full scan,
+            # possibly an embedding call, possibly a wait on the index the
+            # Agent is using - runs behind the response.
             result = KnowledgeService(
-                _get_workspace_root(agent_id=_request_agent_id(body))
+                _get_workspace_root(agent_id=_request_agent_id(body)),
+                reindex_in_background=True,
             ).dispatch(action, payload)
             return json.dumps({
                 "status": "success" if result["code"] < 300 else "error",
@@ -172,7 +167,8 @@ class KnowledgeImportHandler:
                 })
 
             result = KnowledgeService(
-                _get_workspace_root(agent_id=agent_id)
+                _get_workspace_root(agent_id=agent_id),
+                reindex_in_background=True,
             ).dispatch("import_documents", {
                 "target_category": target_category,
                 "conflict_strategy": conflict_strategy,

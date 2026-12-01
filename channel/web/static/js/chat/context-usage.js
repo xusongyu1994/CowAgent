@@ -78,6 +78,7 @@ function _ctxRenderCard(usage) {
         '<div class="ctx-usage-head">' +
         '<span class="ctx-usage-title">' + t('ctx_usage_title') + '</span>' +
         (usage.estimated ? '<span class="ctx-usage-est">' + t('ctx_estimated') + '</span>' : '') +
+        (usage.restored ? '<span class="ctx-usage-est">' + t('ctx_restored') + '</span>' : '') +
         '</div>' +
         '<div class="ctx-usage-donut-wrap">' + _ctxDonutSvg(slices) +
         '<span class="ctx-usage-pct">' + percent + '%</span></div>' +
@@ -281,7 +282,11 @@ function installContextUsagePopover() {
         if (e.key === 'Escape' && _ctxPinned && !_ctxCompacting) _ctxHideCard();
     });
 
-    window.addEventListener('scroll', () => { if (!_ctxPinned) _ctxUsageEl.classList.remove('show'); }, true);
+    // Fires for every scroll anywhere on the page: only touch the class when the
+    // card is actually open, so idle scrolling doesn't wake the Tailwind runtime.
+    window.addEventListener('scroll', () => {
+        if (!_ctxPinned && _ctxUsageEl.classList.contains('show')) _ctxUsageEl.classList.remove('show');
+    }, true);
     window.addEventListener('resize', () => { if (_ctxUsageEl.classList.contains('show')) position(); });
 
     // Prime the mini pie once on load so the button reflects state immediately.

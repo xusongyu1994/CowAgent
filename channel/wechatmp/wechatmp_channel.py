@@ -173,11 +173,14 @@ class WechatMPChannel(ChatChannel):
                 logger.info("[wechatmp] text cached, receiver {}\n{}".format(receiver, reply_text))
                 self.cache_dict[receiver].append(("text", reply_text))
             elif reply.type == ReplyType.VOICE:
+                owned = []
                 try:
                     voice_file_path = reply.content
+                    owned.append(voice_file_path)
                     duration, files = split_audio(voice_file_path, 60 * 1000)
                     if len(files) > 1:
                         logger.info("[wechatmp] voice too long {}s > 60s , split into {} parts".format(duration / 1000.0, len(files)))
+                    owned += files
 
                     for path in files:
                         # support: <2M, <60s, mp3/wma/wav/amr
@@ -198,6 +201,12 @@ class WechatMPChannel(ChatChannel):
                     logger.error("[wechatmp] voice conversion failed: {}".format(e))
                     logger.error("[wechatmp] please install pydub: pip install pydub")
                     return
+                finally:
+                    for path in owned:
+                        try:
+                            os.remove(path)
+                        except OSError:
+                            pass
 
             elif reply.type == ReplyType.IMAGE_URL:  # 从网络下载图片
                 img_url = reply.content
@@ -279,14 +288,36 @@ class WechatMPChannel(ChatChannel):
                 texts = split_string_by_utf8_length(reply_text, MAX_UTF8_LEN)
                 if len(texts) > 1:
                     logger.info("[wechatmp] text too long, split into {} parts".format(len(texts)))
+                rejected = 0
+                reason = ""
                 for i, text in enumerate(texts):
-                    self.client.message.send_text(receiver, text)
+                    try:
+                        self.client.message.send_text(receiver, text)
+                    except Exception as e:
+                        rejected += 1
+                        reason = str(e)
+                        logger.error(
+                            "[wechatmp] Failed to send text part {}/{}: {}".format(
+                                i + 1, len(texts), e))
                     if i != len(texts) - 1:
                         time.sleep(0.5)  # 休眠0.5秒，防止发送过快乱序
                 logger.info("[wechatmp] Do send text to {}: {}".format(receiver, reply_text))
+                if rejected:
+                    # A partial delivery is only logged: `ChatChannel._send`
+                    # retries a raising `send()` from the first part, which
+                    # would repeat every part that already went out. Only a
+                    # total failure is worth that retry. (Same rule as
+                    # `weixin_channel._send_text`.)
+                    summary = ("[wechatmp] {}/{} text part(s) rejected for {}: {}"
+                               .format(rejected, len(texts), receiver, reason))
+                    if rejected == len(texts):
+                        raise RuntimeError(summary)
+                    logger.error(summary)
             elif reply.type == ReplyType.VOICE:
+                owned = []
                 try:
                     file_path = reply.content
+                    owned.append(file_path)
                     file_name = os.path.basename(file_path)
                     file_type = os.path.splitext(file_name)[1]
                     if file_type == ".mp3":
@@ -295,6 +326,7 @@ class WechatMPChannel(ChatChannel):
                         file_type = "audio/amr"
                     else:
                         mp3_file = os.path.splitext(file_path)[0] + ".mp3"
+                        owned.append(mp3_file)
                         any_to_mp3(file_path, mp3_file)
                         file_path = mp3_file
                         file_name = os.path.basename(file_path)
@@ -304,12 +336,13 @@ class WechatMPChannel(ChatChannel):
                     duration, files = split_audio(file_path, 60 * 1000)
                     if len(files) > 1:
                         logger.info("[wechatmp] voice too long {}s > 60s , split into {} parts".format(duration / 1000.0, len(files)))
+                    owned += files
                     for path in files:
                         # support: <2M, <60s, AMR\MP3
-                        response = self.client.media.upload("voice", (os.path.basename(path), open(path, "rb"), file_type))
+                        with open(path, "rb") as f:
+                            response = self.client.media.upload("voice", (os.path.basename(path), f, file_type))
                         logger.debug("[wechatcom] upload voice response: {}".format(response))
                         media_ids.append(response["media_id"])
-                        os.remove(path)
                 except ImportError as e:
                     logger.error("[wechatmp] voice conversion failed: {}".format(e))
                     logger.error("[wechatmp] please install pydub: pip install pydub")
@@ -317,11 +350,12 @@ class WechatMPChannel(ChatChannel):
                 except WeChatClientException as e:
                     logger.error("[wechatmp] upload voice failed: {}".format(e))
                     return
-
-                try:
-                    os.remove(file_path)
-                except Exception:
-                    pass
+                finally:
+                    for path in owned:
+                        try:
+                            os.remove(path)
+                        except OSError:
+                            pass
 
                 for media_id in media_ids:
                     self.client.message.send_voice(receiver, media_id)
@@ -404,10 +438,15 @@ class WechatMPChannel(ChatChannel):
         from_user = getattr(msg, "from_user_id", None)
         return from_user or session_id
 
-    def _success_callback(self, session_id, context, **kwargs):  # 线程异常结束时的回调函数
-        logger.debug("[wechatmp] Success to generate reply, msgId={}".format(context["msg"].msg_id))
+    def _release_passive_claim(self, context, session_id):
+        # Called when produce answers without queueing, so no done-callback will
+        # release the claim and passive_reply would ignore the user forever.
         if self.passive_reply:
             self.running.discard(self._passive_reply_key(session_id, context))
+
+    def _success_callback(self, session_id, context, **kwargs):  # 线程异常结束时的回调函数
+        logger.debug("[wechatmp] Success to generate reply, msgId={}".format(context["msg"].msg_id))
+        self._release_passive_claim(context, session_id)
 
     def _discard_cached_reply(self, key):
         """Drop one user's cached reply and delete any media it uploaded."""

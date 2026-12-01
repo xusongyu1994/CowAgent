@@ -7,6 +7,7 @@ __pycache__/
 venv*
 *.pyc
 python
+!agent/tools/python/
 config.json
 QR.png
 nohup.out
@@ -42,7 +43,7 @@ ref/
 **/.dev.vars
 .cursor/
 local/
-node_modules/
+node_modules
 
 # cow cli
 dist/
@@ -58,6 +59,7 @@ desktop/build/*
 !desktop/build/cowagent-backend.spec
 !desktop/build/requirements-desktop.txt
 !desktop/build/build-backend.sh
+!desktop/build/stamp-backend-version.sh
 !desktop/build/build-feishu-vendor.py
 !desktop/build/entitlements.mac.plist
 !desktop/build/installer.nsh

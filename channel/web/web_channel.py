@@ -27,11 +27,26 @@ from channel.web.api.channels import (  # noqa: F401
 from channel.web.api.chat import (  # noqa: F401
     CancelHandler, MessageHandler, PollHandler, StreamHandler,
 )
-from channel.web.api.config import ConfigHandler  # noqa: F401
+from channel.web.api.config import ConfigHandler, ExternalApiHandler  # noqa: F401
+from channel.web.api.bash_settings import BashSettingsHandler  # noqa: F401
+from channel.web.api.devices import (  # noqa: F401
+    AuthPairHandler, DeviceHandler, DeviceSelfHandler, DevicesHandler, DevicesRevokeOthersHandler,
+    PairingHandler, PairingStatusHandler, WellKnownHandler,
+)
 from channel.web.api.files import (  # noqa: F401
     FileRevealHandler, FileServeHandler, PreviewHandler, UploadHandler, UploadsHandler,
     VoiceAsrHandler, VoiceTtsHandler,
 )
+from channel.web.api.guest import (  # noqa: F401
+    GUEST_URLS, GuestCancelHandler, GuestClearHandler, GuestConversationHandler,
+    GuestConversationsHandler, GuestFileHandler, GuestHistoryHandler,
+    GuestInfoHandler, GuestLogoHandler, GuestMessageHandler, GuestPageHandler,
+    GuestSessionHandler, GuestShareActionHandler, GuestShareHandler,
+    GuestShareLogoHandler, GuestShareLogHandler,
+    GuestShareLogsHandler, GuestSharesHandler, GuestStreamHandler,
+    GuestUploadHandler, GuestVoiceHandler,
+)
+from channel.web.api.integrations import IntegrationsHandler  # noqa: F401
 from channel.web.api.knowledge import (  # noqa: F401
     KnowledgeActionHandler, KnowledgeGraphHandler, KnowledgeImportHandler,
     KnowledgeListHandler, KnowledgeReadHandler,
@@ -43,16 +58,17 @@ from channel.web.api.memory import (  # noqa: F401
 from channel.web.api.menu import MenuHandler  # noqa: F401
 from channel.web.api.models import ModelsHandler  # noqa: F401
 from channel.web.api.openai_compat import (  # noqa: F401
-    OpenAIChatCompletionsHandler,
+    OpenAIChatCompletionsHandler, OpenAIModelsHandler,
 )
 from channel.web.api.pages import (  # noqa: F401
-    AssetsHandler, ChatHandler, HealthHandler, RootHandler,
+    AssetsHandler, ChatHandler, HealthHandler, InstanceWorkerHandler, RootHandler,
 )
+from channel.web.api.phone import PHONE_URLS, PhoneAnswerHandler, PhonePollHandler  # noqa: F401
 from channel.web.api.scheduler import (  # noqa: F401
-    SchedulerCreateHandler, SchedulerDeleteHandler, SchedulerHandler,
+    SchedulerCalendarHandler, SchedulerCreateHandler, SchedulerDeleteHandler, SchedulerHandler,
     SchedulerInstancesHandler, SchedulerRecipientsHandler,
     SchedulerRunDeleteHandler, SchedulerRunDetailHandler, SchedulerRunHandler,
-    SchedulerRunsHandler, SchedulerToggleHandler, SchedulerUpdateHandler,
+    SchedulerRunsHandler, SchedulerToggleHandler, SchedulerUpcomingHandler, SchedulerUpdateHandler,
 )
 from channel.web.api.sessions import (  # noqa: F401
     HistoryHandler, MessageDeleteHandler, PromptOptimizeHandler,
@@ -62,8 +78,16 @@ from channel.web.api.sessions import (  # noqa: F401
 )
 from channel.web.api.skills import (  # noqa: F401
     McpServerTestHandler, McpServersHandler,
-    SkillContentHandler, SkillsHandler, SkillUploadHandler, ToolsHandler,
+    SkillContentHandler, SkillCreateHandler, SkillFilesHandler,
+    SkillsHandler, SkillUploadHandler, ToolsHandler,
     _install_skill_for_agent,
+)
+from channel.web.api.tasks import (  # noqa: F401
+    ApprovalDecideHandler, ApprovalsHandler, TaskActionHandler, TaskDetailHandler, TaskInboxHandler,
+    TaskPageHandler, TaskSettingsHandler, TaskSummaryHandler, TaskTargetsHandler, TasksHandler,
+)
+from channel.web.api.themes import (  # noqa: F401
+    ThemeAssetHandler, ThemeImportHandler, ThemesHandler,
 )
 from channel.web.api.update import (  # noqa: F401
     UpdateCheckHandler, UpdateStartHandler, UpdateStatusHandler, VersionHandler,
@@ -125,13 +149,28 @@ URLS = (
     '/chat', 'RootHandler',
     '/analysis', 'AnalysisPageHandler',
     '/api/health', 'HealthHandler',
+    # Guest share visitor pages (/share/<token>) and the owner's share API.
+    *GUEST_URLS,
+    '/api/integrations', 'IntegrationsHandler',
+    '/api/tools/bash/settings', 'BashSettingsHandler',
     '/auth/login', 'AuthLoginHandler',
     '/auth/check', 'AuthCheckHandler',
     '/auth/logout', 'AuthLogoutHandler',
+    # 本地定制：企微 OAuth 免密入口
     '/auth/wecom/start', 'WecomOAuthStartHandler',
     '/auth/wecom/callback', 'WecomOAuthCallbackHandler',
     '/auth/wecom/check', 'WecomAuthCheckHandler',
     '/auth/wecom/logout', 'WecomAuthLogoutHandler',
+    # 上游新增：设备配对 / PWA / 实例 service worker
+    '/auth/pair', 'AuthPairHandler',
+    '/.well-known/cowagent', 'WellKnownHandler',
+    '/api/pairing', 'PairingHandler',
+    '/api/pairing/(p_[0-9a-f]+)', 'PairingStatusHandler',
+    '/api/devices', 'DevicesHandler',
+    '/api/device', 'DeviceSelfHandler',
+    '/api/devices/revoke_others', 'DevicesRevokeOthersHandler',
+    '/api/devices/(d_[0-9a-f]+)', 'DeviceHandler',
+    '/instance-sw.js', 'InstanceWorkerHandler',
     '/message', 'MessageHandler',
     '/upload', 'UploadHandler',
     '/uploads/(.*)', 'UploadsHandler',
@@ -148,6 +187,9 @@ URLS = (
     '/api/artifacts/pin', 'ArtifactPinHandler',
     '/api/artifacts/rename', 'ArtifactRenameHandler',
     '/api/menu', 'MenuHandler',
+    '/api/themes', 'ThemesHandler',
+    '/api/themes/asset', 'ThemeAssetHandler',
+    '/api/themes/import', 'ThemeImportHandler',
     '/api/artifacts/delete', 'ArtifactDeleteHandler',
     '/api/artifacts', 'ArtifactsHandler',
     '/api/projects', 'ProjectsHandler',
@@ -162,16 +204,21 @@ URLS = (
     '/stream', 'StreamHandler',
     '/cancel', 'CancelHandler',
     '/v1/chat/completions', 'OpenAIChatCompletionsHandler',
+    '/v1/models', 'OpenAIModelsHandler',
     '/config', 'ConfigHandler',
+    '/api/external_api', 'ExternalApiHandler',
     '/api/models', 'ModelsHandler',
     '/api/channels', 'ChannelsHandler',
     '/api/weixin/qrlogin', 'WeixinQrHandler',
     '/api/feishu/register', 'FeishuRegisterHandler',
     '/api/tools', 'ToolsHandler',
+    *PHONE_URLS,
     '/api/mcp/servers', 'McpServersHandler',
     '/api/mcp/servers/test', 'McpServerTestHandler',
     '/api/skills', 'SkillsHandler',
     '/api/skills/content', 'SkillContentHandler',
+    '/api/skills/files', 'SkillFilesHandler',
+    '/api/skills/create', 'SkillCreateHandler',
     '/api/skills/upload', 'SkillUploadHandler',
     '/api/memory', 'MemoryHandler',
     '/api/memory/content', 'MemoryContentHandler',
@@ -184,6 +231,8 @@ URLS = (
     '/api/scheduler/runs/detail', 'SchedulerRunDetailHandler',
     '/api/scheduler/runs/delete', 'SchedulerRunDeleteHandler',
     '/api/scheduler/runs', 'SchedulerRunsHandler',
+    '/api/scheduler/upcoming', 'SchedulerUpcomingHandler',
+    '/api/scheduler/calendar', 'SchedulerCalendarHandler',
     '/api/scheduler/run', 'SchedulerRunHandler',
     '/api/scheduler/toggle', 'SchedulerToggleHandler',
     '/api/scheduler/update', 'SchedulerUpdateHandler',
@@ -191,6 +240,15 @@ URLS = (
     '/api/scheduler/create', 'SchedulerCreateHandler',
     '/api/scheduler/recipients', 'SchedulerRecipientsHandler',
     '/api/scheduler/instances', 'SchedulerInstancesHandler',
+    '/api/tasks', 'TasksHandler',
+    '/api/tasks/settings', 'TaskSettingsHandler',
+    '/api/tasks/summary', 'TaskSummaryHandler',
+    '/api/tasks/inbox', 'TaskInboxHandler',
+    '/api/tasks/targets', 'TaskTargetsHandler',
+    '/api/tasks/(\\d+)', 'TaskDetailHandler',
+    '/api/tasks/(\\d+)/(cancel|retry|delete|reply|update|read)', 'TaskActionHandler',
+    '/api/approvals', 'ApprovalsHandler',
+    '/api/approvals/(\\d+)/decide', 'ApprovalDecideHandler',
     '/api/agents', 'AgentsHandler',
     '/api/agents/([^/]+)/avatar', 'AgentAvatarHandler',
     '/api/agents/([^/]+)/files/([^/]+)', 'AgentCoreFileHandler',
@@ -292,6 +350,8 @@ URLS = (
     '(?:/[a-z]+)?/?', 'ChatHandler',
     # A page the user put in the menu: /m/<item id>.
     '/m/[A-Za-z0-9_-]{1,40}/?', 'ChatHandler',
+    # One background task: /task/<task id>.
+    '/task/[0-9]{1,12}/?', 'TaskPageHandler',
 )
 
 

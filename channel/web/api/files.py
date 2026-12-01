@@ -17,6 +17,7 @@ import random
 import re
 import subprocess
 import sys
+from email.utils import formatdate, parsedate_to_datetime
 
 import web
 
@@ -28,6 +29,7 @@ from channel.web.core._common import (
     _can_reveal_in_file_manager,
     _is_path_allowed,
     _get_preview_secret,
+    _get_query_token,
     _get_upload_dir,
     _is_within_directory,
     _raw_web_input,
@@ -37,7 +39,135 @@ from channel.web.core._common import (
 )
 from channel.web.core.channel import WebChannel
 from common.log import logger
+from common.moved_paths import rebase_moved_path
 from common.utils import constant_time_equals
+
+
+_RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
+
+# Types a browser runs scripts in when the file is opened directly. Agents
+# write files from untrusted input, and such a page would otherwise run as the
+# console's origin.
+_ACTIVE_TYPES = {"text/html", "application/xhtml+xml", "image/svg+xml", "text/xml", "application/xml"}
+_PAGE_SANDBOX = "sandbox allow-scripts allow-popups allow-forms allow-modals"
+
+
+def _sandbox_active_content(content_type: str) -> None:
+    """Give script-capable files an opaque origin; non-HTML ones get no scripts at all.
+
+    A `?token=` stays readable from `location` even inside the sandbox, so a
+    page opened with one gets no scripts either.
+    """
+    ct = content_type.split(";")[0].strip().lower()
+    if ct not in _ACTIVE_TYPES and not ct.endswith("+xml"):
+        return
+    scripts = ct == "text/html" and not _get_query_token()
+    web.header('X-Content-Type-Options', 'nosniff')
+    web.header('Content-Security-Policy', _PAGE_SANDBOX if scripts else "sandbox")
+
+
+def _file_body(path: str) -> bytes:
+    """The file, or the one byte range the request asks for.
+
+    Media players seek, and on phones even start some MP4s, with Range
+    requests; without 206 answers a video can only be played straight
+    through. Multi-range requests are rare enough to get the whole file.
+
+    Conditional requests are what make an interrupted download resumable: a
+    client only splices the tail onto the bytes it already holds when the file
+    is provably the one they came from. That identity is a strong ETag derived
+    from the file alone - a value that varied per request, or carried the query
+    token, would make every client discard its partial copy.
+    """
+    stat = os.stat(path)
+    size = stat.st_size
+    etag = f'"{size:x}-{stat.st_mtime_ns:x}"'
+    env = web.ctx.get('env') or {}
+    web.header('Accept-Ranges', 'bytes')
+    web.header('ETag', etag)
+    web.header('Last-Modified', formatdate(stat.st_mtime, usegmt=True))
+
+    # The client already holds this exact file: answer without the body.
+    if _not_modified(env, etag, stat.st_mtime):
+        web.ctx.status = '304 Not Modified'
+        return b''
+
+    m = _RANGE_RE.match((env.get('HTTP_RANGE') or '').strip())
+    # A range only makes sense while the bytes the client holds are still this
+    # file's. Otherwise the whole file is the answer, which clients read as a
+    # signal to start over instead of splicing two versions together.
+    if m and not _if_range_matches(env, etag, stat.st_mtime):
+        m = None
+    if not m or not (m.group(1) or m.group(2)):
+        with open(path, 'rb') as f:
+            return f.read()
+    first, last = m.groups()
+    if first:
+        start = int(first)
+        end = min(int(last), size - 1) if last else size - 1
+    else:
+        start, end = max(size - int(last), 0), size - 1
+    if start >= size or start > end:
+        web.ctx.status = '416 Range Not Satisfiable'
+        web.header('Content-Range', f'bytes */{size}')
+        return b''
+    web.ctx.status = '206 Partial Content'
+    web.header('Content-Range', f'bytes {start}-{end}/{size}')
+    web.header('Content-Length', str(end - start + 1))
+    with open(path, 'rb') as f:
+        f.seek(start)
+        return f.read(end - start + 1)
+
+
+def _not_modified(env: dict, etag: str, mtime: float) -> bool:
+    """Whether the client's copy is still current, by ETag or by date.
+
+    ``If-None-Match`` wins when both are present, as RFC 7232 requires: a date
+    only resolves to the second, while an ETag identifies the bytes.
+    """
+    if_none_match = (env.get('HTTP_IF_NONE_MATCH') or '').strip()
+    if if_none_match:
+        if if_none_match == '*':
+            return True
+        # A list of tags, each optionally weak; the comparison ignores the weak
+        # prefix, not the tag it precedes. Written out because the project still
+        # runs on Python 3.7, where str.removeprefix does not exist.
+        for tag in if_none_match.split(','):
+            tag = tag.strip()
+            if tag == etag or (tag.startswith('W/') and tag[2:] == etag):
+                return True
+        return False
+    if_modified_since = (env.get('HTTP_IF_MODIFIED_SINCE') or '').strip()
+    if if_modified_since:
+        return _not_newer_than(mtime, if_modified_since)
+    return False
+
+
+def _if_range_matches(env: dict, etag: str, mtime: float) -> bool:
+    """Whether a resumed range may be answered, judged by ``If-Range``.
+
+    Without the header no resumption is being attempted, so the range stands on
+    its own. With it, only the same version qualifies: an ETag has to match
+    exactly (weak tags never do), and a date means the file is not newer.
+    """
+    if_range = (env.get('HTTP_IF_RANGE') or '').strip()
+    if not if_range:
+        return True
+    if if_range.startswith(('"', 'W/')):
+        return if_range == etag
+    return _not_newer_than(mtime, if_range)
+
+
+def _not_newer_than(mtime: float, http_date: str) -> bool:
+    """A resource is unchanged when it was last modified no later than the date given.
+
+    ``Last-Modified`` carries whole seconds, so the comparison is at that
+    resolution; a sub-second mtime is truncated rather than rounded up.
+    """
+    try:
+        return int(mtime) <= int(parsedate_to_datetime(http_date).timestamp())
+    except (TypeError, ValueError, OverflowError, OSError):
+        return False
 
 
 def _decode_dir_token(token: str) -> str:
@@ -130,6 +260,7 @@ class VoiceTtsHandler:
             data = json.loads(web.data() or b"{}")
             text = (data.get("text") or "").strip()
             session_id = (data.get("session_id") or "").strip()
+            message_seq = data.get("message_seq")
             agent_id = data.get("agent_id")
             if not text:
                 return json.dumps({"status": "error", "message": "empty text"})
@@ -137,6 +268,21 @@ class VoiceTtsHandler:
             channel = WebChannel()
             if not channel._tts_provider_ready():
                 return json.dumps({"status": "error", "message": "tts not configured"})
+
+            target_store = None
+            target_snapshot = None
+            # Capture identity before synthesis: seq can be reused after a
+            # deletion, and a message can change while audio is generated.
+            if (session_id and isinstance(message_seq, int)
+                    and not isinstance(message_seq, bool) and message_seq >= 0):
+                try:
+                    from agent.memory import get_conversation_store
+                    from agent.registry import get_agent_registry
+                    profile = get_agent_registry().get(agent_id)
+                    target_store = get_conversation_store(profile.workspace)
+                    target_snapshot = target_store.get_assistant_message_snapshot(session_id, message_seq)
+                except Exception as e:
+                    logger.debug(f"[VoiceTtsHandler] snapshot skipped: {e}")
 
             from bridge.bridge import Bridge
             reply = Bridge().fetch_text_to_voice(text)
@@ -148,13 +294,12 @@ class VoiceTtsHandler:
             if not url:
                 return json.dumps({"status": "error", "message": "publish failed"})
 
-            if session_id:
+            # Ambiguous old clients and changed/deleted targets still receive
+            # playback, without putting old audio onto another message.
+            if target_store is not None and target_snapshot is not None:
                 try:
-                    from agent.memory import get_conversation_store
-                    from agent.registry import get_agent_registry
-                    profile = get_agent_registry().get(agent_id)
-                    get_conversation_store(profile.workspace).attach_extras_to_last_assistant(
-                        session_id, {"audio": {"url": url, "kind": "tts"}},
+                    target_store.attach_extras_to_assistant(
+                        session_id, message_seq, {"audio": {"url": url, "kind": "tts"}}, target_snapshot,
                     )
                 except Exception as e:
                     logger.debug(f"[VoiceTtsHandler] persist skipped: {e}")
@@ -179,8 +324,8 @@ class UploadsHandler:
             content_type = mimetypes.guess_type(full_path)[0] or "application/octet-stream"
             web.header('Content-Type', content_type)
             web.header('Cache-Control', 'public, max-age=86400')
-            with open(full_path, 'rb') as f:
-                return f.read()
+            _sandbox_active_content(content_type)
+            return _file_body(full_path)
         except web.HTTPError:
             raise
         except Exception as e:
@@ -200,7 +345,7 @@ class FileServeHandler:
             # so this endpoint can't be abused to read arbitrary files (e.g. /etc/passwd, ~/.ssh).
             # Defaults to the user home dir plus the agent workspace; set web_file_serve_root="/"
             # to allow the whole filesystem.
-            file_path = os.path.realpath(file_path)
+            file_path = os.path.realpath(rebase_moved_path(file_path))
             if not _is_path_allowed(file_path):
                 raise web.notfound()
             if not os.path.isfile(file_path):
@@ -210,9 +355,12 @@ class FileServeHandler:
             from urllib.parse import quote
             web.header('Content-Type', content_type)
             web.header('Content-Disposition', f"inline; filename*=UTF-8''{quote(file_name)}")
-            web.header('Cache-Control', 'public, max-age=3600')
-            with open(file_path, 'rb') as f:
-                return f.read()
+            # Workspace outputs can be regenerated at the same path, including
+            # twice within an artifact URL's timestamp second. Revalidate the
+            # current bytes instead of hiding an update behind an hour of cache.
+            web.header('Cache-Control', 'no-cache')
+            _sandbox_active_content(content_type)
+            return _file_body(file_path)
         except web.HTTPError:
             raise
         except Exception as e:
@@ -311,13 +459,33 @@ var keep=o&&o.preventScroll;focus.call(this,Object.assign({},o,{preventScroll:tr
 if(!keep&&this.isConnected)this.scrollIntoView({block:'nearest'});};
 })();</script>"""
 
+# The sandbox gives the page an opaque origin, where reading localStorage,
+# sessionStorage or document.cookie throws. Pages commonly read a saved theme
+# first thing, and the exception stops the rest of their script, leaving content
+# that fades in on load invisible. In-memory stand-ins keep such pages working;
+# nothing persists, and the console's own storage stays out of reach.
+_PREVIEW_STORAGE_SHIM_JS = """<script>(function(){
+function mem(){var d={};return Object.create(Storage.prototype,{
+getItem:{value:function(k){k=String(k);return Object.prototype.hasOwnProperty.call(d,k)?d[k]:null;}},
+setItem:{value:function(k,v){d[String(k)]=String(v);}},
+removeItem:{value:function(k){delete d[String(k)];}},
+clear:{value:function(){d={};}},
+key:{value:function(i){var k=Object.keys(d);return i<k.length?k[i]:null;}},
+length:{get:function(){return Object.keys(d).length;}}});}
+['localStorage','sessionStorage'].forEach(function(n){
+try{window[n];}catch(e){try{Object.defineProperty(window,n,{value:mem(),configurable:true});}catch(e2){}}});
+try{document.cookie;}catch(e){var jar={};try{Object.defineProperty(document,'cookie',{configurable:true,
+get:function(){return Object.keys(jar).map(function(k){return k+'='+jar[k];}).join('; ');},
+set:function(v){var p=String(v).split(';')[0],i=p.indexOf('=');if(i>0)jar[p.slice(0,i).trim()]=p.slice(i+1).trim();}});}catch(e2){}}
+})();</script>"""
+
 _HEAD_OPEN_RE = re.compile(rb"<head\b[^>]*>", re.IGNORECASE)
 _HTML_OPEN_RE = re.compile(rb"<html\b[^>]*>", re.IGNORECASE)
 
 
 def _inject_preview_chrome(raw: bytes) -> bytes:
-    """Insert the scrollbar stylesheet and the scroll guard into a previewed HTML document."""
-    chrome = (_PREVIEW_SCROLLBAR_CSS + _PREVIEW_SCROLL_GUARD_JS).encode("utf-8")
+    """Insert the storage shim, the scrollbar stylesheet and the scroll guard into a previewed HTML document."""
+    chrome = (_PREVIEW_STORAGE_SHIM_JS + _PREVIEW_SCROLLBAR_CSS + _PREVIEW_SCROLL_GUARD_JS).encode("utf-8")
     for pattern in (_HEAD_OPEN_RE, _HTML_OPEN_RE):
         m = pattern.search(raw)
         if m:
@@ -345,7 +513,7 @@ class PreviewHandler:
             rel_path = unquote(rel_path)
 
             try:
-                base_dir = _decode_dir_token(token)
+                base_dir = rebase_moved_path(_decode_dir_token(token))
             except ValueError:
                 raise web.notfound()
 
@@ -372,13 +540,11 @@ class PreviewHandler:
                 # file:// (or the Vite dev server), so 'self' would block its
                 # preview iframe outright. The sandbox is what carries the
                 # security guarantee; framing alone reveals nothing extra.
-                web.header(
-                    'Content-Security-Policy',
-                    "sandbox allow-scripts allow-popups allow-forms allow-modals",
-                )
-            with open(full_path, 'rb') as f:
-                data = f.read()
-            return _inject_preview_chrome(data) if is_html else data
+                web.header('Content-Security-Policy', _PAGE_SANDBOX)
+                with open(full_path, 'rb') as f:
+                    return _inject_preview_chrome(f.read())
+            _sandbox_active_content(content_type)
+            return _file_body(full_path)
         except web.HTTPError:
             raise
         except Exception as e:

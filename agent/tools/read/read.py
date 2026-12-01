@@ -4,7 +4,9 @@ Supports text files, images (jpg, png, gif, webp), and PDF files
 """
 
 import os
+import shlex
 import stat
+import sys
 from typing import Dict, Any, Optional
 from pathlib import Path
 
@@ -15,6 +17,12 @@ from agent.tools.utils.truncate import truncate_head, format_size, DEFAULT_MAX_L
 from common.utils import expand_path
 
 EMPTY_FILE_NOTICE = "[File exists but is empty]"
+
+_IS_WIN = sys.platform == "win32"
+
+# PowerShell ends a single-quoted string at any of these, not only at the
+# ASCII apostrophe, and a doubled one stands for itself.
+_PS_SINGLE_QUOTES = "'\u2018\u2019\u201a\u201b"
 
 
 def split_lines(content: str) -> list:
@@ -75,6 +83,31 @@ def number_lines(text: str, start_line: int) -> str:
     """
     return '\n'.join(
         f"{start_line + i}|{line}" for i, line in enumerate(text.split('\n'))
+    )
+
+
+def _long_line_command(path: str, line_number: int) -> str:
+    """A bash tool command that prints up to DEFAULT_MAX_BYTES bytes of one line.
+
+    On Windows the bash tool runs cmd.exe, which has no tail or head, so the
+    line is read with PowerShell there. It writes raw bytes, so the console
+    code page does not matter, and it stops before a character the limit would
+    cut, so the output is valid UTF-8 and stays within the bash tool's limit.
+    """
+    if not _IS_WIN:
+        return f"tail -n +{line_number} -- {shlex.quote(path)} | head -c {DEFAULT_MAX_BYTES}"
+    literal = "'" + "".join(c * 2 if c in _PS_SINGLE_QUOTES else c for c in path) + "'"
+    if "%" in path:
+        # cmd.exe expands %NAME% even inside double quotes, so never hand it a %.
+        literal = "(" + literal.replace("%", "'+[char]37+'") + ")"
+    return (
+        'powershell -NoProfile -Command "'
+        f"$bytes = [Text.Encoding]::UTF8.GetBytes([string](Get-Content -LiteralPath {literal} -Encoding UTF8"
+        f" | Select-Object -Skip {line_number - 1} -First 1)); "
+        f"$end = [Math]::Min($bytes.Length, {DEFAULT_MAX_BYTES}); "
+        # Step back over UTF-8 continuation bytes so no character is cut.
+        "while ($end -lt $bytes.Length -and ($bytes[$end] -band 0xC0) -eq 0x80) { $end-- }; "
+        '[Console]::OpenStandardOutput().Write($bytes, 0, $end)"'
     )
 
 
@@ -303,6 +336,13 @@ class Read(BaseTool):
         end_line = total_lines
         user_limited = False
         if limit is not None:
+            # limit=0 used to return an empty page with a "continue" hint that
+            # pointed back at the same line; a negative one sliced from the end.
+            if limit <= 0:
+                return None, (
+                    f"Error: limit must be a positive number of lines (got {limit}). "
+                    f"Omit limit to read the whole file, or pass limit=20 to read 20 lines."
+                )
             end_line = min(start_line + limit, total_lines)
             user_limited = True
 
@@ -316,7 +356,7 @@ class Read(BaseTool):
                 "content": (
                     f"[Line {start_display} is {size}, exceeds "
                     f"{format_size(DEFAULT_MAX_BYTES)} limit. Use bash tool to read: "
-                    f"head -c {DEFAULT_MAX_BYTES} {display_path} | tail -n +{start_display}]"
+                    f"{_long_line_command(expand_path(display_path), start_display)}]"
                 ),
                 "total_lines": total_lines,
                 "start_line": start_display,
@@ -484,7 +524,8 @@ class Read(BaseTool):
     
     def _read_office(self, absolute_path: str, display_path: str, file_ext: str,
                      offset: int = None, limit: int = None) -> ToolResult:
-        """Read Office documents (.docx, .xlsx, .pptx) using python-docx / openpyxl / python-pptx."""
+        """Read Office documents (.docx, .xlsx, .pptx) using python-docx / openpyxl / python-pptx;
+        Word and PowerPoint files fall back to the standard library without them."""
         try:
             text = self._extract_office_text(absolute_path, file_ext)
         except ImportError as e:
@@ -510,13 +551,8 @@ class Read(BaseTool):
     def _extract_office_text(absolute_path: str, file_ext: str) -> str:
         """Extract plain text from an Office document."""
         if file_ext in ('.docx', '.doc'):
-            try:
-                from docx import Document
-            except ImportError:
-                raise ImportError("Error: python-docx library not installed. Install with: pip install python-docx")
-            from common.office_text import iter_docx_body_text
-            doc = Document(absolute_path)
-            return '\n'.join(iter_docx_body_text(doc))
+            from common.office_text import docx_blocks
+            return '\n'.join(docx_blocks(absolute_path))
 
         if file_ext in ('.xlsx', '.xls'):
             try:
@@ -532,16 +568,11 @@ class Read(BaseTool):
             return '\n'.join(parts)
 
         if file_ext in ('.pptx', '.ppt'):
-            try:
-                from pptx import Presentation
-            except ImportError:
-                raise ImportError("Error: python-pptx library not installed. Install with: pip install python-pptx")
-            from common.office_text import iter_pptx_shape_text
-            prs = Presentation(absolute_path)
+            from common.office_text import pptx_slides
             parts = []
-            for i, slide in enumerate(prs.slides, 1):
+            for i, lines in enumerate(pptx_slides(absolute_path), 1):
                 parts.append(f"--- Slide {i} ---")
-                parts.extend(iter_pptx_shape_text(slide.shapes))
+                parts.extend(lines)
             return '\n'.join(parts)
 
         return ""

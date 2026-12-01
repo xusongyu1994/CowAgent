@@ -14,7 +14,6 @@
 import json
 import logging
 import os
-import ssl
 import threading
 import time
 # -*- coding=utf-8 -*-
@@ -34,6 +33,7 @@ from channel.feishu.feishu_static_card import (
     resolve_markdown_images,
     upload_public_image_to_feishu,
 )
+from channel.feishu import feishu_approval_card
 from channel.feishu.feishu_progress_card import FeishuProgressState
 from channel.feishu.feishu_scheduler_card import (
     build_scheduler_card,
@@ -44,8 +44,10 @@ from common import state_dir, utils
 from common.expired_dict import ExpiredDict
 from common.log import logger
 from common.media_download import MAX_FILE_BYTES, MAX_IMAGE_BYTES, download_bytes, download_to_file
+from common.media_duration import get_video_duration_ms
 from common.singleton import singleton
 from config import conf
+from channel.feishu.domain import FEISHU_DOMAIN, LARK_DOMAIN, WRONG_DOMAIN_CODE, WS_ENDPOINT_PATH
 
 # Suppress verbose logs from Lark SDK
 logging.getLogger("Lark").setLevel(logging.WARNING)
@@ -266,6 +268,9 @@ def _register_via_qr_in_terminal() -> bool:
 
 @singleton
 class FeiShuChanel(ChatChannel):
+    # Keep a class-level default for tests and legacy callers that construct an
+    # instance with __new__ and therefore bypass __init__.
+    feishu_domain = FEISHU_DOMAIN
     # Class-level defaults, read once at import for the legacy single-instance
     # case. The authoritative per-instance values are re-read in startup() via
     # self.cfg(), which prefers this instance's credential override when set.
@@ -292,6 +297,11 @@ class FeiShuChanel(ChatChannel):
         self._http_server = None
         self._ws_client = None
         self._ws_thread = None
+        # Lets stop() wake a websocket retry that is waiting out its backoff.
+        # time.sleep() is not usable here: it blocks for up to 60 seconds and
+        # stop() must not wait that long.
+        self._ws_stop_event = threading.Event()
+        self.feishu_domain = FEISHU_DOMAIN
         self._bot_open_id = None  # cached bot open_id for @-mention matching
         self._bot_open_id_fetched_at = 0.0  # last lookup attempt, for retry backoff
         # When this channel started serving. Set in startup(); 0 means "unknown",
@@ -322,10 +332,16 @@ class FeiShuChanel(ChatChannel):
         # and a message the user sends while waiting for the client to come up is
         # a new message that must be answered — not backlog to discard.
         self._startup_ts = time.time()
+        # stop() sets _ws_stop_event so a retry loop parked in its backoff can
+        # exit immediately. It MUST be cleared here: without it, the first
+        # wait() after a restart returns True straight away, the retry loop
+        # breaks, and the websocket never starts.
+        self._ws_stop_event.clear()
         self.feishu_app_id = self.cfg('feishu_app_id')
         self.feishu_app_secret = self.cfg('feishu_app_secret')
         self.feishu_token = self.cfg('feishu_token')
         self.feishu_event_mode = self.cfg('feishu_event_mode', 'websocket')
+        self.feishu_domain = FEISHU_DOMAIN
 
         # 命令行启动场景：缺少凭据时尝试通过 lark.register_app 在终端弹二维码
         # 引导用户扫码创建应用。Web 控制台启动同样会走到这里，但控制台用户通常
@@ -340,11 +356,33 @@ class FeiShuChanel(ChatChannel):
                 self.report_startup_error(err)
                 return
 
+        self._detect_platform()
         self._fetch_bot_open_id()
         if self.feishu_event_mode == 'websocket':
             self._startup_websocket()
         else:
             self._startup_webhook()
+
+    def _detect_platform(self):
+        """Switch to open.larksuite.com when Feishu rejects this app's domain.
+
+        The token API cannot tell the platforms apart, since both domains can
+        issue a token for the same app. The websocket endpoint API answers
+        WRONG_DOMAIN_CODE on the wrong domain, in webhook mode too.
+        """
+        if self.feishu_domain == LARK_DOMAIN:
+            return
+        try:
+            response = requests.post(
+                url=FEISHU_DOMAIN + WS_ENDPOINT_PATH,
+                json={"AppID": self.feishu_app_id, "AppSecret": self.feishu_app_secret},
+                timeout=(5, 10),
+            )
+            if response.json().get("code") == WRONG_DOMAIN_CODE:
+                self.feishu_domain = LARK_DOMAIN
+                logger.info("[FeiShu] International Lark app detected; using open.larksuite.com")
+        except Exception as e:
+            logger.warning(f"[FeiShu] Platform detection failed, keeping Feishu domain: {e}")
 
     def _fetch_bot_open_id(self):
         """Fetch the bot's own open_id via API so we can match @-mentions without feishu_bot_name."""
@@ -355,7 +393,7 @@ class FeiShuChanel(ChatChannel):
                 logger.warning("[FeiShu] Cannot fetch bot info: no access_token")
                 return False
             headers = {"Authorization": "Bearer " + access_token}
-            resp = requests.get("https://open.feishu.cn/open-apis/bot/v3/info/", headers=headers, timeout=5)
+            resp = requests.get(self.feishu_domain + "/open-apis/bot/v3/info/", headers=headers, timeout=5)
             if resp.status_code == 200:
                 data = resp.json()
                 if data.get("code") == 0:
@@ -372,6 +410,9 @@ class FeiShuChanel(ChatChannel):
     def stop(self):
         import ctypes
         logger.info("[FeiShu] stop() called")
+        # Wake the retry loop so it leaves its backoff wait immediately.
+        if self._ws_stop_event:
+            self._ws_stop_event.set()
         self._ws_client = None
         ws_thread = self._ws_thread
         self._ws_thread = None
@@ -483,14 +524,6 @@ class FeiShuChanel(ChatChannel):
         def start_client_with_retry():
             """Run ws client in this thread with its own event loop to avoid conflicts."""
             import asyncio
-            import ssl as ssl_module
-            original_create_default_context = ssl_module.create_default_context
-
-            def create_unverified_context(*args, **kwargs):
-                context = original_create_default_context(*args, **kwargs)
-                context.check_hostname = False
-                context.verify_mode = ssl.CERT_NONE
-                return context
 
             # lark_oapi.ws.client keeps its event loop in a module-level global,
             # and Client.start() / _select() / _ping_loop() all reference it. A
@@ -507,19 +540,23 @@ class FeiShuChanel(ChatChannel):
             asyncio.set_event_loop(loop)
             ws_client_mod = _new_lark_ws_client_module(loop)
 
-            startup_error = None
-            for attempt in range(2):
+            # Retry until stop() instead of giving up: a failed handshake
+            # raises ClientException, which lark_oapi/ws/client.py re-raises
+            # without going through auto_reconnect, so the SDK will not
+            # recover on its own and the channel would stay deaf.
+            #
+            # Backoff: 5s -> 10s -> 20s -> 40s -> 60s (capped).
+            attempt = 0
+            backoff = 5
+            error_reported = False
+            while True:
                 try:
-                    if attempt == 1:
-                        logger.warning("[FeiShu] Retrying with SSL verification disabled...")
-                        ssl_module.create_default_context = create_unverified_context
-                        ssl_module._create_unverified_context = create_unverified_context
-
                     ws_client = ws_client_mod.Client(
                         self.feishu_app_id,
                         self.feishu_app_secret,
                         event_handler=event_handler,
-                        log_level=lark.LogLevel.WARNING
+                        log_level=lark.LogLevel.WARNING,
+                        domain=self.feishu_domain,
                     )
                     self._ws_client = ws_client
                     logger.debug("[FeiShu] Websocket client starting...")
@@ -533,15 +570,31 @@ class FeiShuChanel(ChatChannel):
                     error_msg = str(e)
                     is_ssl_error = ("CERTIFICATE_VERIFY_FAILED" in error_msg
                                     or "certificate verify failed" in error_msg.lower())
-                    if is_ssl_error and attempt == 0:
-                        logger.warning(f"[FeiShu] SSL error: {error_msg}, retrying...")
+                    # The message text follows the request locale, so match the code only.
+                    is_domain_error = getattr(e, "code", None) == WRONG_DOMAIN_CODE \
+                        or error_msg.startswith(f"{WRONG_DOMAIN_CODE}:")
+                    if is_domain_error and self.feishu_domain == FEISHU_DOMAIN:
+                        self.feishu_domain = LARK_DOMAIN
+                        logger.warning("[FeiShu] Feishu domain rejected; retrying websocket on open.larksuite.com")
                         continue
-                    logger.error(f"[FeiShu] Websocket client error: {e}", exc_info=True)
-                    startup_error = error_msg
-                    ssl_module.create_default_context = original_create_default_context
-                    break
-            if startup_error:
-                self.report_startup_error(startup_error)
+                    attempt += 1
+                    if is_ssl_error:
+                        error_msg = (
+                            f"{error_msg} (TLS certificate verification failed; if this network "
+                            "uses a TLS-intercepting proxy, point SSL_CERT_FILE or SSL_CERT_DIR at its CA)"
+                        )
+                    logger.error(
+                        "[FeiShu] Websocket client error (attempt %d, retry in %ds): %s"
+                        % (attempt, backoff, error_msg), exc_info=not error_reported)
+                    if not error_reported:
+                        # wait_startup() only sees the first result, so report
+                        # now and keep retrying in the background.
+                        self.report_startup_error(error_msg)
+                        error_reported = True
+                    if self._ws_stop_event.wait(timeout=backoff):
+                        logger.info("[FeiShu] stop() requested during websocket backoff, exiting retry loop")
+                        break
+                    backoff = min(backoff * 2, 60)
             try:
                 loop.close()
             except Exception:
@@ -614,7 +667,7 @@ class FeiShuChanel(ChatChannel):
 
         if is_group and feishu_msg.msg_id:
             url = (
-                "https://open.feishu.cn/open-apis/im/v1/messages/"
+                self.feishu_domain + "/open-apis/im/v1/messages/"
                 f"{feishu_msg.msg_id}/reply"
             )
             response = requests.post(
@@ -624,7 +677,7 @@ class FeiShuChanel(ChatChannel):
                 timeout=(5, 10),
             )
         else:
-            url = "https://open.feishu.cn/open-apis/im/v1/messages"
+            url = self.feishu_domain + "/open-apis/im/v1/messages"
             response = requests.post(
                 url,
                 headers=headers,
@@ -647,13 +700,67 @@ class FeiShuChanel(ChatChannel):
         )
         return False
 
+    def send_approval_card(self, approval: dict, task: dict, origin: dict) -> bool:
+        """Send an approval as a card with buttons. False lets the caller
+        fall back to the text notice."""
+        receiver = origin.get("receiver") or ""
+        token = self.fetch_access_token() if receiver else ""
+        if not token:
+            return False
+        card = feishu_approval_card.build_pending_card(approval, task, receiver)
+        response = requests.post(
+            self.feishu_domain + "/open-apis/im/v1/messages",
+            headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+            params={"receive_id_type": "chat_id" if origin.get("is_group") else "open_id"},
+            json={"receive_id": receiver, "msg_type": "interactive",
+                  "content": json.dumps(card, ensure_ascii=False)},
+            timeout=(5, 10),
+        )
+        result = response.json()
+        if result.get("code") == 0:
+            logger.info(f"[FeiShu] approval card #{approval.get('id')} sent")
+            return True
+        logger.warning(
+            f"[FeiShu] approval card #{approval.get('id')} failed, "
+            f"code={result.get('code')}, msg={result.get('msg')}"
+        )
+        return False
+
+    def chat_display_name(self, receiver: str, is_group: bool) -> str:
+        """The group's or person's name, when the app may read it; else ""."""
+        token = self.fetch_access_token() if receiver else ""
+        if not token:
+            return ""
+        headers = {"Authorization": "Bearer " + token}
+        if is_group:
+            url = f"{self.feishu_domain}/open-apis/im/v1/chats/{receiver}"
+            params = None
+        else:
+            url = f"{self.feishu_domain}/open-apis/contact/v3/users/{receiver}"
+            params = {"user_id_type": "open_id"}
+        result = requests.get(url, headers=headers, params=params, timeout=(3, 5)).json()
+        if result.get("code") != 0:
+            logger.debug(f"[FeiShu] name lookup refused, code={result.get('code')}, msg={result.get('msg')}")
+            return ""
+        data = result.get("data") or {}
+        return str(data.get("name") or (data.get("user") or {}).get("name") or "")
+
+    def bot_display_name(self) -> str:
+        """The bot's name as people see it in Feishu, else ""."""
+        token = self.fetch_access_token()
+        if not token:
+            return ""
+        result = requests.get(f"{self.feishu_domain}/open-apis/bot/v3/info",
+                              headers={"Authorization": "Bearer " + token}, timeout=(3, 5)).json()
+        if result.get("code") != 0:
+            logger.debug(f"[FeiShu] bot info refused, code={result.get('code')}, msg={result.get('msg')}")
+            return ""
+        return str((result.get("bot") or {}).get("app_name") or "")
+
     def _handle_card_action_event(self, event: dict) -> dict:
-        """Apply a scheduler card action within its chat/operator ownership scope."""
+        """Apply a card action within its chat/operator ownership scope."""
         action = event.get("action") or {}
         value = action.get("value") or {}
-        if value.get("cowagent") != "scheduler":
-            return {}
-
         context = event.get("context") or {}
         operator = event.get("operator") or {}
         callback_receivers = {
@@ -661,6 +768,21 @@ class FeiShuChanel(ChatChannel):
             for receiver in (context.get("open_chat_id"), operator.get("open_id"))
             if receiver
         }
+        from agent.task.settings import is_enabled as tasks_enabled
+
+        approval_action = feishu_approval_card.parse_action(action)
+        if approval_action is not None and tasks_enabled():
+            response = feishu_approval_card.handle_action(
+                approval_action, callback_receivers, self.instance_id or ""
+            )
+            logger.info(
+                f"[FeiShu] approval card action handled, "
+                f"action={approval_action[0]}, approval_id={approval_action[1]}"
+            )
+            return response
+        if value.get("cowagent") != "scheduler":
+            return {}
+
         target_receiver = value.get("receiver")
         allowed_receivers = (
             {target_receiver}
@@ -742,6 +864,7 @@ class FeiShuChanel(ChatChannel):
                 return
 
         is_group = False
+        bot_mention_keys = set()
         chat_type = msg.get("chat_type")
 
         if chat_type == "group":
@@ -759,6 +882,9 @@ class FeiShuChanel(ChatChannel):
                         f"[FeiShu] group msg mentions others, ignored, msg_id={msg_id}"
                     )
                     return
+                # Which mentions are the bot itself, by the same test, so that
+                # only the bot's own @ is dropped from the text.
+                bot_mention_keys = {m.get("key") for m in msg.get("mentions") if self._is_mention_bot([m])}
             # 群聊
             is_group = True
             receive_id_type = "chat_id"
@@ -777,8 +903,23 @@ class FeiShuChanel(ChatChannel):
             )
             return
 
+        # Scope pending attachments to this bot and the same group/session split
+        # used for messages. Shared groups intentionally omit the sender.
+        sender_id = (event["sender"].get("sender_id") or {}).get("open_id")
+        shared_group = is_group and conf().get("group_shared_session", True)
+        cache_key = "feishu:" + json.dumps([
+            self.instance_id,
+            self.cfg("feishu_app_id") or event.get("app_id"),
+            chat_type,
+            msg.get("chat_id") if is_group else None,
+            None if shared_group else sender_id,
+        ])
+
         # 构造飞书消息对象
-        feishu_msg = FeishuMessage(event, is_group=is_group, access_token=self.fetch_access_token())
+        feishu_msg = FeishuMessage(
+            event, is_group=is_group, access_token=self.fetch_access_token(), bot_mention_keys=bot_mention_keys,
+            domain=self.feishu_domain, attachment_cache_key=cache_key,
+        )
         if not feishu_msg:
             return
 
@@ -791,20 +932,22 @@ class FeiShuChanel(ChatChannel):
         from channel.file_cache import get_file_cache
         file_cache = get_file_cache()
 
-        # 获取 session_id（用于缓存关联）
-        if is_group:
-            if conf().get("group_shared_session", True):
-                session_id = msg.get("chat_id")  # 群共享会话
-            else:
-                session_id = feishu_msg.from_user_id + "_" + msg.get("chat_id")
-        else:
-            session_id = feishu_msg.from_user_id
+        image_sources = {path: (feishu_msg.msg_id, key) for key, path in feishu_msg.image_paths.items()}
 
         # 如果是单张图片消息，缓存起来
         if feishu_msg.ctype == ContextType.IMAGE:
             if hasattr(feishu_msg, 'image_path') and feishu_msg.image_path:
-                file_cache.add(session_id, feishu_msg.image_path, file_type='image')
-                logger.info(f"[FeiShu] Image cached for session {session_id}, waiting for user query...")
+                file_cache.add(cache_key, feishu_msg.image_path, file_type='image',
+                               source=image_sources[feishu_msg.image_path])
+                logger.info("[FeiShu] Image cached, waiting for user query")
+            else:
+                # Download failed: nothing was cached, so the follow-up question
+                # ("what is in this picture?") would reach an agent that never
+                # saw it. Say so, like the file branch below already does.
+                logger.warning(
+                    f"[FeiShu] image download failed, msg_id={feishu_msg.msg_id}"
+                )
+                self._notify_download_failed(feishu_msg, is_group, receive_id_type, label="图片")
             # 单张图片不直接处理，等待用户提问
             return
 
@@ -820,23 +963,31 @@ class FeiShuChanel(ChatChannel):
             except Exception as e:
                 logger.warning(f"[FeiShu] prepare file failed: {e}")
                 # 文件下载失败时主动通知用户，避免静默丢失
-                try:
-                    err_reply = Reply(ReplyType.TEXT, f"⚠️ 文件下载失败，请重新发送：{e}")
-                    self._send(err_reply, self._compose_context(
-                        ContextType.TEXT, "",
-                        isgroup=is_group, msg=feishu_msg,
-                        receive_id_type=receive_id_type, no_need_at=True,
-                    ))
-                except Exception:
-                    pass
+                self._notify_download_failed(feishu_msg, is_group, receive_id_type, e)
                 return
-            file_cache.add(session_id, feishu_msg.content, file_type='file')
-            logger.info(f"[FeiShu] File cached for session {session_id}: {feishu_msg.content}")
+            file_cache.add(cache_key, feishu_msg.content, file_type='file')
+            logger.info(f"[FeiShu] File cached: {feishu_msg.content}")
+            return
+
+        # A post carrying files but no text (e.g. several files sent at once)
+        # behaves like a standalone file message: cache and wait for the query.
+        if (feishu_msg.ctype == ContextType.TEXT
+                and getattr(feishu_msg, "has_file_attachments", False)
+                and not feishu_msg.post_text):
+            for file_path, file_type in feishu_msg.attachments:
+                file_cache.add(cache_key, file_path, file_type=file_type, source=image_sources.get(file_path))
+            logger.info(
+                f"[FeiShu] {len(feishu_msg.attachments)} post attachment(s) cached"
+            )
+            if feishu_msg.failed_files:
+                self._notify_download_failed(
+                    feishu_msg, is_group, receive_id_type, ", ".join(feishu_msg.failed_files)
+                )
             return
 
         # 如果是文本消息，检查是否有缓存的文件
         if feishu_msg.ctype == ContextType.TEXT:
-            cached_files = file_cache.get(session_id)
+            cached_files = file_cache.pop(cache_key)
             if cached_files:
                 # 将缓存的文件附加到文本消息中
                 file_refs = []
@@ -844,16 +995,17 @@ class FeiShuChanel(ChatChannel):
                     file_path = file_info['path']
                     file_type = file_info['type']
                     if file_type == 'image':
+                        if file_info.get("source") in feishu_msg.quoted_image_sources:
+                            continue
                         file_refs.append(f"[图片: {file_path}]")
                     elif file_type == 'video':
                         file_refs.append(f"[视频: {file_path}]")
                     else:
                         file_refs.append(f"[文件: {file_path}]")
 
-                feishu_msg.content = feishu_msg.content + "\n" + "\n".join(file_refs)
-                logger.info(f"[FeiShu] Attached {len(cached_files)} cached file(s) to user query")
-                # 清除缓存
-                file_cache.clear(session_id)
+                if file_refs:
+                    feishu_msg.content = feishu_msg.content + "\n" + "\n".join(file_refs)
+                    logger.info(f"[FeiShu] Attached {len(file_refs)} cached file(s) to user query")
 
         context = self._compose_context(
             feishu_msg.ctype,
@@ -884,6 +1036,21 @@ class FeiShuChanel(ChatChannel):
             self.produce(context)
             self._message_sessions[msg_id] = (context["session_id"], context.get("agent_id"))
         logger.debug(f"[FeiShu] query={feishu_msg.content}, type={feishu_msg.ctype}")
+
+    def _notify_download_failed(self, feishu_msg, is_group, receive_id_type,
+                                detail=None, label="文件"):
+        try:
+            text = f"⚠️ {label}下载失败，请重新发送"
+            if detail:
+                text = f"{text}：{detail}"
+            err_reply = Reply(ReplyType.TEXT, text)
+            self._send(err_reply, self._compose_context(
+                ContextType.TEXT, "",
+                isgroup=is_group, msg=feishu_msg,
+                receive_id_type=receive_id_type, no_need_at=True,
+            ))
+        except Exception:
+            pass
 
     def send(self, reply: Reply, context: Context):
         # 如果文本回复已通过流式传输发送，则跳过重复发送
@@ -916,6 +1083,7 @@ class FeiShuChanel(ChatChannel):
                 lambda url: upload_public_image_to_feishu(
                     url,
                     access_token,
+                    domain=self.feishu_domain,
                 ),
             )
             msg_type, prepared_content_json = build_text_delivery(delivery_text)
@@ -962,7 +1130,8 @@ class FeiShuChanel(ChatChannel):
                 content_key = None  # 直接序列化整个对象
             else:
                 # 其他文件使用 file 类型
-                file_key = self._upload_file_url(reply.content, access_token)
+                file_key = self._upload_file_url(reply.content, access_token,
+                                                 getattr(reply, "file_name", ""))
                 if not file_key:
                     logger.warning("[FeiShu] upload file failed")
                     return
@@ -993,7 +1162,7 @@ class FeiShuChanel(ChatChannel):
 
         if can_reply:
             # 群聊中回复已有消息
-            url = f"https://open.feishu.cn/open-apis/im/v1/messages/{msg.msg_id}/reply"
+            url = f"{self.feishu_domain}/open-apis/im/v1/messages/{msg.msg_id}/reply"
             data = {
                 "msg_type": msg_type,
                 "content": content_json
@@ -1001,7 +1170,7 @@ class FeiShuChanel(ChatChannel):
             res = requests.post(url=url, headers=headers, json=data, timeout=(5, 10))
         else:
             # 发送新消息（私聊或群聊中无msg_id的情况，如定时任务）
-            url = "https://open.feishu.cn/open-apis/im/v1/messages"
+            url = self.feishu_domain + "/open-apis/im/v1/messages"
             params = {"receive_id_type": context.get("receive_id_type") or "open_id"}
             data = {
                 "receive_id": context.get("receiver"),
@@ -1174,7 +1343,7 @@ class FeiShuChanel(ChatChannel):
             """同步执行：创建卡片实体 → 发送消息。任意一步失败则 disabled=True 触发降级"""
             try:
                 # 步骤 1: 创建卡片实体
-                create_url = "https://open.feishu.cn/open-apis/cardkit/v1/cards"
+                create_url = self.feishu_domain + "/open-apis/cardkit/v1/cards"
                 create_body = {"type": "card_json", "data": _build_card_json()}
                 res = requests.post(
                     create_url, headers=headers, json=create_body, timeout=(5, 10)
@@ -1186,7 +1355,7 @@ class FeiShuChanel(ChatChannel):
                         f"(code={res_json.get('code')}, msg={res_json.get('msg')}). "
                         f"本次回复已自动降级为普通文本回复（一次性返回完整内容）。"
                         f"如需开启流式打字机效果与完整 Markdown 渲染，请到飞书开放平台 "
-                        f"https://open.feishu.cn/app 给机器人开通 cardkit:card:write 权限"
+                        f"{self.feishu_domain}/app 给机器人开通 cardkit:card:write 权限"
                         f"（创建与更新卡片）并重新发布版本，同时确保飞书客户端 >= 7.20。"
                     )
                     with lock:
@@ -1203,7 +1372,7 @@ class FeiShuChanel(ChatChannel):
                 can_reply = is_group and msg and hasattr(msg, "msg_id") and msg.msg_id
                 if can_reply:
                     send_url = (
-                        f"https://open.feishu.cn/open-apis/im/v1/messages/"
+                        f"{self.feishu_domain}/open-apis/im/v1/messages/"
                         f"{msg.msg_id}/reply"
                     )
                     send_body = {"msg_type": "interactive", "content": content_payload}
@@ -1211,7 +1380,7 @@ class FeiShuChanel(ChatChannel):
                         send_url, headers=headers, json=send_body, timeout=(5, 10)
                     )
                 else:
-                    send_url = "https://open.feishu.cn/open-apis/im/v1/messages"
+                    send_url = self.feishu_domain + "/open-apis/im/v1/messages"
                     params = {"receive_id_type": receive_id_type}
                     send_body = {
                         "receive_id": receiver,
@@ -1254,7 +1423,7 @@ class FeiShuChanel(ChatChannel):
             if not cid:
                 return
             url = (
-                f"https://open.feishu.cn/open-apis/cardkit/v1/cards/"
+                f"{self.feishu_domain}/open-apis/cardkit/v1/cards/"
                 f"{cid}/elements/{ELEMENT_ID}/content"
             )
             body = {
@@ -1278,7 +1447,7 @@ class FeiShuChanel(ChatChannel):
                 full_card = progress_state.build_card(streaming=streaming)
             if not cid:
                 return
-            put_url = f"https://open.feishu.cn/open-apis/cardkit/v1/cards/{cid}"
+            put_url = f"{self.feishu_domain}/open-apis/cardkit/v1/cards/{cid}"
             put_body = {
                 "card": {"type": "card_json", "data": json.dumps(full_card, ensure_ascii=False)},
                 "sequence": _next_sequence(),
@@ -1384,7 +1553,7 @@ class FeiShuChanel(ChatChannel):
                     init_busy = init_in_flight[0]
                 final_text = resolve_markdown_images(
                     final_text,
-                    lambda url: upload_public_image_to_feishu(url, access_token),
+                    lambda url: upload_public_image_to_feishu(url, access_token, domain=self.feishu_domain),
                 )
                 with lock:
                     # Collapse the accumulated text into current_text so the
@@ -1398,6 +1567,9 @@ class FeiShuChanel(ChatChannel):
                     _create_and_send_card()
                     with lock:
                         if disabled[0]:
+                            # The card never went out: undo the streamed flag
+                            # so send() falls back to the plain text reply.
+                            context["feishu_streamed"] = False
                             return
 
                 _drain_push_queue()
@@ -1548,7 +1720,7 @@ class FeiShuChanel(ChatChannel):
             """同步执行：创建卡片实体 → 发送消息。任意一步失败则 disabled=True 触发降级"""
             try:
                 # 步骤 1: 创建卡片实体
-                create_url = "https://open.feishu.cn/open-apis/cardkit/v1/cards"
+                create_url = self.feishu_domain + "/open-apis/cardkit/v1/cards"
                 create_body = {"type": "card_json", "data": _build_card_json()}
                 res = requests.post(
                     create_url, headers=headers, json=create_body, timeout=(5, 10)
@@ -1560,7 +1732,7 @@ class FeiShuChanel(ChatChannel):
                         f"(code={res_json.get('code')}, msg={res_json.get('msg')}). "
                         f"本次回复已自动降级为普通文本回复（一次性返回完整内容）。"
                         f"如需开启流式打字机效果与完整 Markdown 渲染，请到飞书开放平台 "
-                        f"https://open.feishu.cn/app 给机器人开通 cardkit:card:write 权限"
+                        f"{self.feishu_domain}/app 给机器人开通 cardkit:card:write 权限"
                         f"（创建与更新卡片）并重新发布版本，同时确保飞书客户端 >= 7.20。"
                     )
                     with lock:
@@ -1577,7 +1749,7 @@ class FeiShuChanel(ChatChannel):
                 can_reply = is_group and msg and hasattr(msg, "msg_id") and msg.msg_id
                 if can_reply:
                     send_url = (
-                        f"https://open.feishu.cn/open-apis/im/v1/messages/"
+                        f"{self.feishu_domain}/open-apis/im/v1/messages/"
                         f"{msg.msg_id}/reply"
                     )
                     send_body = {"msg_type": "interactive", "content": content_payload}
@@ -1585,7 +1757,7 @@ class FeiShuChanel(ChatChannel):
                         send_url, headers=headers, json=send_body, timeout=(5, 10)
                     )
                 else:
-                    send_url = "https://open.feishu.cn/open-apis/im/v1/messages"
+                    send_url = self.feishu_domain + "/open-apis/im/v1/messages"
                     params = {"receive_id_type": receive_id_type}
                     send_body = {
                         "receive_id": receiver,
@@ -1628,7 +1800,7 @@ class FeiShuChanel(ChatChannel):
             if not cid:
                 return
             url = (
-                f"https://open.feishu.cn/open-apis/cardkit/v1/cards/"
+                f"{self.feishu_domain}/open-apis/cardkit/v1/cards/"
                 f"{cid}/elements/{ELEMENT_ID}/content"
             )
             body = {
@@ -1659,7 +1831,7 @@ class FeiShuChanel(ChatChannel):
             preview_text = final_text
             final_text = resolve_markdown_images(
                 final_text,
-                lambda url: upload_public_image_to_feishu(url, access_token),
+                lambda url: upload_public_image_to_feishu(url, access_token, domain=self.feishu_domain),
             )
 
             # 1) 通过整卡更新接口把 streaming_mode 关掉，并改写 summary
@@ -1682,7 +1854,7 @@ class FeiShuChanel(ChatChannel):
                     ],
                 },
             }
-            put_url = f"https://open.feishu.cn/open-apis/cardkit/v1/cards/{cid}"
+            put_url = f"{self.feishu_domain}/open-apis/cardkit/v1/cards/{cid}"
             put_body = {
                 "card": {"type": "card_json", "data": json.dumps(full_card, ensure_ascii=False)},
                 "sequence": _next_sequence(),
@@ -1799,6 +1971,11 @@ class FeiShuChanel(ChatChannel):
                     # Cancelled path: finalize the in-flight card with
                     # partial output (or a short marker if empty); drop
                     # stale final_response to avoid duplicating last turn.
+                    # has_card can be False here because a tool turn's card
+                    # was already finalized in message_end (card_id reset) —
+                    # that text has been delivered, so clearing the streamed
+                    # flag would make send() deliver it a second time. The
+                    # flag stays.
                     if has_card:
                         _drain_push_queue()
                         partial = (pending_text or "").rstrip()
@@ -1820,6 +1997,9 @@ class FeiShuChanel(ChatChannel):
                     _create_and_send_card()
                     with lock:
                         if disabled[0]:
+                            # The card never went out: undo the streamed flag
+                            # so send() falls back to the plain text reply.
+                            context["feishu_streamed"] = False
                             return
 
                 _drain_push_queue()
@@ -1831,7 +2011,7 @@ class FeiShuChanel(ChatChannel):
         return on_event
 
     def fetch_access_token(self) -> str:
-        url = "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal/"
+        url = self.feishu_domain + "/open-apis/auth/v3/tenant_access_token/internal/"
         headers = {
             "Content-Type": "application/json"
         }
@@ -1867,7 +2047,7 @@ class FeiShuChanel(ChatChannel):
                 return None
 
             # Upload directly from local file
-            upload_url = "https://open.feishu.cn/open-apis/im/v1/images"
+            upload_url = self.feishu_domain + "/open-apis/im/v1/images"
             data = {'image_type': 'message'}
             headers = {'Authorization': f'Bearer {access_token}'}
 
@@ -1899,7 +2079,7 @@ class FeiShuChanel(ChatChannel):
             return None
 
         suffix = utils.get_path_suffix(img_url)
-        upload_url = "https://open.feishu.cn/open-apis/im/v1/images"
+        upload_url = self.feishu_domain + "/open-apis/im/v1/images"
         data = {
             'image_type': 'message'
         }
@@ -1923,40 +2103,14 @@ class FeiShuChanel(ChatChannel):
     def _get_video_duration(self, file_path: str) -> int:
         """
         获取视频时长（毫秒）
-        
+
         Args:
             file_path: 视频文件路径
-        
+
         Returns:
             视频时长（毫秒），如果获取失败返回0
         """
-        try:
-            import subprocess
-
-            # 使用 ffprobe 获取视频时长
-            cmd = [
-                'ffprobe',
-                '-v', 'error',
-                '-show_entries', 'format=duration',
-                '-of', 'default=noprint_wrappers=1:nokey=1',
-                file_path
-            ]
-
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-            if result.returncode == 0:
-                duration_seconds = float(result.stdout.strip())
-                duration_ms = int(duration_seconds * 1000)
-                logger.info(f"[FeiShu] Video duration: {duration_seconds:.2f}s ({duration_ms}ms)")
-                return duration_ms
-            else:
-                logger.warning(f"[FeiShu] Failed to get video duration via ffprobe: {result.stderr}")
-                return 0
-        except FileNotFoundError:
-            logger.warning("[FeiShu] ffprobe not found, video duration will be 0. Install ffmpeg to fix this.")
-            return 0
-        except Exception as e:
-            logger.warning(f"[FeiShu] Failed to get video duration: {e}")
-            return 0
+        return get_video_duration_ms(file_path)
 
     def _upload_video_url(self, video_url, access_token):
         """
@@ -2009,7 +2163,7 @@ class FeiShuChanel(ChatChannel):
             file_type_map = {'.mp4': 'mp4'}
             file_type = file_type_map.get(file_ext, 'mp4')
 
-            upload_url = "https://open.feishu.cn/open-apis/im/v1/files"
+            upload_url = self.feishu_domain + "/open-apis/im/v1/files"
             data = {
                 'file_type': file_type,
                 'file_name': file_name
@@ -2085,7 +2239,7 @@ class FeiShuChanel(ChatChannel):
                 upload_path = audio_path
 
         file_name = os.path.splitext(os.path.basename(upload_path))[0] + '.opus'
-        upload_url = "https://open.feishu.cn/open-apis/im/v1/files"
+        upload_url = self.feishu_domain + "/open-apis/im/v1/files"
         data = {'file_type': 'opus', 'file_name': file_name}
         headers = {'Authorization': f'Bearer {access_token}'}
 
@@ -2117,10 +2271,11 @@ class FeiShuChanel(ChatChannel):
                 except Exception as e:
                     logger.warning(f"[FeiShu] Failed to remove temp opus file {upload_path}: {e}")
 
-    def _upload_file_url(self, file_url, access_token):
+    def _upload_file_url(self, file_url, access_token, file_name=""):
         """
         Upload file to Feishu
-        Supports both local files (file://) and HTTP URLs
+        Supports both local files (file://) and HTTP URLs.
+        ``file_name`` is the name shown to the user; defaults to the path's name.
         """
         logger.debug(f"[FeiShu] start process file, file_url={file_url}")
 
@@ -2134,7 +2289,7 @@ class FeiShuChanel(ChatChannel):
                 return None
 
             # Get file info
-            file_name = os.path.basename(local_path)
+            file_name = file_name or os.path.basename(local_path)
             file_ext = os.path.splitext(file_name)[1].lower()
 
             # Determine file type for Feishu API
@@ -2150,7 +2305,7 @@ class FeiShuChanel(ChatChannel):
             file_type = file_type_map.get(file_ext, 'stream')  # Default to stream for other types
 
             # Upload file to Feishu
-            upload_url = "https://open.feishu.cn/open-apis/im/v1/files"
+            upload_url = self.feishu_domain + "/open-apis/im/v1/files"
             data = {'file_type': file_type, 'file_name': file_name}
             headers = {'Authorization': f'Bearer {access_token}'}
 
@@ -2185,7 +2340,7 @@ class FeiShuChanel(ChatChannel):
 
             # Take the name off the URL path: a query string would otherwise end
             # up in the suffix and drop file_type to 'stream'.
-            file_name = os.path.basename(urlparse(file_url).path) or "file"
+            file_name = file_name or os.path.basename(urlparse(file_url).path) or "file"
             file_ext = os.path.splitext(file_name)[1].lower()
             file_type_map = {
                 '.opus': 'opus', '.mp4': 'mp4', '.pdf': 'pdf',
@@ -2195,7 +2350,7 @@ class FeiShuChanel(ChatChannel):
             }
             file_type = file_type_map.get(file_ext, 'stream')
 
-            upload_url = "https://open.feishu.cn/open-apis/im/v1/files"
+            upload_url = self.feishu_domain + "/open-apis/im/v1/files"
             data = {'file_type': file_type, 'file_name': file_name}
             headers = {'Authorization': f'Bearer {access_token}'}
 

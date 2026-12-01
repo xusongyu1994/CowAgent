@@ -138,8 +138,8 @@ def load_context_files(workspace_dir: str, files_to_load: Optional[List[str]] = 
         if not os.path.exists(filepath):
             continue
         
-        # Auto-cleanup: if BOOTSTRAP.md still exists but AGENT.md is already
-        # filled in, the agent forgot to delete it — clean up and skip loading
+        # Onboarding ends here, not with the agent deleting the file: it may
+        # have no shell to do so, and a written name is the real signal.
         if filename == DEFAULT_BOOTSTRAP_FILENAME:
             if _is_onboarding_done(workspace_dir):
                 try:
@@ -178,9 +178,12 @@ def _create_template_if_missing(filepath: str, template_content: str):
     """Create the template file if it does not exist."""
     if not os.path.exists(filepath):
         try:
-            with open(filepath, 'w', encoding='utf-8') as f:
+            with open(filepath, 'x', encoding='utf-8') as f:
                 f.write(template_content)
             logger.debug(f"[Workspace] Created template: {os.path.basename(filepath)}")
+        except FileExistsError:
+            # Another initializer or writer created it after the existence check.
+            pass
         except Exception as e:
             logger.error(f"[Workspace] Failed to create template {filepath}: {e}")
 
@@ -254,8 +257,8 @@ _ONBOARDING_PLACEHOLDERS = {
 def _is_onboarding_done(workspace_dir: str) -> bool:
     """Check if AGENT.md or USER.md has had its name placeholder filled in.
 
-    BOOTSTRAP.md itself marks onboarding as pending; this only backs up an agent
-    that filled the files but forgot to delete it. Looking at the placeholder
+    BOOTSTRAP.md marks onboarding as pending until this holds, and is then
+    removed by load_context_files. Looking at the placeholder
     rather than comparing with the template keeps the check stable across
     template rewording, a language switch, or text added elsewhere in the file.
     """
@@ -268,7 +271,7 @@ def _is_onboarding_done(workspace_dir: str) -> bool:
                 content = f.read()
         except Exception:
             continue
-        if not any(p in content for p in placeholders):
+        if content.strip() and not any(p in content for p in placeholders):
             return True
     return False
 
@@ -459,7 +462,7 @@ _RULE_TEMPLATE_ZH = """# RULE.md - 工作空间规则
 │   └── <子目录>/     # 按需创建，参考 index.md 已有分类
 │
 ├── skills/           # 技能
-├── websites/         # 网页产物
+├── websites/         # 网页及对外分享的文件
 └── tmp/              # 系统临时文件（自动管理，勿手动存放重要文件）
 ```
 
@@ -558,7 +561,7 @@ This folder is your home. Treat it well.
 │   └── <subdirs>/    # Created on demand, see existing categories in index.md
 │
 ├── skills/           # Skills
-├── websites/         # Web artifacts
+├── websites/         # Web pages and files to share
 └── tmp/              # System temp files (auto-managed, don't store important files here)
 ```
 
@@ -705,7 +708,7 @@ _你刚刚启动，这是你的第一次对话。_ ✨
 
 ## 🎉 全部完成后
 
-当 AGENT.md 和 USER.md 的核心字段都已填写后，用 bash 执行 `rm BOOTSTRAP.md` 删除此文件。你不再需要引导脚本了——你已经是你了。
+当 AGENT.md 和 USER.md 的核心字段都已填写后，引导就完成了，此文件会被自动删除。你不再需要引导脚本了——你已经是你了。
 """
 
 
@@ -740,7 +743,7 @@ Whenever the user provides a name, what to call them, a style, or any onboarding
 
 ## 🎉 Once everything is complete
 
-When the core fields of AGENT.md and USER.md are filled in, run `rm BOOTSTRAP.md` via bash to delete this file. You no longer need the onboarding script — you're you now.
+When the core fields of AGENT.md and USER.md are filled in, onboarding is complete and this file is removed automatically. You no longer need the onboarding script — you're you now.
 """
 
 
